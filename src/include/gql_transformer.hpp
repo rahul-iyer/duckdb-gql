@@ -29,6 +29,20 @@ private:
 	std::any visitSessionSetGraphClause(GQLParser::SessionSetGraphClauseContext *context) override;
 	std::any visitSessionResetCommand(GQLParser::SessionResetCommandContext *context) override;
 	std::any visitInsertStatement(GQLParser::InsertStatementContext *context) override;
+	std::any visitCreateGraphTypeStatement(GQLParser::CreateGraphTypeStatementContext *context) override;
+	std::any visitDropGraphTypeStatement(GQLParser::DropGraphTypeStatementContext *context) override;
+	std::any visitCreateSchemaStatement(GQLParser::CreateSchemaStatementContext *context) override;
+	std::any visitDropSchemaStatement(GQLParser::DropSchemaStatementContext *context) override;
+	std::any visitSessionSetSchemaClause(GQLParser::SessionSetSchemaClauseContext *context) override;
+
+	shared_ptr<GqlStatement> TransformStatement(GQLParser::GqlProgramContext &root);
+	static bool TransformSchemaText(const string &text, string &result);
+	static bool TransformObjectParent(GQLParser::CatalogObjectParentReferenceContext *parent, string &schema);
+	static bool TransformGraphName(antlr4::ParserRuleContext &name, GqlIdentifier &result);
+	bool TransformGraphExpression(GQLParser::GraphExpressionContext *expression, GqlCatalogReference &result,
+	                              bool &current);
+	static bool TransformGraphTypeReference(GQLParser::GraphTypeReferenceContext *reference,
+	                                        GqlCatalogReference &result);
 
 	shared_ptr<GqlInsertStatement> TransformInsert(GQLParser::InsertStatementContext &context, bool allow_expressions);
 	bool TransformInsertElement(GQLParser::InsertElementPatternFillerContext *filler, GqlInsertElement &element,
@@ -37,6 +51,8 @@ private:
 	                                GqlGraphSchemaDefinition &result);
 	bool TransformNodeType(GQLParser::NodeTypeSpecificationContext &context, GqlGraphElementDefinition &result);
 	bool TransformEdgeType(GQLParser::EdgeTypeSpecificationContext &context, GqlGraphElementDefinition &result);
+	bool TransformEndpointType(antlr4::ParserRuleContext *alias, GQLParser::NodeTypeFillerContext *filler,
+	                           GqlIdentifier &result_alias, vector<GqlIdentifier> &result_labels);
 	bool TransformNodeTypeFiller(GQLParser::NodeTypeFillerContext *filler, GqlGraphElementDefinition &result);
 	bool TransformEdgeTypeFiller(GQLParser::EdgeTypeFillerContext *filler, GqlGraphElementDefinition &result);
 	bool TransformGraphTypeLabels(GQLParser::LabelSetPhraseContext *phrase, vector<GqlIdentifier> &result);

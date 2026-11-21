@@ -147,6 +147,9 @@ static void SetGqlOptimizer(ClientContext &, SetScope, Value &parameter) {
 
 static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(GqlGraphsFunction());
+	loader.RegisterFunction(GqlSchemasFunction());
+	loader.RegisterFunction(GqlGraphTypesFunction());
+	loader.RegisterFunction(GqlFocusGraphFunction());
 	loader.RegisterFunction(GqlReferencedKeysFunction());
 	loader.RegisterFunction(GqlReferencedCacheStatsFunction());
 	loader.RegisterFunction(GqlNeighborsFunction());
@@ -188,8 +191,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(GqlMergeIdFunction());
 	loader.RegisterFunction(GqlMutationControlFunction());
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
-	config.AddExtensionOption("gql_optimizer",
-	                          "Graph access planner: cost-based search (default) or legacy",
+	config.AddExtensionOption("gql_optimizer", "Graph access planner: cost-based search (default) or legacy",
 	                          LogicalType::VARCHAR, Value("cost"), SetGqlOptimizer);
 	config.AddExtensionOption("gql_graph_layout",
 	                          "Test labels by vertex ID range and plan with per-label relationship counts",

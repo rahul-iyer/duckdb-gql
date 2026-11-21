@@ -14,6 +14,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/simplified_token.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
@@ -22,6 +23,7 @@
 #include "gql_import.hpp"
 #include "gql_lowerer.hpp"
 #include "gql_mutation.hpp"
+#include "gql_sql_utils.hpp"
 #include "gql_storage.hpp"
 #include "gql_transformer.hpp"
 
@@ -250,8 +252,37 @@ public:
 	idx_t location = 0;
 };
 
+// CREATE SCHEMA and DROP SCHEMA are also SQL commands. A GQL schema name is an
+// absolute directory path, so it always starts with a solidus.
+static bool StartsWithGqlSchemaCommand(const string &query) {
+	for (auto verb : {"CREATE", "DROP"}) {
+		idx_t offset;
+		if (!StartsWithGqlKeywords(query, {verb, "SCHEMA"}, &offset)) {
+			continue;
+		}
+		idx_t conditional_offset = offset;
+		if (string(verb) == "CREATE" ? ConsumeGqlKeyword(query, conditional_offset, "IF") &&
+		                                   ConsumeGqlKeyword(query, conditional_offset, "NOT") &&
+		                                   ConsumeGqlKeyword(query, conditional_offset, "EXISTS")
+		                             : ConsumeGqlKeyword(query, conditional_offset, "IF") &&
+		                                   ConsumeGqlKeyword(query, conditional_offset, "EXISTS")) {
+			offset = conditional_offset;
+		}
+		offset = SkipGqlTrivia(query, offset);
+		return offset < query.size() && query[offset] == '/';
+	}
+	return false;
+}
+
 static bool StartsWithGqlCommand(const string &query) {
-	return StartsWithGqlKeywords(query, {"CREATE", "GRAPH"}) ||
+	return StartsWithGqlKeywords(query, {"CREATE", "GRAPH"}) || StartsWithGqlSchemaCommand(query) ||
+	       StartsWithGqlKeywords(query, {"CREATE", "OR", "REPLACE", "GRAPH"}) ||
+	       StartsWithGqlKeywords(query, {"CREATE", "OR", "REPLACE", "PROPERTY", "GRAPH"}) ||
+	       StartsWithGqlKeywords(query, {"SESSION", "SET", "SCHEMA"}) ||
+	       StartsWithGqlKeywords(query, {"SESSION", "RESET"}) || StartsWithGqlKeywords(query, {"AT"}) ||
+	       // SQL's USE names only a database; a GQL USE clause precedes the statement it focuses.
+	       (StartsWithGqlKeywords(query, {"USE"}) &&
+	        (ContainsUnquotedKeyword(query, "MATCH") || ContainsUnquotedKeyword(query, "INSERT"))) ||
 	       StartsWithGqlKeywords(query, {"CREATE", "PROPERTY", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"DROP", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"DROP", "PROPERTY", "GRAPH"}) ||
@@ -1764,10 +1795,10 @@ static identifier_map_t<idx_t> GqlParameterMap(const GqlStatement &statement) {
 		return result;
 	}
 	auto is_position = [](const string &name) {
-		return std::all_of(name.begin(), name.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); });
+		return std::all_of(name.begin(), name.end(),
+		                   [](char c) { return std::isdigit(static_cast<unsigned char>(c)); });
 	};
-	const bool mutation = statement.type == GqlStatementType::MATCH &&
-	                      statement.Cast<GqlMatchStatement>().has_mutation;
+	const bool mutation = statement.type == GqlStatementType::MATCH && statement.Cast<GqlMatchStatement>().has_mutation;
 	if (statement.type != GqlStatementType::MATCH || mutation) {
 		throw NotImplementedException("GQL parameters are only supported in read-only MATCH statements");
 	}
@@ -1788,7 +1819,7 @@ ParserExtensionParseResult GqlParse(ParserExtensionInfo *, const string &query) 
 	}
 
 	auto gql_query = StripTerminator(query);
-	auto referenced_offset = StartsWithGqlKeywords(gql_query, {"CREATE", "GRAPH"})
+	auto referenced_offset = StartsWithGqlKeywords(gql_query, {"CREATE"}) || StartsWithGqlKeywords(gql_query, {"AT"})
 	                             ? FindReferencedGraphClause(gql_query)
 	                             : DConstants::INVALID_INDEX;
 	if (referenced_offset != DConstants::INVALID_INDEX) {
@@ -2085,13 +2116,148 @@ static bool TryParseGqlExplain(const string &query, ParserOptions &options, GqlE
 	return true;
 }
 
-ParserExtensionPlanResult GqlPlan(ParserExtensionInfo *, ClientContext &,
+static const char *SchemaSourceName(GqlGraphSchemaSource source) {
+	switch (source) {
+	case GqlGraphSchemaSource::DECLARED:
+		return "DECLARED";
+	case GqlGraphSchemaSource::GRAPH_TYPE:
+		return "GRAPH_TYPE";
+	case GqlGraphSchemaSource::LIKE_GRAPH:
+		return "LIKE_GRAPH";
+	case GqlGraphSchemaSource::COPY_OF_GRAPH_TYPE:
+		return "COPY_OF_GRAPH_TYPE";
+	}
+	throw InternalException("Unknown GQL graph schema source");
+}
+
+static bool SameLabelSet(const vector<GqlIdentifier> &left, const vector<GqlIdentifier> &right) {
+	if (left.size() != right.size()) {
+		return false;
+	}
+	for (const auto &label : left) {
+		bool found = false;
+		for (const auto &other : right) {
+			found = found || other.value == label.value;
+		}
+		if (!found) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Gives an edge endpoint written as a label set, as in (:Person)-[:KNOWS]->(:Person),
+//! the alias of the one node type with exactly those labels, or else those key labels.
+static void ResolveEndpointLabels(vector<GqlGraphElementDefinition> &elements) {
+	auto resolve = [&](const GqlGraphElementDefinition &edge, const vector<GqlIdentifier> &labels,
+	                   GqlIdentifier &alias) {
+		if (labels.empty()) {
+			return;
+		}
+		for (bool by_key : {false, true}) {
+			const GqlGraphElementDefinition *match = nullptr;
+			for (const auto &node : elements) {
+				if (node.kind != GqlPatternElementType::VERTEX ||
+				    (by_key ? node.key_labels.empty() || !SameLabelSet(node.key_labels, labels)
+				            : !SameLabelSet(node.labels, labels))) {
+					continue;
+				}
+				if (match) {
+					throw BinderException("Typed graph edge '%s' endpoint labels match more than one node type",
+					                      edge.type_name.value);
+				}
+				match = &node;
+			}
+			if (match) {
+				alias = match->local_alias;
+				return;
+			}
+		}
+		throw BinderException("Typed graph edge '%s' endpoint labels match no node type", edge.type_name.value);
+	};
+	for (auto &element : elements) {
+		if (element.kind == GqlPatternElementType::EDGE) {
+			resolve(element, element.source_labels, element.source_alias);
+			resolve(element, element.target_labels, element.target_alias);
+		}
+	}
+}
+
+//! Encodes element types as the parallel lists gql_create_graph and gql_create_graph_type read.
+static void AppendElementPayload(vector<Value> &parameters, const vector<GqlGraphElementDefinition> &elements) {
+	vector<Value> element_kinds;
+	vector<Value> type_names;
+	vector<Value> local_aliases;
+	vector<Value> source_aliases;
+	vector<Value> target_aliases;
+	vector<Value> directions;
+	vector<Value> label_element_indices;
+	vector<Value> label_names;
+	vector<Value> property_element_indices;
+	vector<Value> property_names;
+	vector<Value> property_types;
+	vector<Value> property_nullables;
+	for (idx_t element_index = 0; element_index < elements.size(); element_index++) {
+		auto &element = elements[element_index];
+		element_kinds.emplace_back(element.kind == GqlPatternElementType::VERTEX ? "NODE" : "EDGE");
+		type_names.emplace_back(element.type_name.value);
+		local_aliases.emplace_back(element.local_alias.value);
+		source_aliases.emplace_back(element.source_alias.value);
+		target_aliases.emplace_back(element.target_alias.value);
+		directions.emplace_back(element.kind == GqlPatternElementType::VERTEX  ? "NONE"
+		                        : element.direction == GqlEdgeDirection::RIGHT ? "RIGHT"
+		                        : element.direction == GqlEdgeDirection::LEFT  ? "LEFT"
+		                                                                       : "ANY");
+		for (auto &label : element.labels) {
+			label_element_indices.emplace_back(Value::UBIGINT(element_index));
+			label_names.emplace_back(label.value);
+		}
+		for (auto &property : element.properties) {
+			property_element_indices.emplace_back(Value::UBIGINT(element_index));
+			property_names.emplace_back(property.name.value);
+			property_types.emplace_back(property.gql_type);
+			property_nullables.emplace_back(property.nullable);
+		}
+	}
+	parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(element_kinds)));
+	parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(type_names)));
+	parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(local_aliases)));
+	parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(source_aliases)));
+	parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(target_aliases)));
+	parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(directions)));
+	parameters.emplace_back(Value::LIST(LogicalType::UBIGINT, std::move(label_element_indices)));
+	parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(label_names)));
+	parameters.emplace_back(Value::LIST(LogicalType::UBIGINT, std::move(property_element_indices)));
+	parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(property_names)));
+	parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(property_types)));
+	parameters.emplace_back(Value::LIST(LogicalType::BOOLEAN, std::move(property_nullables)));
+}
+
+static void AppendKeyLabelPayload(vector<Value> &parameters, const vector<GqlGraphElementDefinition> &elements) {
+	vector<Value> indices;
+	vector<Value> names;
+	for (idx_t element_index = 0; element_index < elements.size(); element_index++) {
+		for (auto &label : elements[element_index].key_labels) {
+			indices.emplace_back(Value::UBIGINT(element_index));
+			names.emplace_back(label.value);
+		}
+	}
+	parameters.emplace_back(Value::LIST(LogicalType::UBIGINT, std::move(indices)));
+	parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(names)));
+}
+
+ParserExtensionPlanResult GqlPlan(ParserExtensionInfo *, ClientContext &context,
                                   unique_ptr<ParserExtensionParseData> parse_data) {
 	auto gql_ptr = dynamic_cast<GqlParseData *>(parse_data.get());
 	if (!gql_ptr || !gql_ptr->statement) {
 		throw InternalException("Invalid GQL parser data");
 	}
 	auto &statement = *gql_ptr->statement;
+	// Unqualified catalog names resolve against the statement's AT schema, else the session's.
+	auto base_schema = GqlStatementSchema(context, statement.at_schema, statement.has_at_schema);
+	auto resolve = [&](const string &schema, const string &name) {
+		return GqlCatalogObjectName(GqlResolveSchemaPath(base_schema, schema), name);
+	};
 	ParserExtensionPlanResult result;
 	result.requires_valid_transaction = true;
 	result.return_type = StatementReturnType::QUERY_RESULT;
@@ -2099,57 +2265,14 @@ ParserExtensionPlanResult GqlPlan(ParserExtensionInfo *, ClientContext &,
 	switch (statement.type) {
 	case GqlStatementType::CREATE_GRAPH: {
 		auto &create = statement.Cast<GqlCreateGraphStatement>();
-		vector<Value> element_kinds;
-		vector<Value> type_names;
-		vector<Value> local_aliases;
-		vector<Value> source_aliases;
-		vector<Value> target_aliases;
-		vector<Value> directions;
-		vector<Value> label_element_indices;
-		vector<Value> label_names;
-		vector<Value> property_element_indices;
-		vector<Value> property_names;
-		vector<Value> property_types;
-		vector<Value> property_nullables;
-		for (idx_t element_index = 0; element_index < create.schema.elements.size(); element_index++) {
-			auto &element = create.schema.elements[element_index];
-			element_kinds.emplace_back(element.kind == GqlPatternElementType::VERTEX ? "NODE" : "EDGE");
-			type_names.emplace_back(element.type_name.value);
-			local_aliases.emplace_back(element.local_alias.value);
-			source_aliases.emplace_back(element.source_alias.value);
-			target_aliases.emplace_back(element.target_alias.value);
-			directions.emplace_back(element.kind == GqlPatternElementType::VERTEX  ? "NONE"
-			                        : element.direction == GqlEdgeDirection::RIGHT ? "RIGHT"
-			                        : element.direction == GqlEdgeDirection::LEFT  ? "LEFT"
-			                                                                       : "ANY");
-			for (auto &label : element.labels) {
-				label_element_indices.emplace_back(Value::UBIGINT(element_index));
-				label_names.emplace_back(label.value);
-			}
-			for (auto &property : element.properties) {
-				property_element_indices.emplace_back(Value::UBIGINT(element_index));
-				property_names.emplace_back(property.name.value);
-				property_types.emplace_back(property.gql_type);
-				property_nullables.emplace_back(property.nullable);
-			}
-		}
+		auto elements = create.schema.elements;
+		ResolveEndpointLabels(elements);
 		result.function = GqlCreateGraphFunction();
-		result.parameters.emplace_back(create.graph_name.value);
+		result.parameters.emplace_back(resolve(create.graph_schema, create.graph_name.value));
 		result.parameters.emplace_back(create.if_not_exists);
 		result.parameters.emplace_back(create.schema.kind == GqlGraphSchemaKind::ANY ? "ANY" : "INLINE");
 		result.parameters.emplace_back(create.schema.typed);
-		result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(element_kinds)));
-		result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(type_names)));
-		result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(local_aliases)));
-		result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(source_aliases)));
-		result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(target_aliases)));
-		result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(directions)));
-		result.parameters.emplace_back(Value::LIST(LogicalType::UBIGINT, std::move(label_element_indices)));
-		result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(label_names)));
-		result.parameters.emplace_back(Value::LIST(LogicalType::UBIGINT, std::move(property_element_indices)));
-		result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(property_names)));
-		result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(property_types)));
-		result.parameters.emplace_back(Value::LIST(LogicalType::BOOLEAN, std::move(property_nullables)));
+		AppendElementPayload(result.parameters, elements);
 		result.parameters.emplace_back(create.referenced.present);
 		vector<Value> mapping_kinds;
 		vector<Value> mapping_tables;
@@ -2192,8 +2315,67 @@ ParserExtensionPlanResult GqlPlan(ParserExtensionInfo *, ClientContext &,
 		result.parameters.emplace_back(create.referenced.snapshot_policy);
 		result.parameters.emplace_back(create.referenced.access_mode);
 		result.parameters.emplace_back(create.referenced.validate);
+		result.parameters.emplace_back(create.or_replace);
+		result.parameters.emplace_back(SchemaSourceName(create.schema.source));
+		result.parameters.emplace_back(
+		    create.schema.source == GqlGraphSchemaSource::DECLARED
+		        ? string()
+		        : resolve(create.schema.source_reference.schema, create.schema.source_reference.name.value));
+		result.parameters.emplace_back(create.copy_source.IsEmpty()
+		                                   ? string()
+		                                   : resolve(create.copy_source.schema, create.copy_source.name.value));
+		AppendKeyLabelPayload(result.parameters, elements);
 		return result;
 	}
+	case GqlStatementType::CREATE_GRAPH_TYPE: {
+		auto &create = statement.Cast<GqlCreateGraphTypeStatement>();
+		auto elements = create.schema.elements;
+		ResolveEndpointLabels(elements);
+		result.function = GqlCreateGraphTypeFunction();
+		result.parameters.emplace_back(resolve(create.graph_type.schema, create.graph_type.name.value));
+		result.parameters.emplace_back(create.if_not_exists);
+		result.parameters.emplace_back(create.or_replace);
+		result.parameters.emplace_back(SchemaSourceName(create.schema.source));
+		result.parameters.emplace_back(
+		    create.schema.source == GqlGraphSchemaSource::DECLARED
+		        ? string()
+		        : resolve(create.schema.source_reference.schema, create.schema.source_reference.name.value));
+		AppendElementPayload(result.parameters, elements);
+		AppendKeyLabelPayload(result.parameters, elements);
+		return result;
+	}
+	case GqlStatementType::DROP_GRAPH_TYPE: {
+		auto &drop = statement.Cast<GqlDropGraphTypeStatement>();
+		result.function = GqlDropGraphTypeFunction();
+		result.parameters.emplace_back(resolve(drop.graph_type.schema, drop.graph_type.name.value));
+		result.parameters.emplace_back(drop.if_exists);
+		return result;
+	}
+	case GqlStatementType::CREATE_SCHEMA: {
+		auto &create = statement.Cast<GqlCreateSchemaStatement>();
+		result.function = GqlCreateSchemaFunction();
+		result.parameters.emplace_back(GqlResolveSchemaPath(base_schema, create.schema));
+		result.parameters.emplace_back(create.if_not_exists);
+		return result;
+	}
+	case GqlStatementType::DROP_SCHEMA: {
+		auto &drop = statement.Cast<GqlDropSchemaStatement>();
+		result.function = GqlDropSchemaFunction();
+		result.parameters.emplace_back(GqlResolveSchemaPath(base_schema, drop.schema));
+		result.parameters.emplace_back(drop.if_exists);
+		return result;
+	}
+	case GqlStatementType::SESSION_SET_SCHEMA:
+		result.function = GqlSetSchemaFunction();
+		result.parameters.emplace_back(
+		    GqlResolveSchemaPath(base_schema, statement.Cast<GqlSessionSetSchemaStatement>().schema));
+		return result;
+	case GqlStatementType::SESSION_RESET_SCHEMA:
+		result.function = GqlResetSchemaFunction();
+		return result;
+	case GqlStatementType::SESSION_RESET_CHARACTERISTICS:
+		result.function = GqlResetSessionFunction();
+		return result;
 	case GqlStatementType::ANALYZE_GRAPH:
 		result.function = GqlAnalyzeGraphFunction();
 		result.parameters.emplace_back(statement.Cast<GqlAnalyzeGraphStatement>().graph_name.value);
@@ -2210,14 +2392,14 @@ ParserExtensionPlanResult GqlPlan(ParserExtensionInfo *, ClientContext &,
 	case GqlStatementType::DROP_GRAPH: {
 		auto &drop = statement.Cast<GqlDropGraphStatement>();
 		result.function = GqlDropGraphFunction();
-		result.parameters.emplace_back(drop.graph_name.value);
+		result.parameters.emplace_back(resolve(drop.graph_schema, drop.graph_name.value));
 		result.parameters.emplace_back(drop.if_exists);
 		return result;
 	}
 	case GqlStatementType::SESSION_SET_GRAPH: {
 		auto &set_graph = statement.Cast<GqlSessionSetGraphStatement>();
 		result.function = GqlSetGraphFunction();
-		result.parameters.emplace_back(set_graph.graph_name.value);
+		result.parameters.emplace_back(resolve(set_graph.graph_schema, set_graph.graph_name.value));
 		return result;
 	}
 	case GqlStatementType::SESSION_RESET_GRAPH:
@@ -2334,6 +2516,44 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 		return ParserOverrideResult();
 	}
 
+	// USE focuses this statement on a graph. Lowering reads the focused graph, and a
+	// leading gql_focus_graph statement focuses the lowered statements as they run.
+	string focus_graph;
+	unique_ptr<GqlGraphFocus> lowering_focus;
+	if (!gql_ptr->statement->use_graph.IsEmpty()) {
+		if (!options.context) {
+			throw NotImplementedException("GQL USE requires a client context");
+		}
+		auto &focused = *gql_ptr->statement;
+		auto base_schema = GqlStatementSchema(*options.context, focused.at_schema, focused.has_at_schema);
+		focus_graph = GqlCatalogObjectName(GqlResolveSchemaPath(base_schema, focused.use_graph.schema),
+		                                   focused.use_graph.name.value);
+		// A graph created earlier in the same batch does not exist yet while it is parsed;
+		// gql_focus_graph checks again when the statements run.
+		if (GqlGraphExists(*options.context, focus_graph)) {
+			lowering_focus = make_uniq<GqlGraphFocus>(*options.context, focus_graph);
+		}
+	}
+	auto focus = [&](vector<unique_ptr<SQLStatement>> statements) {
+		if (focus_graph.empty()) {
+			return ParserOverrideResult(std::move(statements));
+		}
+		// The focus statement returns no rows, so the statement's own result stays its result.
+		auto table = GqlQuoteIdentifier("_gql_focus_" +
+		                                StringUtil::Replace(UUID::ToString(UUID::GenerateRandomUUID()), "-", ""));
+		Parser parser(options);
+		parser.ParseQuery("CREATE TEMP TABLE " + table + " AS SELECT success FROM gql_focus_graph(" +
+		                  GqlQuoteLiteral(focus_graph) + ", " + to_string(statements.size()) +
+		                  "::UBIGINT); DROP TABLE temp.main." + table);
+		for (idx_t index = parser.statements.size(); index > 0; index--) {
+			auto &focus_statement = parser.statements[index - 1];
+			focus_statement->query = query;
+			focus_statement->stmt_location = QueryLocation(0, query.size());
+			statements.insert(statements.begin(), std::move(focus_statement));
+		}
+		return ParserOverrideResult(std::move(statements));
+	};
+
 	try {
 		const auto parameter_map = GqlParameterMap(*gql_ptr->statement);
 		// Writes to a referenced graph go to its source tables, which only the selected graph names.
@@ -2355,7 +2575,7 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 				statement->query = query;
 				statement->stmt_location = QueryLocation(0, query.size());
 			}
-			return ParserOverrideResult(std::move(statements));
+			return focus(std::move(statements));
 		}
 		if (gql_ptr->statement->type == GqlStatementType::MERGE) {
 			auto statements = GqlLowerMerge(gql_ptr->statement->Cast<GqlMergeStatement>());
@@ -2363,7 +2583,7 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 				statement->query = query;
 				statement->stmt_location = QueryLocation(0, query.size());
 			}
-			return ParserOverrideResult(std::move(statements));
+			return focus(std::move(statements));
 		}
 		if (gql_ptr->statement->type == GqlStatementType::CALL) {
 			auto &call = gql_ptr->statement->Cast<GqlCallStatement>();
@@ -2373,7 +2593,7 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 				statement->query = query;
 				statement->stmt_location = QueryLocation(0, query.size());
 			}
-			return ParserOverrideResult(std::move(parser.statements));
+			return focus(std::move(parser.statements));
 		}
 		if (gql_ptr->statement->type != GqlStatementType::MATCH) {
 			vector<unique_ptr<SQLStatement>> statements;
@@ -2381,7 +2601,7 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 			statement->query = query;
 			statement->stmt_location = QueryLocation(0, query.size());
 			statements.push_back(std::move(statement));
-			return ParserOverrideResult(std::move(statements));
+			return focus(std::move(statements));
 		}
 		GqlBinder binder;
 		auto &match = gql_ptr->statement->Cast<GqlMatchStatement>();
@@ -2402,7 +2622,7 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 			statement->stmt_location = QueryLocation(0, query.size());
 			statement->named_param_map = parameter_map;
 		}
-		return ParserOverrideResult(std::move(statements));
+		return focus(std::move(statements));
 	} catch (std::exception &error) {
 		throw;
 	}

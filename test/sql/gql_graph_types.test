@@ -1,0 +1,417 @@
+# name: test/sql/gql_graph_types.test
+# description: ISO GQL named graph types, LIKE, AS COPY OF, OR REPLACE, key label sets, and open graphs
+# group: [gql]
+
+load __TEST_DIR__/gql_graph_types.db
+
+require duckgql
+
+query IT
+CREATE GRAPH TYPE social_type AS {
+    (Person :Person {id INT64 NOT NULL, name STRING}),
+    (City :City {name STRING}),
+    (:Person)-[:KNOWS {since INT64}]->(:Person),
+    DIRECTED EDGE TYPE lives (Person)-[:LIVES_IN]->(City)
+}
+----
+true	social_type
+
+query TTIIIT
+SELECT graph_type_name, schema_name, node_type_count, edge_type_count, graph_count, definition FROM gql_graph_types()
+----
+social_type	/	2	2	0	{(person :person {id INT64 NOT NULL, name STRING}), (city :city {name STRING}), (person)-[:knows {since INT64}]->(person), DIRECTED EDGE TYPE lives (person)-[:lives_in]->(city)}
+
+statement error
+CREATE GRAPH TYPE social_type { (A :A) }
+----
+<REGEX>:.*Graph type 'social_type' already exists.*
+
+query IT
+CREATE GRAPH TYPE IF NOT EXISTS social_type { (A :A) }
+----
+true	social_type
+
+statement error
+CREATE GRAPH TYPE bad_endpoint { (A :A), (:B)-[:R]->(A) }
+----
+<REGEX>:.*endpoint labels match no node type.*
+
+statement error
+CREATE GRAPH TYPE bad_property { (A :A {p NOT_A_TYPE}) }
+----
+<REGEX>:.*
+
+# Both :: and TYPED name a graph type; the graph gets its own copy of the element types.
+query IT
+CREATE GRAPH social :: social_type
+----
+true	social
+
+query IT
+CREATE PROPERTY GRAPH social_typed TYPED social_type
+----
+true	social_typed
+
+statement error
+CREATE GRAPH missing_type_graph :: no_such_type
+----
+<REGEX>:.*Graph type 'no_such_type' does not exist.*
+
+query IT
+SESSION SET GRAPH social
+----
+true	social
+
+statement ok
+INSERT (:Person {id: 1, name: 'Ada'})-[:KNOWS {since: 2020}]->(:Person {id: 2, name: 'Grace'})
+
+statement ok
+INSERT (:City {name: 'Oslo'})
+
+# The graph type's element types close the graph.
+statement error
+INSERT (:Planet {name: 'Mars'})
+----
+<REGEX>:.*CHECK constraint failed.*
+
+statement error
+INSERT (:Person {name: 'No id'})
+----
+<REGEX>:.*CHECK constraint failed.*
+
+query I
+SELECT graph_count FROM gql_graph_types() WHERE graph_type_name = 'social_type'
+----
+2
+
+statement error
+DROP GRAPH TYPE social_type
+----
+<REGEX>:.*Graph type 'social_type' cannot be dropped while graph 'social' depends on it.*
+
+statement error
+CREATE OR REPLACE GRAPH TYPE social_type { (A :A) }
+----
+<REGEX>:.*cannot be replaced while graph 'social' depends on it.*
+
+# LIKE copies a graph's element types; AS COPY OF copies its nodes and edges, keeping their IDs.
+query IT
+CREATE GRAPH social_copy LIKE social AS COPY OF social
+----
+true	social_copy
+
+query TIT
+USE social_copy MATCH (a:Person)-[k:KNOWS]->(b:Person) RETURN a.name, k.since, b.name
+----
+Ada	2020	Grace
+
+query I
+USE social_copy MATCH (n) RETURN count(*)
+----
+3
+
+# The copy's ID sequences continue after the copied elements.
+statement ok
+USE social_copy INSERT (:Person {id: 3, name: 'Cy'})
+
+query IT
+USE social_copy MATCH (p:Person) RETURN p.id, p.name ORDER BY p.id
+----
+1	Ada
+2	Grace
+3	Cy
+
+query I
+USE social MATCH (p:Person) RETURN count(*)
+----
+2
+
+# The copy owns its own tables and does not depend on the graph type.
+query T
+SELECT et.ownership FROM gql_internal.graph_element_tables et
+JOIN gql_internal.graphs g USING (graph_id) WHERE g.graph_name = 'social_copy'
+----
+MANAGED
+MANAGED
+
+query I
+SELECT graph_count FROM gql_graph_types() WHERE graph_type_name = 'social_type'
+----
+2
+
+# An open graph may copy a closed one.
+query IT
+CREATE GRAPH open_copy ANY AS COPY OF social
+----
+true	open_copy
+
+query TT
+USE open_copy MATCH (a)-[k]->(b) RETURN a.name, b.name
+----
+Ada	Grace
+
+# A closed copy keeps only declared properties and labels.
+query IT
+CREATE GRAPH TYPE people_only { (Person :Person {id INT64 NOT NULL, name STRING}) }
+----
+true	people_only
+
+statement error
+CREATE GRAPH people_copy :: people_only AS COPY OF social
+----
+<REGEX>:.*CHECK constraint failed.*
+
+query IT
+CREATE GRAPH TYPE no_names { (Person :Person {id INT64 NOT NULL}), (City :City), (Person)-[:KNOWS {since INT64}]->(Person), (Person)-[:LIVES_IN]->(City) }
+----
+true	no_names
+
+statement error
+CREATE GRAPH unnamed :: no_names AS COPY OF social
+----
+<REGEX>:.*Cannot copy node property 'name': the target graph type does not declare it.*
+
+query I
+SELECT count(*) FROM gql_graphs() WHERE graph_name IN ('people_copy', 'unnamed')
+----
+0
+
+statement error
+CREATE GRAPH self_copy ANY AS COPY OF missing_graph
+----
+<REGEX>:.*Graph 'missing_graph' does not exist.*
+
+# CREATE OR REPLACE GRAPH drops the old graph and creates the new one atomically.
+query IT
+CREATE OR REPLACE GRAPH open_copy LIKE social AS COPY OF social_copy
+----
+true	open_copy
+
+query I
+USE open_copy MATCH (p:Person) RETURN count(*)
+----
+3
+
+statement error
+CREATE OR REPLACE GRAPH open_copy ANY AS COPY OF open_copy
+----
+<REGEX>:.*cannot be replaced by a copy of itself.*
+
+query IT
+CREATE OR REPLACE PROPERTY GRAPH brand_new ANY
+----
+true	brand_new
+
+# A graph type can be copied from another graph type or from a closed graph.
+query IT
+CREATE GRAPH TYPE social_type_copy AS COPY OF social_type
+----
+true	social_type_copy
+
+query IT
+CREATE OR REPLACE GRAPH TYPE social_type_copy COPY OF people_only
+----
+true	social_type_copy
+
+query IT
+CREATE GRAPH TYPE from_graph LIKE social_copy
+----
+true	from_graph
+
+query TT
+SELECT graph_type_name, definition FROM gql_graph_types()
+WHERE graph_type_name IN ('social_type_copy', 'from_graph') ORDER BY 1
+----
+from_graph	{(person :person {id INT64 NOT NULL, name STRING}), (city :city {name STRING}), (person)-[:knows {since INT64}]->(person), DIRECTED EDGE TYPE lives (person)-[:lives_in]->(city)}
+social_type_copy	{(person :person {id INT64 NOT NULL, name STRING})}
+
+# Open graphs: ANY, TYPED ANY, and :: ANY PROPERTY GRAPH; LIKE an open graph is open.
+query IT
+CREATE GRAPH open_typed TYPED ANY
+----
+true	open_typed
+
+query IT
+CREATE GRAPH open_colons :: ANY PROPERTY GRAPH
+----
+true	open_colons
+
+query IT
+CREATE GRAPH like_open LIKE open_typed
+----
+true	like_open
+
+statement error
+CREATE GRAPH TYPE from_open LIKE open_typed
+----
+<REGEX>:.*Graph 'open_typed' is open \(ANY\) and has no graph type to copy.*
+
+query TTT
+SELECT g.graph_name, s.schema_kind, s.is_typed FROM gql_internal.graphs g
+JOIN gql_internal.graph_schemas s USING (graph_id)
+WHERE g.graph_name IN ('open_typed', 'open_colons', 'like_open', 'social_copy') ORDER BY 1
+----
+like_open	ANY	false
+open_colons	ANY	false
+open_typed	ANY	false
+social_copy	INLINE	true
+
+# Key label sets: the labels before IMPLIES identify the type, and every element has the implied labels too.
+query IT
+CREATE GRAPH TYPE staff_type {
+    NODE TYPE employee (e :Employee IMPLIES :Person {name STRING NOT NULL}),
+    (m :Manager & Employee IMPLIES :Person {name STRING}),
+    DIRECTED EDGE TYPE reports (e)-[:REPORTS_TO]->(m)
+}
+----
+true	staff_type
+
+query T
+SELECT definition FROM gql_graph_types() WHERE graph_type_name = 'staff_type'
+----
+{NODE TYPE employee (e :employee IMPLIES :person {name STRING NOT NULL}), (m :manager & employee IMPLIES :person {name STRING}), DIRECTED EDGE TYPE reports (e)-[:reports_to]->(m)}
+
+query IT
+CREATE GRAPH staff :: staff_type
+----
+true	staff
+
+statement ok
+USE staff INSERT (:Employee & Person {name: 'E'})-[:REPORTS_TO]->(:Manager & Employee & Person {name: 'M'})
+
+statement error
+USE staff INSERT (:Employee {name: 'Missing implied label'})
+----
+<REGEX>:.*CHECK constraint failed.*
+
+query TT
+USE staff MATCH (e:Employee)-[:REPORTS_TO]->(m:Manager) RETURN e.name, m.name
+----
+E	M
+
+query TT
+SELECT se.type_name, k.label_name FROM gql_internal.graph_schema_key_labels k
+JOIN gql_internal.graph_schema_elements se USING (schema_element_id)
+JOIN gql_internal.graphs g USING (graph_id) WHERE g.graph_name = 'staff' ORDER BY 1, 2
+----
+employee	employee
+m	employee
+m	manager
+
+# Phrase forms of element types, CONNECTING endpoint pairs, and undirected and left-pointing edges.
+query IT
+CREATE GRAPH phrases {
+    NODE TYPE Person :Person {name STRING} AS p,
+    NODE City AS c,
+    DIRECTED EDGE TYPE lives :LIVES_IN CONNECTING (p -> c),
+    UNDIRECTED EDGE TYPE friend :FRIEND CONNECTING (p ~ p),
+    (c)<-[:BORN_IN]-(p)
+}
+----
+true	phrases
+
+query IT
+CREATE GRAPH TYPE phrases_type LIKE phrases
+----
+true	phrases_type
+
+query T
+SELECT definition FROM gql_graph_types() WHERE graph_type_name = 'phrases_type'
+----
+{NODE TYPE person (p :person {name STRING}), NODE TYPE city (c), DIRECTED EDGE TYPE lives (p)-[:lives_in]->(c), (p)~[:friend]~(p), (c)<-[:born_in]-(p)}
+
+# The rendered definition is accepted back.
+query IT
+CREATE GRAPH TYPE phrases_round_trip {NODE TYPE person (p :person {name STRING}), NODE TYPE city (c), DIRECTED EDGE TYPE lives (p)-[:lives_in]->(c), (p)~[:friend]~(p), (c)<-[:born_in]-(p)}
+----
+true	phrases_round_trip
+
+# Graph types live in schemas like graphs do.
+statement ok
+CREATE SCHEMA /types
+
+query IT
+CREATE GRAPH TYPE /types/tiny { (t :T {v INT64}) }
+----
+true	/types/tiny
+
+query IT
+AT /types CREATE GRAPH tiny_graph :: tiny
+----
+true	/types/tiny_graph
+
+statement error
+DROP SCHEMA /types
+----
+<REGEX>:.*Schema '/types' is not empty.*
+
+statement ok
+BEGIN
+
+statement error
+CREATE GRAPH TYPE in_transaction { (A :A) }
+----
+<REGEX>:.*CREATE GRAPH TYPE is not eligible inside an explicit transaction.*
+
+statement ok
+ROLLBACK
+
+restart
+
+# Graph types, their dependents, and copied data persist.
+query TI
+SELECT graph_type_name, graph_count FROM gql_graph_types() ORDER BY 1
+----
+/types/tiny	1
+from_graph	0
+no_names	0
+people_only	0
+phrases_round_trip	0
+phrases_type	0
+social_type	2
+social_type_copy	0
+staff_type	1
+
+query I
+USE social_copy MATCH (n) RETURN count(*)
+----
+4
+
+statement error
+DROP GRAPH TYPE /types/tiny
+----
+<REGEX>:.*cannot be dropped while graph '/types/tiny_graph' depends on it.*
+
+statement ok
+DROP GRAPH /types/tiny_graph
+
+query IT
+DROP GRAPH TYPE /types/tiny
+----
+true	/types/tiny
+
+query IT
+DROP GRAPH TYPE IF EXISTS /types/tiny
+----
+true	/types/tiny
+
+statement error
+DROP GRAPH TYPE /types/tiny
+----
+<REGEX>:.*Graph type '/types/tiny' does not exist.*
+
+query IT
+DROP SCHEMA /types
+----
+true	/types
+
+statement ok
+DROP GRAPH social
+
+statement ok
+DROP GRAPH social_typed
+
+query IT
+DROP PROPERTY GRAPH TYPE social_type
+----
+true	social_type

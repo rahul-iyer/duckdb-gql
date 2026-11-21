@@ -12,6 +12,7 @@
 #include "duckdb/main/query_result.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -20,10 +21,17 @@ namespace duckdb {
 static constexpr const char *GQL_STATE_KEY = "gql_client_state";
 
 struct GqlClientState : ClientContextState {
+	void QueryBegin(ClientContext &context) override {
+		running_query = context.GetCurrentQuery();
+	}
+
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+		running_query.clear();
 		if (!error || !error->HasError()) {
 			return;
 		}
+		focus_graph.clear();
+		focus_query.clear();
 		auto owned_transaction = mutation_owned_transaction;
 		mutation_owned_transaction = false;
 		mutation_command_id.clear();
@@ -33,12 +41,106 @@ struct GqlClientState : ClientContextState {
 	}
 
 	string graph_name;
+	//! The session's current schema; the home schema is the root.
+	string schema_name = "/";
+	string running_query;
+	//! A USE focus holds while the statements lowered from its query run: as one query when
+	//! DuckDB runs the expansion together, or as several queries sharing its text otherwise.
+	string focus_graph;
+	string focus_query;
+	//! Set while a USE statement is lowered.
+	bool lowering_focus = false;
 	string mutation_command_id;
 	bool mutation_owned_transaction = false;
 };
 
+static shared_ptr<GqlClientState> GetClientState(ClientContext &context) {
+	return context.registered_state->GetOrCreate<GqlClientState>(GQL_STATE_KEY);
+}
+
 string GqlGetSelectedGraph(ClientContext &context) {
-	return context.registered_state->GetOrCreate<GqlClientState>(GQL_STATE_KEY)->graph_name;
+	auto state = GetClientState(context);
+	if (state->lowering_focus || (!state->focus_query.empty() && state->focus_query == state->running_query)) {
+		return state->focus_graph;
+	}
+	return state->graph_name;
+}
+
+string GqlGetSessionSchema(ClientContext &context) {
+	return GetClientState(context)->schema_name;
+}
+
+GqlGraphFocus::GqlGraphFocus(ClientContext &context, const string &graph_name) : state(GetClientState(context)) {
+	previous_graph = state->focus_graph;
+	previous_lowering = state->lowering_focus;
+	state->focus_graph = graph_name;
+	state->lowering_focus = true;
+}
+
+GqlGraphFocus::~GqlGraphFocus() {
+	state->focus_graph = std::move(previous_graph);
+	state->lowering_focus = previous_lowering;
+}
+
+bool GqlGraphExists(ClientContext &context, const string &graph_name) {
+	Connection connection(*context.db);
+	auto catalog = GqlQuery(connection, "SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() "
+	                                    "AND schema_name = 'gql_internal' AND table_name = 'graphs'");
+	if (catalog->GetValue(0, 0).GetValue<int64_t>() == 0) {
+		return false;
+	}
+	return GqlQuery(connection,
+	                "SELECT count(*) FROM gql_internal.graphs WHERE graph_name = " + GqlQuoteLiteral(graph_name))
+	           ->GetValue(0, 0)
+	           .GetValue<int64_t>() != 0;
+}
+
+string GqlResolveSchemaPath(const string &base, const string &reference) {
+	if (reference.empty() || reference == ".") {
+		return base;
+	}
+	if (reference[0] == '/') {
+		return reference;
+	}
+	vector<string> segments;
+	for (auto &part : StringUtil::Split(base, '/')) {
+		if (!part.empty()) {
+			segments.push_back(std::move(part));
+		}
+	}
+	for (const auto &part : StringUtil::Split(reference, '/')) {
+		if (part.empty()) {
+			continue;
+		}
+		if (part == "..") {
+			if (segments.empty()) {
+				throw InvalidInputException("Schema reference '%s' leads above the root directory", reference);
+			}
+			segments.pop_back();
+		} else {
+			segments.push_back(part);
+		}
+	}
+	return "/" + StringUtil::Join(segments, "/");
+}
+
+string GqlStatementSchema(ClientContext &context, const string &at_schema, bool has_at_schema) {
+	auto session = GqlGetSessionSchema(context);
+	return has_at_schema ? GqlResolveSchemaPath(session, at_schema) : session;
+}
+
+string GqlCatalogObjectName(const string &schema, const string &name) {
+	// Objects in the home schema keep their bare names, as graphs had before schemas.
+	return schema == "/" ? name : schema + "/" + name;
+}
+
+//! The schema an object's catalog name places it in.
+static string CatalogObjectSchema(const string &object_name) {
+	if (object_name.empty() || object_name[0] != '/') {
+		return "/";
+	}
+	auto slash = object_name.rfind('/');
+	return slash == 0 ? "/" : object_name.substr(0, slash);
 }
 
 static constexpr const char *GRAPH_SOURCES_COLUMNS =
@@ -59,11 +161,12 @@ static void RebuildGraphSources(Connection &connection, const string &pinned_sna
 	}
 	try {
 		GqlQuery(connection, "CREATE TABLE gql_internal.graph_sources_rebuilt " + string(GRAPH_SOURCES_COLUMNS));
-		GqlQuery(connection, "INSERT INTO gql_internal.graph_sources_rebuilt "
-		                     "SELECT graph_id, source_kind, source_catalog, snapshot_policy, " +
-		                         pinned_snapshot +
-		                         ", access_mode, registered_snapshot_id, last_validated_snapshot_id, schema_fingerprint "
-		                         "FROM gql_internal.graph_sources");
+		GqlQuery(connection,
+		         "INSERT INTO gql_internal.graph_sources_rebuilt "
+		         "SELECT graph_id, source_kind, source_catalog, snapshot_policy, " +
+		             pinned_snapshot +
+		             ", access_mode, registered_snapshot_id, last_validated_snapshot_id, schema_fingerprint "
+		             "FROM gql_internal.graph_sources");
 		GqlQuery(connection, "DROP TABLE gql_internal.graph_sources");
 		GqlQuery(connection, "ALTER TABLE gql_internal.graph_sources_rebuilt RENAME TO graph_sources");
 		if (own_transaction) {
@@ -250,9 +353,10 @@ void GqlEnsureStorage(Connection &connection) {
 		RebuildGraphSources(connection, "NULL");
 	}
 	// Graph sources once allowed only READ_ONLY, and DuckDB can't drop a CHECK in place.
-	auto read_only_check = GqlQuery(connection, "SELECT count(*) FROM duckdb_constraints() WHERE database_name = "
-	                                            "current_database() AND schema_name = 'gql_internal' AND table_name = "
-	                                            "'graph_sources' AND constraint_text LIKE '%access_mode = ''READ_ONLY''%'");
+	auto read_only_check =
+	    GqlQuery(connection, "SELECT count(*) FROM duckdb_constraints() WHERE database_name = "
+	                         "current_database() AND schema_name = 'gql_internal' AND table_name = "
+	                         "'graph_sources' AND constraint_text LIKE '%access_mode = ''READ_ONLY''%'");
 	if (read_only_check->GetValue(0, 0).GetValue<int64_t>() > 0) {
 		RebuildGraphSources(connection, "pinned_snapshot_id");
 	}
@@ -261,6 +365,51 @@ void GqlEnsureStorage(Connection &connection) {
 	                     "discriminator_kind VARCHAR NOT NULL, discriminator_value VARCHAR, "
 	                     "PRIMARY KEY(element_table_id, schema_element_id), "
 	                     "CHECK (discriminator_kind = 'STATIC' AND discriminator_value IS NULL))");
+	GqlQuery(connection, "CREATE SEQUENCE IF NOT EXISTS gql_internal.graph_type_id_seq START 1");
+	// GQL catalog schemas other than the home schema "/", which always exists.
+	GqlQuery(connection, "CREATE TABLE IF NOT EXISTS gql_internal.schemas ("
+	                     "schema_name VARCHAR PRIMARY KEY, "
+	                     "created_at TIMESTAMP NOT NULL DEFAULT current_timestamp)");
+	GqlQuery(connection, "CREATE TABLE IF NOT EXISTS gql_internal.graph_types ("
+	                     "graph_type_id UBIGINT PRIMARY KEY DEFAULT nextval('gql_internal.graph_type_id_seq'), "
+	                     "graph_type_name VARCHAR NOT NULL UNIQUE, "
+	                     "created_at TIMESTAMP NOT NULL DEFAULT current_timestamp)");
+	GqlQuery(connection, "CREATE TABLE IF NOT EXISTS gql_internal.graph_type_elements ("
+	                     "graph_type_id UBIGINT NOT NULL, "
+	                     "element_ordinal UBIGINT NOT NULL, "
+	                     "element_kind VARCHAR NOT NULL, "
+	                     "type_name VARCHAR NOT NULL, "
+	                     "local_alias VARCHAR, "
+	                     "source_alias VARCHAR, "
+	                     "target_alias VARCHAR, "
+	                     "direction VARCHAR NOT NULL, "
+	                     "PRIMARY KEY(graph_type_id, element_ordinal), "
+	                     "UNIQUE(graph_type_id, element_kind, type_name), "
+	                     "CHECK (element_kind IN ('NODE', 'EDGE')), "
+	                     "CHECK (direction IN ('NONE', 'RIGHT', 'LEFT', 'ANY')))");
+	GqlQuery(connection, "CREATE TABLE IF NOT EXISTS gql_internal.graph_type_labels ("
+	                     "graph_type_id UBIGINT NOT NULL, "
+	                     "element_ordinal UBIGINT NOT NULL, "
+	                     "label_ordinal UBIGINT NOT NULL, "
+	                     "label_name VARCHAR NOT NULL, "
+	                     "is_key BOOLEAN NOT NULL, "
+	                     "PRIMARY KEY(graph_type_id, element_ordinal, label_name))");
+	GqlQuery(connection, "CREATE TABLE IF NOT EXISTS gql_internal.graph_type_properties ("
+	                     "graph_type_id UBIGINT NOT NULL, "
+	                     "element_ordinal UBIGINT NOT NULL, "
+	                     "property_ordinal UBIGINT NOT NULL, "
+	                     "property_name VARCHAR NOT NULL, "
+	                     "gql_type VARCHAR NOT NULL, "
+	                     "nullable BOOLEAN NOT NULL, "
+	                     "PRIMARY KEY(graph_type_id, element_ordinal, property_name))");
+	// A graph created with a named graph type depends on it until the graph is dropped.
+	GqlQuery(connection, "CREATE TABLE IF NOT EXISTS gql_internal.graph_type_bindings ("
+	                     "graph_id UBIGINT PRIMARY KEY, "
+	                     "graph_type_id UBIGINT NOT NULL)");
+	GqlQuery(connection, "CREATE TABLE IF NOT EXISTS gql_internal.graph_schema_key_labels ("
+	                     "schema_element_id UBIGINT NOT NULL, "
+	                     "label_name VARCHAR NOT NULL, "
+	                     "PRIMARY KEY(schema_element_id, label_name))");
 	GqlQuery(connection, "INSERT INTO gql_internal.graph_storage (graph_id, storage_mode, schema_version, csr_policy) "
 	                     "SELECT graph_id, 'EMPTY', 0, 'DISABLED' FROM gql_internal.graphs ON CONFLICT DO NOTHING");
 	GqlQuery(connection, "INSERT INTO gql_internal.graph_schemas (graph_id, schema_kind, is_typed) "
@@ -309,12 +458,15 @@ struct GraphSchemaElement {
 	string target_alias;
 	string direction;
 	vector<string> labels;
+	//! The labels that identify the element type, a subset of labels; empty without a key label set.
+	vector<string> key_labels;
 	vector<GraphSchemaProperty> properties;
 
 	bool operator==(const GraphSchemaElement &other) const {
 		return kind == other.kind && type_name == other.type_name && local_alias == other.local_alias &&
 		       source_alias == other.source_alias && target_alias == other.target_alias &&
-		       direction == other.direction && labels == other.labels && properties == other.properties;
+		       direction == other.direction && labels == other.labels && key_labels == other.key_labels &&
+		       properties == other.properties;
 	}
 };
 
@@ -571,15 +723,22 @@ struct CreateGraphBindData : TableFunctionData {
 	}
 
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<CreateGraphBindData>(graph_name, conditional, schema_kind, typed, elements, referenced,
-		                                      referenced_mapping);
+		auto result = make_uniq<CreateGraphBindData>(graph_name, conditional, schema_kind, typed, elements, referenced,
+		                                             referenced_mapping);
+		result->or_replace = or_replace;
+		result->schema_source = schema_source;
+		result->schema_source_name = schema_source_name;
+		result->copy_source = copy_source;
+		return std::move(result);
 	}
 
 	bool Equals(const FunctionData &other_p) const override {
 		auto other = dynamic_cast<const CreateGraphBindData *>(&other_p);
 		return other && graph_name == other->graph_name && conditional == other->conditional &&
 		       schema_kind == other->schema_kind && typed == other->typed && elements == other->elements &&
-		       referenced == other->referenced;
+		       referenced == other->referenced && or_replace == other->or_replace &&
+		       schema_source == other->schema_source && schema_source_name == other->schema_source_name &&
+		       copy_source == other->copy_source;
 	}
 
 	string graph_name;
@@ -589,6 +748,33 @@ struct CreateGraphBindData : TableFunctionData {
 	vector<GraphSchemaElement> elements;
 	bool referenced;
 	GqlReferencedTableMapping referenced_mapping;
+	bool or_replace = false;
+	//! DECLARED, GRAPH_TYPE or LIKE_GRAPH; the latter two copy schema_source_name's element types.
+	string schema_source = "DECLARED";
+	string schema_source_name;
+	//! The graph whose nodes and edges are copied into the new graph; empty for none.
+	string copy_source;
+};
+
+struct CreateGraphTypeBindData : TableFunctionData {
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<CreateGraphTypeBindData>(*this);
+	}
+
+	bool Equals(const FunctionData &other_p) const override {
+		auto other = dynamic_cast<const CreateGraphTypeBindData *>(&other_p);
+		return other && graph_type_name == other->graph_type_name && conditional == other->conditional &&
+		       or_replace == other->or_replace && source == other->source && source_name == other->source_name &&
+		       elements == other->elements;
+	}
+
+	string graph_type_name;
+	bool conditional = false;
+	bool or_replace = false;
+	//! DECLARED, COPY_OF_GRAPH_TYPE or LIKE_GRAPH.
+	string source;
+	string source_name;
+	vector<GraphSchemaElement> elements;
 };
 
 struct PropertyIndexBindData : TableFunctionData {
@@ -679,48 +865,12 @@ static vector<bool> ReadCreateGraphBooleans(const Value &value) {
 	return result;
 }
 
-static unique_ptr<FunctionData> CreateGraphBind(ClientContext &, TableFunctionBindInput &input,
-                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
-	if (input.inputs.size() != 31 || input.inputs[0].IsNull() || input.inputs[1].IsNull() || input.inputs[2].IsNull() ||
-	    input.inputs[3].IsNull()) {
-		throw BinderException("Invalid CREATE GRAPH schema payload");
-	}
-	auto graph_name = input.inputs[0].GetValue<string>();
-	auto conditional = input.inputs[1].GetValue<bool>();
-	auto schema_kind = input.inputs[2].GetValue<string>();
-	auto typed = input.inputs[3].GetValue<bool>();
-	auto element_kinds = ReadCreateGraphStrings(input.inputs[4]);
-	auto type_names = ReadCreateGraphStrings(input.inputs[5]);
-	auto local_aliases = ReadCreateGraphStrings(input.inputs[6]);
-	auto source_aliases = ReadCreateGraphStrings(input.inputs[7]);
-	auto target_aliases = ReadCreateGraphStrings(input.inputs[8]);
-	auto directions = ReadCreateGraphStrings(input.inputs[9]);
-	if (graph_name.empty()) {
-		throw BinderException("A graph name is required");
-	}
-	if ((schema_kind != "ANY" && schema_kind != "INLINE") || (schema_kind == "ANY" && typed) ||
-	    (schema_kind == "INLINE" && !typed)) {
-		throw BinderException("Invalid CREATE GRAPH schema kind");
-	}
-	auto element_count = element_kinds.size();
-	if (type_names.size() != element_count || local_aliases.size() != element_count ||
-	    source_aliases.size() != element_count || target_aliases.size() != element_count ||
-	    directions.size() != element_count || (schema_kind == "ANY" && element_count != 0) ||
-	    (schema_kind == "INLINE" && element_count == 0)) {
-		throw BinderException("Invalid typed graph element schema");
-	}
-
-	vector<GraphSchemaElement> elements(element_count);
+//! Checks that element types are well formed: distinct type names and node aliases,
+//! and edges whose endpoints name declared node types.
+static void ValidateSchemaElements(const vector<GraphSchemaElement> &elements) {
 	std::unordered_set<string> element_names;
 	std::unordered_set<string> node_aliases;
-	for (idx_t index = 0; index < element_count; index++) {
-		auto &element = elements[index];
-		element.kind = element_kinds[index];
-		element.type_name = type_names[index];
-		element.local_alias = local_aliases[index];
-		element.source_alias = source_aliases[index];
-		element.target_alias = target_aliases[index];
-		element.direction = directions[index];
+	for (const auto &element : elements) {
 		if ((element.kind != "NODE" && element.kind != "EDGE") || element.type_name.empty() ||
 		    (element.direction != "NONE" && element.direction != "RIGHT" && element.direction != "LEFT" &&
 		     element.direction != "ANY") ||
@@ -735,6 +885,13 @@ static unique_ptr<FunctionData> CreateGraphBind(ClientContext &, TableFunctionBi
 		} else if (element.direction == "NONE" || element.source_alias.empty() || element.target_alias.empty()) {
 			throw BinderException("Typed graph edge '%s' requires source and target node aliases", element.type_name);
 		}
+		std::unordered_set<string> labels(element.labels.begin(), element.labels.end());
+		for (const auto &key : element.key_labels) {
+			if (labels.find(key) == labels.end()) {
+				throw BinderException("Typed graph element '%s' key label '%s' is not one of its labels",
+				                      element.type_name, key);
+			}
+		}
 	}
 	for (const auto &element : elements) {
 		if (element.kind == "EDGE" && (node_aliases.find(element.source_alias) == node_aliases.end() ||
@@ -742,9 +899,36 @@ static unique_ptr<FunctionData> CreateGraphBind(ClientContext &, TableFunctionBi
 			throw BinderException("Typed graph edge '%s' references an unknown node alias", element.type_name);
 		}
 	}
+}
 
-	auto label_indices = ReadCreateGraphIndices(input.inputs[10]);
-	auto label_names = ReadCreateGraphStrings(input.inputs[11]);
+//! Reads the element type payload the planner encodes as parallel lists: twelve lists
+//! starting at offset, then key label element indices and names starting at key_offset.
+static vector<GraphSchemaElement> ReadSchemaElements(const vector<Value> &inputs, idx_t offset, idx_t key_offset) {
+	auto element_kinds = ReadCreateGraphStrings(inputs[offset]);
+	auto type_names = ReadCreateGraphStrings(inputs[offset + 1]);
+	auto local_aliases = ReadCreateGraphStrings(inputs[offset + 2]);
+	auto source_aliases = ReadCreateGraphStrings(inputs[offset + 3]);
+	auto target_aliases = ReadCreateGraphStrings(inputs[offset + 4]);
+	auto directions = ReadCreateGraphStrings(inputs[offset + 5]);
+	auto element_count = element_kinds.size();
+	if (type_names.size() != element_count || local_aliases.size() != element_count ||
+	    source_aliases.size() != element_count || target_aliases.size() != element_count ||
+	    directions.size() != element_count) {
+		throw BinderException("Invalid typed graph element schema");
+	}
+	vector<GraphSchemaElement> elements(element_count);
+	for (idx_t index = 0; index < element_count; index++) {
+		auto &element = elements[index];
+		element.kind = element_kinds[index];
+		element.type_name = type_names[index];
+		element.local_alias = local_aliases[index];
+		element.source_alias = source_aliases[index];
+		element.target_alias = target_aliases[index];
+		element.direction = directions[index];
+	}
+
+	auto label_indices = ReadCreateGraphIndices(inputs[offset + 6]);
+	auto label_names = ReadCreateGraphStrings(inputs[offset + 7]);
 	if (label_indices.size() != label_names.size()) {
 		throw BinderException("Invalid typed graph label schema");
 	}
@@ -757,10 +941,10 @@ static unique_ptr<FunctionData> CreateGraphBind(ClientContext &, TableFunctionBi
 		elements[label_indices[index]].labels.push_back(label_names[index]);
 	}
 
-	auto property_indices = ReadCreateGraphIndices(input.inputs[12]);
-	auto property_names = ReadCreateGraphStrings(input.inputs[13]);
-	auto property_types = ReadCreateGraphStrings(input.inputs[14]);
-	auto property_nullables = ReadCreateGraphBooleans(input.inputs[15]);
+	auto property_indices = ReadCreateGraphIndices(inputs[offset + 8]);
+	auto property_names = ReadCreateGraphStrings(inputs[offset + 9]);
+	auto property_types = ReadCreateGraphStrings(inputs[offset + 10]);
+	auto property_nullables = ReadCreateGraphBooleans(inputs[offset + 11]);
 	if (property_names.size() != property_indices.size() || property_types.size() != property_indices.size() ||
 	    property_nullables.size() != property_indices.size()) {
 		throw BinderException("Invalid typed graph property schema");
@@ -775,7 +959,51 @@ static unique_ptr<FunctionData> CreateGraphBind(ClientContext &, TableFunctionBi
 		elements[property_indices[index]].properties.push_back(
 		    {property_names[index], property_types[index], property_nullables[index]});
 	}
-	if (typed) {
+
+	auto key_indices = ReadCreateGraphIndices(inputs[key_offset]);
+	auto key_names = ReadCreateGraphStrings(inputs[key_offset + 1]);
+	if (key_indices.size() != key_names.size()) {
+		throw BinderException("Invalid typed graph key label schema");
+	}
+	for (idx_t index = 0; index < key_indices.size(); index++) {
+		if (key_indices[index] >= element_count) {
+			throw BinderException("Invalid typed graph key label element index");
+		}
+		elements[key_indices[index]].key_labels.push_back(key_names[index]);
+	}
+	return elements;
+}
+
+static unique_ptr<FunctionData> CreateGraphBind(ClientContext &, TableFunctionBindInput &input,
+                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs.size() != 37 || input.inputs[0].IsNull() || input.inputs[1].IsNull() || input.inputs[2].IsNull() ||
+	    input.inputs[3].IsNull() || input.inputs[31].IsNull() || input.inputs[32].IsNull() ||
+	    input.inputs[33].IsNull() || input.inputs[34].IsNull()) {
+		throw BinderException("Invalid CREATE GRAPH schema payload");
+	}
+	auto graph_name = input.inputs[0].GetValue<string>();
+	auto conditional = input.inputs[1].GetValue<bool>();
+	auto schema_kind = input.inputs[2].GetValue<string>();
+	auto typed = input.inputs[3].GetValue<bool>();
+	auto schema_source = input.inputs[32].GetValue<string>();
+	if (graph_name.empty()) {
+		throw BinderException("A graph name is required");
+	}
+	if (schema_source != "DECLARED" && schema_source != "GRAPH_TYPE" && schema_source != "LIKE_GRAPH") {
+		throw BinderException("Invalid CREATE GRAPH schema source");
+	}
+	auto elements = ReadSchemaElements(input.inputs, 4, 35);
+	const bool declared = schema_source == "DECLARED";
+	if ((schema_kind != "ANY" && schema_kind != "INLINE") || (schema_kind == "ANY" && typed) ||
+	    (schema_kind == "INLINE" && !typed)) {
+		throw BinderException("Invalid CREATE GRAPH schema kind");
+	}
+	if ((schema_kind == "ANY" && !elements.empty()) || (declared && schema_kind == "INLINE" && elements.empty()) ||
+	    (!declared && !elements.empty())) {
+		throw BinderException("Invalid typed graph element schema");
+	}
+	ValidateSchemaElements(elements);
+	if (typed && declared) {
 		ValidateTypedMaterialization(elements);
 	}
 
@@ -836,8 +1064,51 @@ static unique_ptr<FunctionData> CreateGraphBind(ClientContext &, TableFunctionBi
 
 	names = {"success", "graph_name"};
 	return_types = {LogicalType::BOOLEAN, LogicalType::VARCHAR};
-	return make_uniq<CreateGraphBindData>(std::move(graph_name), conditional, std::move(schema_kind), typed,
-	                                      std::move(elements), referenced, std::move(referenced_mapping));
+	auto result = make_uniq<CreateGraphBindData>(std::move(graph_name), conditional, std::move(schema_kind), typed,
+	                                             std::move(elements), referenced, std::move(referenced_mapping));
+	result->or_replace = input.inputs[31].GetValue<bool>();
+	result->schema_source = std::move(schema_source);
+	result->schema_source_name = input.inputs[33].GetValue<string>();
+	result->copy_source = input.inputs[34].GetValue<string>();
+	if (!result->copy_source.empty() && result->referenced) {
+		throw BinderException("AS COPY OF cannot be combined with FROM TABLES");
+	}
+	return std::move(result);
+}
+
+static unique_ptr<FunctionData> CreateGraphTypeBind(ClientContext &, TableFunctionBindInput &input,
+                                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs.size() != 19) {
+		throw BinderException("Invalid CREATE GRAPH TYPE payload");
+	}
+	for (idx_t index = 0; index < 5; index++) {
+		if (input.inputs[index].IsNull()) {
+			throw BinderException("Invalid CREATE GRAPH TYPE payload");
+		}
+	}
+	auto result = make_uniq<CreateGraphTypeBindData>();
+	result->graph_type_name = input.inputs[0].GetValue<string>();
+	result->conditional = input.inputs[1].GetValue<bool>();
+	result->or_replace = input.inputs[2].GetValue<bool>();
+	result->source = input.inputs[3].GetValue<string>();
+	result->source_name = input.inputs[4].GetValue<string>();
+	result->elements = ReadSchemaElements(input.inputs, 5, 17);
+	if (result->graph_type_name.empty()) {
+		throw BinderException("A graph type name is required");
+	}
+	if (result->source == "DECLARED") {
+		if (result->elements.empty()) {
+			throw BinderException("A graph type requires at least one element type");
+		}
+		ValidateSchemaElements(result->elements);
+		ValidateTypedMaterialization(result->elements);
+	} else if ((result->source != "COPY_OF_GRAPH_TYPE" && result->source != "LIKE_GRAPH") ||
+	           !result->elements.empty() || result->source_name.empty()) {
+		throw BinderException("Invalid CREATE GRAPH TYPE source");
+	}
+	names = {"success", "graph_type_name"};
+	return_types = {LogicalType::BOOLEAN, LogicalType::VARCHAR};
+	return std::move(result);
 }
 
 static unique_ptr<FunctionData> SetGraphBind(ClientContext &, TableFunctionBindInput &input,
@@ -924,6 +1195,394 @@ static void EmitCommandResult(DataChunk &output, SingleRowState &state, const st
 	state.done = true;
 }
 
+static string NullableLiteral(const string &value) {
+	return value.empty() ? "NULL" : GqlQuoteLiteral(value);
+}
+
+static bool SchemaExists(Connection &connection, const string &schema_name) {
+	if (schema_name == "/") {
+		return true;
+	}
+	return GqlQuery(connection,
+	                "SELECT count(*) FROM gql_internal.schemas WHERE schema_name = " + GqlQuoteLiteral(schema_name))
+	           ->GetValue(0, 0)
+	           .GetValue<int64_t>() != 0;
+}
+
+static void RequireObjectSchema(Connection &connection, const string &object_name) {
+	auto schema_name = CatalogObjectSchema(object_name);
+	if (!SchemaExists(connection, schema_name)) {
+		throw InvalidInputException("Schema '%s' does not exist", schema_name);
+	}
+}
+
+static bool TryGetGraphId(Connection &connection, const string &graph_name, uint64_t &graph_id) {
+	auto result = GqlQuery(connection, "SELECT graph_id FROM gql_internal.graphs WHERE graph_name = " +
+	                                       GqlQuoteLiteral(graph_name));
+	if (result->RowCount() == 0) {
+		return false;
+	}
+	graph_id = result->GetValue(0, 0).GetValue<uint64_t>();
+	return true;
+}
+
+static bool TryGetGraphTypeId(Connection &connection, const string &graph_type_name, uint64_t &graph_type_id) {
+	auto result = GqlQuery(connection, "SELECT graph_type_id FROM gql_internal.graph_types WHERE graph_type_name = " +
+	                                       GqlQuoteLiteral(graph_type_name));
+	if (result->RowCount() == 0) {
+		return false;
+	}
+	graph_type_id = result->GetValue(0, 0).GetValue<uint64_t>();
+	return true;
+}
+
+//! Reads element types stored for a graph (graph_schema_*) or a graph type (graph_type_*).
+static vector<GraphSchemaElement> LoadSchemaElements(Connection &connection, bool graph_type, uint64_t id) {
+	vector<GraphSchemaElement> elements;
+	auto owner = graph_type ? "graph_type_id" : "graph_id";
+	auto element_table = graph_type ? "gql_internal.graph_type_elements" : "gql_internal.graph_schema_elements";
+	auto rows =
+	    GqlQuery(connection, string("SELECT element_ordinal, element_kind, type_name, coalesce(local_alias, ''), "
+	                                "coalesce(source_alias, ''), coalesce(target_alias, ''), direction") +
+	                             (graph_type ? ", element_ordinal" : ", schema_element_id") + " FROM " + element_table +
+	                             " WHERE " + owner + " = " + to_string(id) + " ORDER BY element_ordinal");
+	vector<uint64_t> keys;
+	for (idx_t row = 0; row < rows->RowCount(); row++) {
+		GraphSchemaElement element;
+		element.kind = rows->GetValue(1, row).GetValue<string>();
+		element.type_name = rows->GetValue(2, row).GetValue<string>();
+		element.local_alias = rows->GetValue(3, row).GetValue<string>();
+		element.source_alias = rows->GetValue(4, row).GetValue<string>();
+		element.target_alias = rows->GetValue(5, row).GetValue<string>();
+		element.direction = rows->GetValue(6, row).GetValue<string>();
+		keys.push_back(rows->GetValue(7, row).GetValue<uint64_t>());
+		elements.push_back(std::move(element));
+	}
+	for (idx_t index = 0; index < elements.size(); index++) {
+		auto &element = elements[index];
+		auto element_filter =
+		    graph_type ? "graph_type_id = " + to_string(id) + " AND element_ordinal = " + to_string(keys[index])
+		               : "schema_element_id = " + to_string(keys[index]);
+		auto labels = GqlQuery(
+		    connection, string("SELECT label_name, ") +
+		                    (graph_type ? "is_key"
+		                                : "EXISTS (SELECT 1 FROM gql_internal.graph_schema_key_labels "
+		                                  "k WHERE k.schema_element_id = l.schema_element_id AND "
+		                                  "k.label_name = l.label_name)") +
+		                    " FROM " +
+		                    (graph_type ? "gql_internal.graph_type_labels" : "gql_internal.graph_schema_labels") +
+		                    " l WHERE " + element_filter + " ORDER BY label_ordinal");
+		for (idx_t row = 0; row < labels->RowCount(); row++) {
+			auto label = labels->GetValue(0, row).GetValue<string>();
+			if (labels->GetValue(1, row).GetValue<bool>()) {
+				element.key_labels.push_back(label);
+			}
+			element.labels.push_back(std::move(label));
+		}
+		auto properties = GqlQuery(connection, string("SELECT property_name, gql_type, nullable FROM ") +
+		                                           (graph_type ? "gql_internal.graph_type_properties"
+		                                                       : "gql_internal.graph_schema_properties") +
+		                                           " WHERE " + element_filter + " ORDER BY property_ordinal");
+		for (idx_t row = 0; row < properties->RowCount(); row++) {
+			element.properties.push_back({properties->GetValue(0, row).GetValue<string>(),
+			                              properties->GetValue(1, row).GetValue<string>(),
+			                              properties->GetValue(2, row).GetValue<bool>()});
+		}
+	}
+	return elements;
+}
+
+static void InsertGraphSchemaElements(Connection &connection, uint64_t graph_id,
+                                      const vector<GraphSchemaElement> &elements) {
+	for (idx_t element_index = 0; element_index < elements.size(); element_index++) {
+		auto &element = elements[element_index];
+		auto schema_element_id =
+		    GqlQuery(connection,
+		             "INSERT INTO gql_internal.graph_schema_elements "
+		             "(graph_id, element_ordinal, element_kind, type_name, local_alias, source_alias, "
+		             "target_alias, direction) VALUES (" +
+		                 to_string(graph_id) + ", " + to_string(element_index) + ", " + GqlQuoteLiteral(element.kind) +
+		                 ", " + GqlQuoteLiteral(element.type_name) + ", " + NullableLiteral(element.local_alias) +
+		                 ", " + NullableLiteral(element.source_alias) + ", " + NullableLiteral(element.target_alias) +
+		                 ", " + GqlQuoteLiteral(element.direction) + ") RETURNING schema_element_id")
+		        ->GetValue(0, 0)
+		        .GetValue<uint64_t>();
+		for (idx_t label_index = 0; label_index < element.labels.size(); label_index++) {
+			GqlQuery(connection, "INSERT INTO gql_internal.graph_schema_labels "
+			                     "(schema_element_id, label_ordinal, label_name) VALUES (" +
+			                         to_string(schema_element_id) + ", " + to_string(label_index) + ", " +
+			                         GqlQuoteLiteral(element.labels[label_index]) + ")");
+		}
+		for (const auto &key : element.key_labels) {
+			GqlQuery(connection, "INSERT INTO gql_internal.graph_schema_key_labels (schema_element_id, label_name) "
+			                     "VALUES (" +
+			                         to_string(schema_element_id) + ", " + GqlQuoteLiteral(key) + ")");
+		}
+		for (idx_t property_index = 0; property_index < element.properties.size(); property_index++) {
+			auto &property = element.properties[property_index];
+			GqlQuery(connection, "INSERT INTO gql_internal.graph_schema_properties "
+			                     "(schema_element_id, property_ordinal, property_name, gql_type, nullable) VALUES (" +
+			                         to_string(schema_element_id) + ", " + to_string(property_index) + ", " +
+			                         GqlQuoteLiteral(property.name) + ", " + GqlQuoteLiteral(property.gql_type) + ", " +
+			                         (property.nullable ? "true" : "false") + ")");
+		}
+	}
+}
+
+static void InsertGraphTypeElements(Connection &connection, uint64_t graph_type_id,
+                                    const vector<GraphSchemaElement> &elements) {
+	for (idx_t element_index = 0; element_index < elements.size(); element_index++) {
+		auto &element = elements[element_index];
+		auto prefix = to_string(graph_type_id) + ", " + to_string(element_index) + ", ";
+		GqlQuery(connection, "INSERT INTO gql_internal.graph_type_elements (graph_type_id, element_ordinal, "
+		                     "element_kind, type_name, local_alias, source_alias, target_alias, direction) VALUES (" +
+		                         prefix + GqlQuoteLiteral(element.kind) + ", " + GqlQuoteLiteral(element.type_name) +
+		                         ", " + NullableLiteral(element.local_alias) + ", " +
+		                         NullableLiteral(element.source_alias) + ", " + NullableLiteral(element.target_alias) +
+		                         ", " + GqlQuoteLiteral(element.direction) + ")");
+		std::unordered_set<string> keys(element.key_labels.begin(), element.key_labels.end());
+		for (idx_t label_index = 0; label_index < element.labels.size(); label_index++) {
+			auto &label = element.labels[label_index];
+			GqlQuery(connection, "INSERT INTO gql_internal.graph_type_labels (graph_type_id, element_ordinal, "
+			                     "label_ordinal, label_name, is_key) VALUES (" +
+			                         prefix + to_string(label_index) + ", " + GqlQuoteLiteral(label) + ", " +
+			                         (keys.count(label) ? "true" : "false") + ")");
+		}
+		for (idx_t property_index = 0; property_index < element.properties.size(); property_index++) {
+			auto &property = element.properties[property_index];
+			GqlQuery(connection, "INSERT INTO gql_internal.graph_type_properties (graph_type_id, element_ordinal, "
+			                     "property_ordinal, property_name, gql_type, nullable) VALUES (" +
+			                         prefix + to_string(property_index) + ", " + GqlQuoteLiteral(property.name) + ", " +
+			                         GqlQuoteLiteral(property.gql_type) + ", " +
+			                         (property.nullable ? "true" : "false") + ")");
+		}
+	}
+}
+
+static void DeleteGraphType(Connection &connection, uint64_t graph_type_id) {
+	for (auto table : {"graph_type_properties", "graph_type_labels", "graph_type_elements", "graph_types"}) {
+		GqlQuery(connection,
+		         "DELETE FROM gql_internal." + string(table) + " WHERE graph_type_id = " + to_string(graph_type_id));
+	}
+}
+
+//! Names the graphs created with a graph type, which keep it from being dropped or replaced.
+static vector<string> GraphTypeDependents(Connection &connection, uint64_t graph_type_id) {
+	auto rows = GqlQuery(connection, "SELECT g.graph_name FROM gql_internal.graph_type_bindings b JOIN "
+	                                 "gql_internal.graphs g USING (graph_id) WHERE b.graph_type_id = " +
+	                                     to_string(graph_type_id) + " ORDER BY g.graph_name");
+	vector<string> result;
+	for (idx_t row = 0; row < rows->RowCount(); row++) {
+		result.push_back(rows->GetValue(0, row).GetValue<string>());
+	}
+	return result;
+}
+
+//! The element types of a graph and whether it is closed (typed); an open graph has none.
+static vector<GraphSchemaElement> LoadGraphElementTypes(Connection &connection, const string &graph_name, bool &typed) {
+	auto graph =
+	    GqlQuery(connection, "SELECT g.graph_id, coalesce(s.is_typed, false) FROM gql_internal.graphs g LEFT JOIN "
+	                         "gql_internal.graph_schemas s USING (graph_id) WHERE g.graph_name = " +
+	                             GqlQuoteLiteral(graph_name));
+	if (graph->RowCount() == 0) {
+		throw InvalidInputException("Graph '%s' does not exist", graph_name);
+	}
+	typed = graph->GetValue(1, 0).GetValue<bool>();
+	if (!typed) {
+		return {};
+	}
+	return LoadSchemaElements(connection, false, graph->GetValue(0, 0).GetValue<uint64_t>());
+}
+
+static vector<GraphSchemaElement> LoadGraphTypeElements(Connection &connection, const string &graph_type_name,
+                                                        uint64_t &graph_type_id) {
+	if (!TryGetGraphTypeId(connection, graph_type_name, graph_type_id)) {
+		throw InvalidInputException("Graph type '%s' does not exist", graph_type_name);
+	}
+	return LoadSchemaElements(connection, true, graph_type_id);
+}
+
+//! Removes a graph, its storage, and all of its metadata. The caller owns the transaction.
+static void DropGraphInTransaction(Connection &connection, uint64_t graph_id) {
+	auto id = to_string(graph_id);
+	auto element_tables =
+	    "(SELECT element_table_id FROM gql_internal.graph_element_tables WHERE graph_id = " + id + ")";
+	auto schema_elements =
+	    "(SELECT schema_element_id FROM gql_internal.graph_schema_elements WHERE graph_id = " + id + ")";
+	GqlQuery(connection,
+	         "DROP SEQUENCE IF EXISTS gql_internal." + GqlQuoteIdentifier("graph_" + id + "_vertex_id_seq"));
+	GqlQuery(connection, "DROP SEQUENCE IF EXISTS gql_internal." + GqlQuoteIdentifier("graph_" + id + "_edge_id_seq"));
+	GqlQuery(connection, "DELETE FROM gql_internal.csr_pages WHERE snapshot_id IN (SELECT snapshot_id FROM "
+	                     "gql_internal.csr_snapshots WHERE graph_id = " +
+	                         id + ")");
+	GqlQuery(connection, "DELETE FROM gql_internal.csr_snapshots WHERE graph_id = " + id);
+	auto managed =
+	    GqlQuery(connection, "SELECT catalog_name, schema_name, table_name FROM "
+	                         "gql_internal.graph_element_tables WHERE ownership = 'MANAGED' AND graph_id = " +
+	                             id + " ORDER BY element_kind");
+	for (idx_t row = 0; row < managed->RowCount(); row++) {
+		auto table = GqlQuoteIdentifier(managed->GetValue(0, row).GetValue<string>()) + "." +
+		             GqlQuoteIdentifier(managed->GetValue(1, row).GetValue<string>()) + "." +
+		             GqlQuoteIdentifier(managed->GetValue(2, row).GetValue<string>());
+		GqlQuery(connection, "DROP TABLE IF EXISTS " + table);
+	}
+	GqlQuery(connection,
+	         "DELETE FROM gql_internal.graph_property_mappings WHERE element_table_id IN " + element_tables);
+	GqlQuery(connection, "DELETE FROM gql_internal.graph_property_indexes WHERE element_table_id IN " + element_tables);
+	GqlQuery(connection, "DELETE FROM gql_internal.graph_label_mappings WHERE element_table_id IN " + element_tables);
+	GqlQuery(connection, "DELETE FROM gql_internal.graph_edge_endpoints WHERE edge_table_id IN " + element_tables);
+	GqlQuery(connection,
+	         "DELETE FROM gql_internal.graph_element_type_mappings WHERE element_table_id IN " + element_tables);
+	GqlQuery(connection, "DELETE FROM gql_internal.graph_element_tables WHERE graph_id = " + id);
+	GqlQuery(connection, "DELETE FROM gql_internal.graph_sources WHERE graph_id = " + id);
+	GqlQuery(connection,
+	         "DELETE FROM gql_internal.graph_schema_properties WHERE schema_element_id IN " + schema_elements);
+	GqlQuery(connection, "DELETE FROM gql_internal.graph_schema_labels WHERE schema_element_id IN " + schema_elements);
+	GqlQuery(connection,
+	         "DELETE FROM gql_internal.graph_schema_key_labels WHERE schema_element_id IN " + schema_elements);
+	GqlQuery(connection, "DELETE FROM gql_internal.graph_schema_elements WHERE graph_id = " + id);
+	GqlQuery(connection, "DELETE FROM gql_internal.graph_schemas WHERE graph_id = " + id);
+	GqlQuery(connection, "DELETE FROM gql_internal.graph_type_bindings WHERE graph_id = " + id);
+	GqlQuery(connection, "DELETE FROM gql_internal.graph_fanout_statistics WHERE graph_id = " + id);
+	GqlQuery(connection, "DELETE FROM gql_internal.graph_storage WHERE graph_id = " + id);
+	GqlQuery(connection, "DELETE FROM gql_internal.graphs WHERE graph_id = " + id);
+}
+
+static string CopySourceRelation(const GqlElementTableBinding &table) {
+	if (!table.relation_sql.empty()) {
+		return "(" + table.relation_sql + ")";
+	}
+	return GqlQuoteIdentifier(table.catalog_name) + "." + GqlQuoteIdentifier(table.schema_name) + "." +
+	       GqlQuoteIdentifier(table.table_name);
+}
+
+static string QuotedList(const vector<string> &values) {
+	vector<string> quoted;
+	for (const auto &value : values) {
+		quoted.push_back(GqlQuoteLiteral(value));
+	}
+	return "[" + StringUtil::Join(quoted, ", ") + "]::VARCHAR[]";
+}
+
+//! A node's labels as a list, or an edge's single label, read from a copy source row "s".
+static string CopySourceLabels(const GqlElementTableBinding &table, bool vertex) {
+	if (table.label_column.empty()) {
+		if (vertex) {
+			return QuotedList(table.static_labels);
+		}
+		return table.static_labels.empty() ? "NULL::VARCHAR" : GqlQuoteLiteral(table.static_labels[0]);
+	}
+	auto column = "s." + GqlQuoteIdentifier(table.label_column);
+	if (vertex) {
+		return table.label_is_list ? column
+		                           : "CASE WHEN " + column + " IS NULL THEN []::VARCHAR[] ELSE [" + column + "] END";
+	}
+	return table.label_is_list ? column + "[1]" : column;
+}
+
+//! Copies one element table of a source graph. A closed target keeps only its declared
+//! properties, and a source property it lacks must be NULL on every copied row.
+static void CopyElementRows(Connection &connection, const GqlElementTableBinding &source, bool vertex,
+                            const GqlTableGraphBinding &source_graph, const string &target_table, bool typed,
+                            const vector<TypedPhysicalProperty> &typed_properties) {
+	auto relation = CopySourceRelation(source);
+	vector<string> target_columns;
+	vector<string> source_columns;
+	auto key = "s." + GqlQuoteIdentifier(source.key_column) + "::UBIGINT";
+	if (vertex) {
+		target_columns = {"__gql_id", "__gql_label"};
+		source_columns = {key, CopySourceLabels(source, true)};
+	} else {
+		target_columns = {"__gql_edge_id", "__gql_source_id", "__gql_target_id", "__gql_type"};
+		source_columns = {key, "s." + GqlQuoteIdentifier(source_graph.edge_source_column) + "::UBIGINT",
+		                  "s." + GqlQuoteIdentifier(source_graph.edge_target_column) + "::UBIGINT",
+		                  CopySourceLabels(source, false)};
+	}
+	// Sorted so that an open target's columns do not depend on hash order.
+	vector<std::pair<string, string>> properties(source.property_columns.begin(), source.property_columns.end());
+	std::sort(properties.begin(), properties.end());
+	if (typed) {
+		unordered_map<string, string> by_name(properties.begin(), properties.end());
+		for (const auto &property : typed_properties) {
+			target_columns.push_back(property.name);
+			auto entry = by_name.find(property.name);
+			source_columns.push_back(entry == by_name.end()
+			                             ? "NULL::" + property.duck_type
+			                             : "s." + GqlQuoteIdentifier(entry->second) + "::" + property.duck_type);
+		}
+		for (const auto &property : properties) {
+			bool declared = false;
+			for (const auto &typed_property : typed_properties) {
+				declared = declared || typed_property.name == property.first;
+			}
+			if (declared) {
+				continue;
+			}
+			auto values = GqlQuery(connection,
+			                       "SELECT count(" + GqlQuoteIdentifier(property.second) + ") FROM " + relation + " s")
+			                  ->GetValue(0, 0)
+			                  .GetValue<int64_t>();
+			if (values != 0) {
+				throw InvalidInputException("Cannot copy %s property '%s': the target graph type does not declare it",
+				                            vertex ? "node" : "edge", property.first);
+			}
+		}
+	} else {
+		for (const auto &property : properties) {
+			target_columns.push_back(property.first);
+			source_columns.push_back("s." + GqlQuoteIdentifier(property.second));
+		}
+	}
+	vector<string> projections;
+	vector<string> quoted_targets;
+	for (idx_t index = 0; index < target_columns.size(); index++) {
+		quoted_targets.push_back(GqlQuoteIdentifier(target_columns[index]));
+		projections.push_back(source_columns[index] + " AS " + GqlQuoteIdentifier(target_columns[index]));
+	}
+	auto select = "SELECT " + StringUtil::Join(projections, ", ") + " FROM " + relation + " s";
+	if (typed) {
+		GqlQuery(connection,
+		         "INSERT INTO " + target_table + " (" + StringUtil::Join(quoted_targets, ", ") + ") " + select);
+	} else {
+		GqlQuery(connection, "CREATE TABLE " + target_table + " AS " + select);
+	}
+}
+
+static void ResetElementSequence(Connection &connection, uint64_t graph_id, const string &suffix, const string &table,
+                                 const string &key) {
+	auto next =
+	    GqlQuery(connection, "SELECT coalesce(max(" + GqlQuoteIdentifier(key) + "), 0)::UBIGINT + 1 FROM " + table)
+	        ->GetValue(0, 0)
+	        .GetValue<uint64_t>();
+	auto sequence = "gql_internal." + GqlQuoteIdentifier("graph_" + to_string(graph_id) + suffix);
+	GqlQuery(connection, "DROP SEQUENCE IF EXISTS " + sequence);
+	GqlQuery(connection, "CREATE SEQUENCE " + sequence + " START " + to_string(next));
+}
+
+//! Fills a newly created graph with a copy of another graph's nodes and edges, keeping
+//! their element IDs. A closed target's constraints check every copied element.
+static void CopyGraphData(Connection &connection, const GqlTableGraphBinding &source, uint64_t graph_id,
+                          const string &graph_name, bool typed, const vector<GraphSchemaElement> &elements) {
+	auto current_catalog = GqlQuery(connection, "SELECT current_database()")->GetValue(0, 0).GetValue<string>();
+	auto vertex_table = GqlQuoteIdentifier(current_catalog) + ".gql_data." +
+	                    GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_vertices");
+	auto edge_table = GqlQuoteIdentifier(current_catalog) + ".gql_data." +
+	                  GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_edges");
+	if (!typed) {
+		GqlQuery(connection, "CREATE SCHEMA IF NOT EXISTS gql_data");
+	}
+	CopyElementRows(connection, source.vertex, true, source, vertex_table, typed,
+	                typed ? CollectTypedProperties(elements, "NODE") : vector<TypedPhysicalProperty>());
+	CopyElementRows(connection, source.edge, false, source, edge_table, typed,
+	                typed ? CollectTypedProperties(elements, "EDGE") : vector<TypedPhysicalProperty>());
+	ResetElementSequence(connection, graph_id, "_vertex_id_seq", vertex_table, "__gql_id");
+	ResetElementSequence(connection, graph_id, "_edge_id_seq", edge_table, "__gql_edge_id");
+	if (!typed) {
+		GqlAttachManagedGraphTables(connection, graph_name, vertex_table, "__gql_id", "__gql_label", edge_table,
+		                            "__gql_edge_id", "__gql_source_id", "__gql_target_id", "__gql_type", true);
+	}
+}
+
 static void CreateGraph(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	auto &state = input.global_state->Cast<SingleRowState>();
 	if (state.done) {
@@ -935,15 +1594,55 @@ static void CreateGraph(ClientContext &context, TableFunctionInput &input, DataC
 	auto &data = input.bind_data->Cast<CreateGraphBindData>();
 	Connection connection(*context.db);
 	GqlEnsureStorage(connection);
-	if (GraphExists(connection, data.graph_name)) {
+	RequireObjectSchema(connection, data.graph_name);
+	uint64_t existing_graph_id = 0;
+	auto exists = TryGetGraphId(connection, data.graph_name, existing_graph_id);
+	if (exists && !data.or_replace) {
 		if (!data.conditional) {
 			throw InvalidInputException("Graph '%s' already exists", data.graph_name);
 		}
 		EmitCommandResult(output, state, data.graph_name);
 		return;
 	}
+
+	// Element types and source data are read before a replaced graph is dropped.
+	auto schema_kind = data.schema_kind;
+	auto typed = data.typed;
+	auto elements = data.elements;
+	uint64_t graph_type_id = 0;
+	bool has_graph_type = false;
+	if (data.schema_source == "GRAPH_TYPE") {
+		elements = LoadGraphTypeElements(connection, data.schema_source_name, graph_type_id);
+		has_graph_type = true;
+	} else if (data.schema_source == "LIKE_GRAPH") {
+		elements = LoadGraphElementTypes(connection, data.schema_source_name, typed);
+		schema_kind = typed ? "INLINE" : "ANY";
+		if (!typed && data.referenced) {
+			throw InvalidInputException("Graph '%s' is open and cannot type a graph FROM TABLES",
+			                            data.schema_source_name);
+		}
+	}
+	if (data.schema_source != "DECLARED" && typed) {
+		ValidateSchemaElements(elements);
+		ValidateTypedMaterialization(elements);
+	}
+	GqlTableGraphBinding copy_binding;
+	bool copy_data = false;
+	if (!data.copy_source.empty()) {
+		if (data.copy_source == data.graph_name) {
+			throw InvalidInputException("Graph '%s' cannot be replaced by a copy of itself", data.graph_name);
+		}
+		if (!GraphExists(connection, data.copy_source)) {
+			throw InvalidInputException("Graph '%s' does not exist", data.copy_source);
+		}
+		copy_data = GqlTryLoadTableGraph(context, data.copy_source, copy_binding);
+	}
+
 	connection.BeginTransaction();
 	try {
+		if (exists) {
+			DropGraphInTransaction(connection, existing_graph_id);
+		}
 		auto graph_id = GqlQuery(connection, "INSERT INTO gql_internal.graphs (graph_name) VALUES (" +
 		                                         GqlQuoteLiteral(data.graph_name) + ") RETURNING graph_id")
 		                    ->GetValue(0, 0)
@@ -952,43 +1651,20 @@ static void CreateGraph(ClientContext &context, TableFunctionInput &input, DataC
 		                     "(graph_id, storage_mode, schema_version, csr_policy) VALUES (" +
 		                         to_string(graph_id) + ", 'EMPTY', 0, 'DISABLED')");
 		GqlQuery(connection, "INSERT INTO gql_internal.graph_schemas (graph_id, schema_kind, is_typed) VALUES (" +
-		                         to_string(graph_id) + ", " + GqlQuoteLiteral(data.schema_kind) + ", " +
-		                         (data.typed ? "true" : "false") + ")");
-		for (idx_t element_index = 0; element_index < data.elements.size(); element_index++) {
-			auto &element = data.elements[element_index];
-			auto local_alias = element.local_alias.empty() ? "NULL" : GqlQuoteLiteral(element.local_alias);
-			auto source_alias = element.source_alias.empty() ? "NULL" : GqlQuoteLiteral(element.source_alias);
-			auto target_alias = element.target_alias.empty() ? "NULL" : GqlQuoteLiteral(element.target_alias);
-			auto schema_element_id =
-			    GqlQuery(connection, "INSERT INTO gql_internal.graph_schema_elements "
-			                         "(graph_id, element_ordinal, element_kind, type_name, local_alias, source_alias, "
-			                         "target_alias, direction) VALUES (" +
-			                             to_string(graph_id) + ", " + to_string(element_index) + ", " +
-			                             GqlQuoteLiteral(element.kind) + ", " + GqlQuoteLiteral(element.type_name) +
-			                             ", " + local_alias + ", " + source_alias + ", " + target_alias + ", " +
-			                             GqlQuoteLiteral(element.direction) + ") RETURNING schema_element_id")
-			        ->GetValue(0, 0)
-			        .GetValue<uint64_t>();
-			for (idx_t label_index = 0; label_index < element.labels.size(); label_index++) {
-				GqlQuery(connection, "INSERT INTO gql_internal.graph_schema_labels "
-				                     "(schema_element_id, label_ordinal, label_name) VALUES (" +
-				                         to_string(schema_element_id) + ", " + to_string(label_index) + ", " +
-				                         GqlQuoteLiteral(element.labels[label_index]) + ")");
-			}
-			for (idx_t property_index = 0; property_index < element.properties.size(); property_index++) {
-				auto &property = element.properties[property_index];
-				GqlQuery(connection,
-				         "INSERT INTO gql_internal.graph_schema_properties "
-				         "(schema_element_id, property_ordinal, property_name, gql_type, nullable) VALUES (" +
-				             to_string(schema_element_id) + ", " + to_string(property_index) + ", " +
-				             GqlQuoteLiteral(property.name) + ", " + GqlQuoteLiteral(property.gql_type) + ", " +
-				             (property.nullable ? "true" : "false") + ")");
-			}
+		                         to_string(graph_id) + ", " + GqlQuoteLiteral(schema_kind) + ", " +
+		                         (typed ? "true" : "false") + ")");
+		InsertGraphSchemaElements(connection, graph_id, elements);
+		if (has_graph_type) {
+			GqlQuery(connection, "INSERT INTO gql_internal.graph_type_bindings (graph_id, graph_type_id) VALUES (" +
+			                         to_string(graph_id) + ", " + to_string(graph_type_id) + ")");
 		}
 		if (data.referenced) {
 			GqlAttachReferencedGraphTables(connection, data.graph_name, data.referenced_mapping);
-		} else if (data.typed) {
-			MaterializeTypedGraph(connection, graph_id, data.graph_name, data.elements);
+		} else if (typed) {
+			MaterializeTypedGraph(connection, graph_id, data.graph_name, elements);
+		}
+		if (copy_data) {
+			CopyGraphData(connection, copy_binding, graph_id, data.graph_name, typed, elements);
 		}
 		connection.Commit();
 	} catch (...) {
@@ -996,6 +1672,9 @@ static void CreateGraph(ClientContext &context, TableFunctionInput &input, DataC
 			connection.Rollback();
 		}
 		throw;
+	}
+	if (exists || copy_data) {
+		GqlInvalidateTableGraphCache(context);
 	}
 	EmitCommandResult(output, state, data.graph_name);
 }
@@ -1011,7 +1690,8 @@ static void DropGraph(ClientContext &context, TableFunctionInput &input, DataChu
 	auto &data = input.bind_data->Cast<CommandBindData>();
 	Connection connection(*context.db);
 	GqlEnsureStorage(connection);
-	if (!GraphExists(connection, data.graph_name)) {
+	uint64_t graph_id;
+	if (!TryGetGraphId(connection, data.graph_name, graph_id)) {
 		if (!data.conditional) {
 			throw InvalidInputException("Graph '%s' does not exist", data.graph_name);
 		}
@@ -1020,56 +1700,7 @@ static void DropGraph(ClientContext &context, TableFunctionInput &input, DataChu
 	}
 	connection.BeginTransaction();
 	try {
-		auto graph_id = GqlQuery(connection, "SELECT graph_id FROM gql_internal.graphs WHERE graph_name = " +
-		                                         GqlQuoteLiteral(data.graph_name))
-		                    ->GetValue(0, 0)
-		                    .GetValue<uint64_t>();
-		GqlQuery(connection, "DROP SEQUENCE IF EXISTS gql_internal." +
-		                         GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_vertex_id_seq"));
-		GqlQuery(connection, "DROP SEQUENCE IF EXISTS gql_internal." +
-		                         GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_edge_id_seq"));
-		GqlQuery(connection, "DELETE FROM gql_internal.csr_pages WHERE snapshot_id IN (SELECT snapshot_id FROM "
-		                     "gql_internal.csr_snapshots WHERE graph_id = " + to_string(graph_id) + ")");
-		GqlQuery(connection, "DELETE FROM gql_internal.csr_snapshots WHERE graph_id = " + to_string(graph_id));
-		auto managed =
-		    GqlQuery(connection, "SELECT catalog_name, schema_name, table_name FROM "
-		                         "gql_internal.graph_element_tables WHERE ownership = 'MANAGED' AND graph_id = " +
-		                             to_string(graph_id) + " ORDER BY element_kind");
-		for (idx_t row = 0; row < managed->RowCount(); row++) {
-			auto table = GqlQuoteIdentifier(managed->GetValue(0, row).GetValue<string>()) + "." +
-			             GqlQuoteIdentifier(managed->GetValue(1, row).GetValue<string>()) + "." +
-			             GqlQuoteIdentifier(managed->GetValue(2, row).GetValue<string>());
-			GqlQuery(connection, "DROP TABLE IF EXISTS " + table);
-		}
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_property_mappings WHERE element_table_id IN "
-		                     "(SELECT element_table_id FROM gql_internal.graph_element_tables WHERE graph_id = " +
-		                         to_string(graph_id) + ")");
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_property_indexes WHERE element_table_id IN "
-		                     "(SELECT element_table_id FROM gql_internal.graph_element_tables WHERE graph_id = " +
-		                         to_string(graph_id) + ")");
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_label_mappings WHERE element_table_id IN "
-		                     "(SELECT element_table_id FROM gql_internal.graph_element_tables WHERE graph_id = " +
-		                         to_string(graph_id) + ")");
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_edge_endpoints WHERE edge_table_id IN "
-		                     "(SELECT element_table_id FROM gql_internal.graph_element_tables WHERE graph_id = " +
-		                         to_string(graph_id) + ")");
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_element_type_mappings WHERE element_table_id IN "
-		                     "(SELECT element_table_id FROM gql_internal.graph_element_tables WHERE graph_id = " +
-		                         to_string(graph_id) + ")");
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_element_tables WHERE graph_id = " + to_string(graph_id));
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_sources WHERE graph_id = " + to_string(graph_id));
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_schema_properties WHERE schema_element_id IN "
-		                     "(SELECT schema_element_id FROM gql_internal.graph_schema_elements WHERE graph_id = " +
-		                         to_string(graph_id) + ")");
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_schema_labels WHERE schema_element_id IN "
-		                     "(SELECT schema_element_id FROM gql_internal.graph_schema_elements WHERE graph_id = " +
-		                         to_string(graph_id) + ")");
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_schema_elements WHERE graph_id = " + to_string(graph_id));
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_schemas WHERE graph_id = " + to_string(graph_id));
-		GqlQuery(connection,
-		         "DELETE FROM gql_internal.graph_fanout_statistics WHERE graph_id = " + to_string(graph_id));
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_storage WHERE graph_id = " + to_string(graph_id));
-		GqlQuery(connection, "DELETE FROM gql_internal.graphs WHERE graph_id = " + to_string(graph_id));
+		DropGraphInTransaction(connection, graph_id);
 		connection.Commit();
 	} catch (...) {
 		if (connection.HasActiveTransaction()) {
@@ -1077,11 +1708,285 @@ static void DropGraph(ClientContext &context, TableFunctionInput &input, DataChu
 		}
 		throw;
 	}
-	auto gql_state = context.registered_state->GetOrCreate<GqlClientState>(GQL_STATE_KEY);
+	auto gql_state = GetClientState(context);
 	if (gql_state->graph_name == data.graph_name) {
 		gql_state->graph_name.clear();
 	}
 	EmitCommandResult(output, state, data.graph_name);
+}
+
+static void CreateGraphType(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	if (!context.transaction.IsAutoCommit()) {
+		throw NotImplementedException("CREATE GRAPH TYPE is not eligible inside an explicit transaction");
+	}
+	auto &data = input.bind_data->Cast<CreateGraphTypeBindData>();
+	Connection connection(*context.db);
+	GqlEnsureStorage(connection);
+	RequireObjectSchema(connection, data.graph_type_name);
+	uint64_t existing_id = 0;
+	auto exists = TryGetGraphTypeId(connection, data.graph_type_name, existing_id);
+	if (exists && !data.or_replace) {
+		if (!data.conditional) {
+			throw InvalidInputException("Graph type '%s' already exists", data.graph_type_name);
+		}
+		EmitCommandResult(output, state, data.graph_type_name);
+		return;
+	}
+	if (exists) {
+		auto dependents = GraphTypeDependents(connection, existing_id);
+		if (!dependents.empty()) {
+			throw InvalidInputException("Graph type '%s' cannot be replaced while graph '%s' depends on it",
+			                            data.graph_type_name, dependents[0]);
+		}
+	}
+	auto elements = data.elements;
+	if (data.source == "COPY_OF_GRAPH_TYPE") {
+		uint64_t source_id;
+		elements = LoadGraphTypeElements(connection, data.source_name, source_id);
+	} else if (data.source == "LIKE_GRAPH") {
+		bool typed;
+		elements = LoadGraphElementTypes(connection, data.source_name, typed);
+		if (!typed) {
+			throw InvalidInputException("Graph '%s' is open (ANY) and has no graph type to copy", data.source_name);
+		}
+	}
+	connection.BeginTransaction();
+	try {
+		if (exists) {
+			DeleteGraphType(connection, existing_id);
+		}
+		auto graph_type_id =
+		    GqlQuery(connection, "INSERT INTO gql_internal.graph_types (graph_type_name) VALUES (" +
+		                             GqlQuoteLiteral(data.graph_type_name) + ") RETURNING graph_type_id")
+		        ->GetValue(0, 0)
+		        .GetValue<uint64_t>();
+		InsertGraphTypeElements(connection, graph_type_id, elements);
+		connection.Commit();
+	} catch (...) {
+		if (connection.HasActiveTransaction()) {
+			connection.Rollback();
+		}
+		throw;
+	}
+	EmitCommandResult(output, state, data.graph_type_name);
+}
+
+static void DropGraphType(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	if (!context.transaction.IsAutoCommit()) {
+		throw NotImplementedException("DROP GRAPH TYPE is not eligible inside an explicit transaction");
+	}
+	auto &data = input.bind_data->Cast<CommandBindData>();
+	Connection connection(*context.db);
+	GqlEnsureStorage(connection);
+	uint64_t graph_type_id;
+	if (!TryGetGraphTypeId(connection, data.graph_name, graph_type_id)) {
+		if (!data.conditional) {
+			throw InvalidInputException("Graph type '%s' does not exist", data.graph_name);
+		}
+		EmitCommandResult(output, state, data.graph_name);
+		return;
+	}
+	auto dependents = GraphTypeDependents(connection, graph_type_id);
+	if (!dependents.empty()) {
+		throw InvalidInputException("Graph type '%s' cannot be dropped while graph '%s' depends on it", data.graph_name,
+		                            dependents[0]);
+	}
+	connection.BeginTransaction();
+	try {
+		DeleteGraphType(connection, graph_type_id);
+		connection.Commit();
+	} catch (...) {
+		if (connection.HasActiveTransaction()) {
+			connection.Rollback();
+		}
+		throw;
+	}
+	EmitCommandResult(output, state, data.graph_name);
+}
+
+//! Names a schema's graphs and graph types; a schema can only be dropped once it has none.
+static vector<string> SchemaObjects(Connection &connection, const string &schema_name) {
+	vector<string> result;
+	auto prefix = GqlQuoteLiteral(schema_name + "/");
+	auto rows =
+	    GqlQuery(connection, "SELECT graph_name FROM gql_internal.graphs WHERE starts_with(graph_name, " + prefix +
+	                             ") UNION ALL SELECT graph_type_name FROM gql_internal.graph_types "
+	                             "WHERE starts_with(graph_type_name, " +
+	                             prefix + ") ORDER BY 1");
+	for (idx_t row = 0; row < rows->RowCount(); row++) {
+		auto name = rows->GetValue(0, row).GetValue<string>();
+		if (CatalogObjectSchema(name) == schema_name) {
+			result.push_back(std::move(name));
+		}
+	}
+	return result;
+}
+
+static unique_ptr<FunctionData> SchemaCommandBind(ClientContext &, TableFunctionBindInput &input,
+                                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
+	names = {"success", "schema_name"};
+	return_types = {LogicalType::BOOLEAN, LogicalType::VARCHAR};
+	if (input.inputs.empty()) {
+		return make_uniq<CommandBindData>("/", false);
+	}
+	if (input.inputs[0].IsNull()) {
+		throw BinderException("A schema name is required");
+	}
+	auto schema_name = input.inputs[0].GetValue<string>();
+	if (schema_name.empty() || schema_name[0] != '/') {
+		throw BinderException("A schema name must be an absolute path");
+	}
+	return make_uniq<CommandBindData>(std::move(schema_name), input.inputs.size() > 1 && !input.inputs[1].IsNull() &&
+	                                                              input.inputs[1].GetValue<bool>());
+}
+
+static void CreateSchema(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	if (!context.transaction.IsAutoCommit()) {
+		throw NotImplementedException("CREATE SCHEMA is not eligible inside an explicit transaction");
+	}
+	auto &data = input.bind_data->Cast<CommandBindData>();
+	Connection connection(*context.db);
+	GqlEnsureStorage(connection);
+	if (SchemaExists(connection, data.graph_name)) {
+		if (!data.conditional) {
+			throw InvalidInputException("Schema '%s' already exists", data.graph_name);
+		}
+	} else {
+		GqlQuery(connection,
+		         "INSERT INTO gql_internal.schemas (schema_name) VALUES (" + GqlQuoteLiteral(data.graph_name) + ")");
+	}
+	EmitCommandResult(output, state, data.graph_name);
+}
+
+static void DropSchema(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	if (!context.transaction.IsAutoCommit()) {
+		throw NotImplementedException("DROP SCHEMA is not eligible inside an explicit transaction");
+	}
+	auto &data = input.bind_data->Cast<CommandBindData>();
+	Connection connection(*context.db);
+	GqlEnsureStorage(connection);
+	if (data.graph_name == "/") {
+		throw InvalidInputException("The home schema '/' cannot be dropped");
+	}
+	if (!SchemaExists(connection, data.graph_name)) {
+		if (!data.conditional) {
+			throw InvalidInputException("Schema '%s' does not exist", data.graph_name);
+		}
+		EmitCommandResult(output, state, data.graph_name);
+		return;
+	}
+	auto objects = SchemaObjects(connection, data.graph_name);
+	if (!objects.empty()) {
+		throw InvalidInputException("Schema '%s' is not empty; drop '%s' first", data.graph_name, objects[0]);
+	}
+	GqlQuery(connection, "DELETE FROM gql_internal.schemas WHERE schema_name = " + GqlQuoteLiteral(data.graph_name));
+	auto gql_state = GetClientState(context);
+	if (gql_state->schema_name == data.graph_name) {
+		gql_state->schema_name = "/";
+	}
+	EmitCommandResult(output, state, data.graph_name);
+}
+
+static void SetSchema(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	auto &data = input.bind_data->Cast<CommandBindData>();
+	Connection connection(*context.db);
+	GqlEnsureStorage(connection);
+	if (!SchemaExists(connection, data.graph_name)) {
+		throw InvalidInputException("Schema '%s' does not exist", data.graph_name);
+	}
+	GetClientState(context)->schema_name = data.graph_name;
+	EmitCommandResult(output, state, data.graph_name);
+}
+
+static void ResetSchema(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	GetClientState(context)->schema_name = "/";
+	EmitCommandResult(output, state, "/");
+}
+
+static void ResetSession(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	auto gql_state = GetClientState(context);
+	gql_state->schema_name = "/";
+	gql_state->graph_name.clear();
+	EmitCommandResult(output, state, "/");
+}
+
+struct FocusGraphBindData : TableFunctionData {
+	FocusGraphBindData(string graph_name_p, idx_t statements_p)
+	    : graph_name(std::move(graph_name_p)), statements(statements_p) {
+	}
+
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<FocusGraphBindData>(graph_name, statements);
+	}
+
+	bool Equals(const FunctionData &other_p) const override {
+		auto other = dynamic_cast<const FocusGraphBindData *>(&other_p);
+		return other && graph_name == other->graph_name && statements == other->statements;
+	}
+
+	string graph_name;
+	idx_t statements;
+};
+
+static unique_ptr<FunctionData> FocusGraphBind(ClientContext &, TableFunctionBindInput &input,
+                                               vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs.size() != 2 || input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+		throw BinderException("GQL graph focus requires a graph name and statement count");
+	}
+	names = {"success"};
+	return_types = {LogicalType::BOOLEAN};
+	return make_uniq<FocusGraphBindData>(input.inputs[0].GetValue<string>(), input.inputs[1].GetValue<uint64_t>());
+}
+
+//! Runs first among the statements lowered from a GQL statement with USE, focusing the
+//! statements of the same query on its graph. A failed statement ends the focus.
+static void FocusGraph(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	auto &data = input.bind_data->Cast<FocusGraphBindData>();
+	{
+		Connection connection(*context.db);
+		GqlEnsureStorage(connection);
+		if (!GraphExists(connection, data.graph_name)) {
+			throw InvalidInputException("Graph '%s' does not exist", data.graph_name);
+		}
+	}
+	auto gql_state = GetClientState(context);
+	gql_state->focus_graph = data.graph_name;
+	gql_state->focus_query = gql_state->running_query;
+	output.SetChildCardinality(1);
+	output.SetValue(0, 0, Value(true));
+	state.done = true;
 }
 
 static void SetGraph(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
@@ -1406,6 +2311,241 @@ static void GraphsFunction(ClientContext &context, TableFunctionInput &input, Da
 	output.SetChildCardinality(count);
 }
 
+//! Writes an element type list in GQL syntax that CREATE GRAPH TYPE accepts back.
+static string RenderGraphTypeDefinition(const vector<GraphSchemaElement> &elements) {
+	// Names are stored as GQL folds them; only other names need delimiting.
+	auto identifier = [](const string &name) {
+		bool regular = !name.empty() && (std::islower(static_cast<unsigned char>(name[0])) || name[0] == '_');
+		for (auto character : name) {
+			regular = regular && (std::islower(static_cast<unsigned char>(character)) ||
+			                      std::isdigit(static_cast<unsigned char>(character)) || character == '_');
+		}
+		return regular ? name : "`" + StringUtil::Replace(name, "`", "``") + "`";
+	};
+	auto filler = [&](const GraphSchemaElement &element) {
+		string result;
+		std::unordered_set<string> keys(element.key_labels.begin(), element.key_labels.end());
+		vector<string> key_labels;
+		vector<string> labels;
+		for (const auto &label : element.labels) {
+			(keys.count(label) ? key_labels : labels).push_back(identifier(label));
+		}
+		if (!key_labels.empty()) {
+			result += " :" + StringUtil::Join(key_labels, " & ") + " IMPLIES";
+		}
+		if (!labels.empty()) {
+			result += " :" + StringUtil::Join(labels, " & ");
+		}
+		if (!element.properties.empty()) {
+			vector<string> properties;
+			for (const auto &property : element.properties) {
+				properties.push_back(identifier(property.name) + " " + property.gql_type +
+				                     (property.nullable ? "" : " NOT NULL"));
+			}
+			result += " {" + StringUtil::Join(properties, ", ") + "}";
+		}
+		return result;
+	};
+	vector<string> rendered;
+	for (const auto &element : elements) {
+		if (element.kind == "NODE") {
+			// A node type's name defaults to its alias.
+			auto prefix =
+			    element.type_name == element.local_alias ? "" : "NODE TYPE " + identifier(element.type_name) + " ";
+			rendered.push_back(prefix + "(" + identifier(element.local_alias) + filler(element) + ")");
+			continue;
+		}
+		auto source = "(" + identifier(element.source_alias) + ")";
+		auto target = "(" + identifier(element.target_alias) + ")";
+		auto arc = filler(element);
+		if (!arc.empty()) {
+			arc = arc.substr(1);
+		}
+		// An edge type's name defaults to its first label.
+		auto default_name = element.key_labels.empty() ? element.labels : element.key_labels;
+		auto prefix = !default_name.empty() && default_name[0] == element.type_name
+		                  ? string()
+		                  : string(element.direction == "ANY" ? "UNDIRECTED" : "DIRECTED") + " EDGE TYPE " +
+		                        identifier(element.type_name) + " ";
+		if (element.direction == "RIGHT") {
+			rendered.push_back(prefix + source + "-[" + arc + "]->" + target);
+		} else if (element.direction == "LEFT") {
+			rendered.push_back(prefix + target + "<-[" + arc + "]-" + source);
+		} else {
+			rendered.push_back(prefix + source + "~[" + arc + "]~" + target);
+		}
+	}
+	return "{" + StringUtil::Join(rendered, ", ") + "}";
+}
+
+struct CatalogRowsState : GlobalTableFunctionState {
+	bool initialized = false;
+	idx_t offset = 0;
+	vector<vector<Value>> rows;
+};
+
+static unique_ptr<GlobalTableFunctionState> CatalogRowsInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<CatalogRowsState>();
+}
+
+static void EmitCatalogRows(CatalogRowsState &state, DataChunk &output) {
+	auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
+	for (idx_t index = 0; index < count; index++) {
+		auto &row = state.rows[state.offset + index];
+		for (idx_t column = 0; column < row.size(); column++) {
+			output.SetValue(column, index, row[column]);
+		}
+	}
+	state.offset += count;
+	output.SetChildCardinality(count);
+}
+
+static unique_ptr<FunctionData> SchemasBind(ClientContext &, TableFunctionBindInput &,
+                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
+	names = {"schema_name", "graph_count", "graph_type_count", "created_at"};
+	return_types = {LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::TIMESTAMP};
+	return nullptr;
+}
+
+static void SchemasFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<CatalogRowsState>();
+	if (!state.initialized) {
+		Connection connection(*context.db);
+		GqlEnsureStorage(connection);
+		vector<std::pair<string, Value>> schemas {{"/", Value(LogicalType::TIMESTAMP)}};
+		auto rows = GqlQuery(connection, "SELECT schema_name, created_at FROM gql_internal.schemas");
+		for (idx_t row = 0; row < rows->RowCount(); row++) {
+			schemas.emplace_back(rows->GetValue(0, row).GetValue<string>(), rows->GetValue(1, row));
+		}
+		std::sort(schemas.begin(), schemas.end(),
+		          [](const std::pair<string, Value> &left, const std::pair<string, Value> &right) {
+			          return left.first < right.first;
+		          });
+		unordered_map<string, uint64_t> graph_counts;
+		unordered_map<string, uint64_t> type_counts;
+		auto graphs = GqlQuery(connection, "SELECT graph_name FROM gql_internal.graphs");
+		for (idx_t row = 0; row < graphs->RowCount(); row++) {
+			graph_counts[CatalogObjectSchema(graphs->GetValue(0, row).GetValue<string>())]++;
+		}
+		auto types = GqlQuery(connection, "SELECT graph_type_name FROM gql_internal.graph_types");
+		for (idx_t row = 0; row < types->RowCount(); row++) {
+			type_counts[CatalogObjectSchema(types->GetValue(0, row).GetValue<string>())]++;
+		}
+		for (auto &schema : schemas) {
+			state.rows.push_back({Value(schema.first), Value::UBIGINT(graph_counts[schema.first]),
+			                      Value::UBIGINT(type_counts[schema.first]), schema.second});
+		}
+		state.initialized = true;
+	}
+	EmitCatalogRows(state, output);
+}
+
+static unique_ptr<FunctionData> GraphTypesBind(ClientContext &, TableFunctionBindInput &,
+                                               vector<LogicalType> &return_types, vector<Identifier> &names) {
+	names = {"graph_type_name", "schema_name", "node_type_count", "edge_type_count",
+	         "graph_count",     "definition",  "created_at"};
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::UBIGINT,  LogicalType::UBIGINT,
+	                LogicalType::UBIGINT, LogicalType::VARCHAR, LogicalType::TIMESTAMP};
+	return nullptr;
+}
+
+static void GraphTypesFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<CatalogRowsState>();
+	if (!state.initialized) {
+		Connection connection(*context.db);
+		GqlEnsureStorage(connection);
+		auto types = GqlQuery(connection, "SELECT graph_type_id, graph_type_name, created_at FROM "
+		                                  "gql_internal.graph_types ORDER BY graph_type_name");
+		for (idx_t row = 0; row < types->RowCount(); row++) {
+			auto graph_type_id = types->GetValue(0, row).GetValue<uint64_t>();
+			auto name = types->GetValue(1, row).GetValue<string>();
+			auto elements = LoadSchemaElements(connection, true, graph_type_id);
+			uint64_t nodes = 0;
+			for (const auto &element : elements) {
+				nodes += element.kind == "NODE";
+			}
+			state.rows.push_back({Value(name), Value(CatalogObjectSchema(name)), Value::UBIGINT(nodes),
+			                      Value::UBIGINT(elements.size() - nodes),
+			                      Value::UBIGINT(GraphTypeDependents(connection, graph_type_id).size()),
+			                      Value(RenderGraphTypeDefinition(elements)), types->GetValue(2, row)});
+		}
+		state.initialized = true;
+	}
+	EmitCatalogRows(state, output);
+}
+
+static TableFunction SingleRowCommand(const char *name, vector<LogicalType> arguments, table_function_t function,
+                                      table_function_bind_t bind) {
+	TableFunction result(name, std::move(arguments), function);
+	result.bind = bind;
+	result.init_global = SingleRowInit;
+	return result;
+}
+
+TableFunction GqlCreateSchemaFunction() {
+	return SingleRowCommand("gql_create_schema", {LogicalType::VARCHAR, LogicalType::BOOLEAN}, CreateSchema,
+	                        SchemaCommandBind);
+}
+
+TableFunction GqlDropSchemaFunction() {
+	return SingleRowCommand("gql_drop_schema", {LogicalType::VARCHAR, LogicalType::BOOLEAN}, DropSchema,
+	                        SchemaCommandBind);
+}
+
+TableFunction GqlSetSchemaFunction() {
+	return SingleRowCommand("gql_set_schema", {LogicalType::VARCHAR}, SetSchema, SchemaCommandBind);
+}
+
+TableFunction GqlResetSchemaFunction() {
+	return SingleRowCommand("gql_reset_schema", {}, ResetSchema, SchemaCommandBind);
+}
+
+TableFunction GqlResetSessionFunction() {
+	return SingleRowCommand("gql_reset_session", {}, ResetSession, SchemaCommandBind);
+}
+
+TableFunction GqlCreateGraphTypeFunction() {
+	auto strings = LogicalType::LIST(LogicalType::VARCHAR);
+	auto indices = LogicalType::LIST(LogicalType::UBIGINT);
+	return SingleRowCommand("gql_create_graph_type",
+	                        {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::VARCHAR,
+	                         LogicalType::VARCHAR, strings, strings, strings, strings, strings, strings, indices,
+	                         strings, indices, strings, strings, LogicalType::LIST(LogicalType::BOOLEAN), indices,
+	                         strings},
+	                        CreateGraphType, CreateGraphTypeBind);
+}
+
+static unique_ptr<FunctionData> GraphTypeCommandBind(ClientContext &context, TableFunctionBindInput &input,
+                                                     vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto result = CommandBind(context, input, return_types, names);
+	names = {"success", "graph_type_name"};
+	return result;
+}
+
+TableFunction GqlDropGraphTypeFunction() {
+	return SingleRowCommand("gql_drop_graph_type", {LogicalType::VARCHAR, LogicalType::BOOLEAN}, DropGraphType,
+	                        GraphTypeCommandBind);
+}
+
+TableFunction GqlFocusGraphFunction() {
+	return SingleRowCommand("gql_focus_graph", {LogicalType::VARCHAR, LogicalType::UBIGINT}, FocusGraph,
+	                        FocusGraphBind);
+}
+
+TableFunction GqlSchemasFunction() {
+	TableFunction function("gql_schemas", {}, SchemasFunction);
+	function.bind = SchemasBind;
+	function.init_global = CatalogRowsInit;
+	return function;
+}
+
+TableFunction GqlGraphTypesFunction() {
+	TableFunction function("gql_graph_types", {}, GraphTypesFunction);
+	function.bind = GraphTypesBind;
+	function.init_global = CatalogRowsInit;
+	return function;
+}
+
 TableFunction GqlCreateGraphFunction() {
 	TableFunction function("gql_create_graph",
 	                       {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::BOOLEAN,
@@ -1416,14 +2556,16 @@ TableFunction GqlCreateGraphFunction() {
 	                        LogicalType::LIST(LogicalType::UBIGINT), LogicalType::LIST(LogicalType::VARCHAR),
 	                        LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::BOOLEAN)},
 	                       CreateGraph);
-	for (const auto &type :
-	     vector<LogicalType> {LogicalType::BOOLEAN, LogicalType::LIST(LogicalType::VARCHAR),
-	                          LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR),
-	                          LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR),
-	                          LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR),
-	                          LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::UBIGINT),
-	                          LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR),
-	                          LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN}) {
+	for (const auto &type : vector<LogicalType> {
+	         LogicalType::BOOLEAN, LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR),
+	         LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR),
+	         LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR),
+	         LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR),
+	         LogicalType::LIST(LogicalType::UBIGINT), LogicalType::LIST(LogicalType::VARCHAR),
+	         LogicalType::LIST(LogicalType::VARCHAR), LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN,
+	         // OR REPLACE, schema source, its name, AS COPY OF graph, and key labels.
+	         LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	         LogicalType::LIST(LogicalType::UBIGINT), LogicalType::LIST(LogicalType::VARCHAR)}) {
 		function.GetSignature().AddParameter(type);
 	}
 	function.bind = CreateGraphBind;

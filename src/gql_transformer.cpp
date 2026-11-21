@@ -85,6 +85,61 @@ static void CollectContexts(antlr4::tree::ParseTree *tree, vector<TARGET *> &res
 }
 
 shared_ptr<GqlStatement> GqlTransformer::Transform(GQLParser::GqlProgramContext &root) {
+	auto result = TransformStatement(root);
+	if (!result || result->type == GqlStatementType::UNSUPPORTED) {
+		return result;
+	}
+	vector<GQLParser::AtSchemaClauseContext *> at_schemas;
+	vector<GQLParser::UseGraphClauseContext *> use_graphs;
+	CollectContexts(&root, at_schemas);
+	CollectContexts(&root, use_graphs);
+	if (at_schemas.size() > 1) {
+		Unsupported(*at_schemas[1], "nested AT schema clauses");
+		return statement;
+	}
+	if (!at_schemas.empty()) {
+		auto reference = at_schemas[0]->schemaReference();
+		if (!reference || reference->referenceParameterSpecification() ||
+		    !TransformSchemaText(reference->getText(), result->at_schema)) {
+			Unsupported(*at_schemas[0], "AT schema reference form");
+			return statement;
+		}
+		result->has_at_schema = true;
+	}
+	if (!use_graphs.empty()) {
+		GqlCatalogReference graph;
+		bool current = false;
+		for (idx_t index = 0; index < use_graphs.size(); index++) {
+			GqlCatalogReference candidate;
+			bool candidate_current = false;
+			if (!TransformGraphExpression(use_graphs[index]->graphExpression(), candidate, candidate_current)) {
+				Unsupported(*use_graphs[index], "USE graph expression form");
+				return statement;
+			}
+			if (index > 0 && (candidate_current != current || candidate.schema != graph.schema ||
+			                  candidate.name.value != graph.name.value)) {
+				Unsupported(*use_graphs[index], "USE of more than one graph in a statement");
+				return statement;
+			}
+			graph = std::move(candidate);
+			current = candidate_current;
+		}
+		switch (result->type) {
+		case GqlStatementType::MATCH:
+		case GqlStatementType::INSERT:
+		case GqlStatementType::CALL:
+			break;
+		default:
+			Unsupported(*use_graphs[0], "USE on a catalog or session statement");
+			return statement;
+		}
+		result->use_graph = std::move(graph);
+		result->use_current_graph = current;
+	}
+	return result;
+}
+
+shared_ptr<GqlStatement> GqlTransformer::TransformStatement(GQLParser::GqlProgramContext &root) {
 	statement.reset();
 	vector<GQLParser::NamedProcedureCallContext *> procedure_calls;
 	vector<GQLParser::SimpleMatchStatementContext *> match_statements;
@@ -170,40 +225,209 @@ shared_ptr<GqlStatement> GqlTransformer::Transform(GQLParser::GqlProgramContext 
 	return statement;
 }
 
+// Normalizes a schema reference or catalog object parent as written, such as "/a/b/",
+// "../x", "CURRENT_SCHEMA" or ".", into the form GqlCatalogReference documents.
+// Returns false for parameterized references and names that cannot be paths.
+bool GqlTransformer::TransformSchemaText(const string &text, string &result) {
+	vector<string> segments;
+	string current;
+	bool quoted_segment = false;
+	char quote = '\0';
+	for (idx_t index = 0; index < text.size(); index++) {
+		auto character = text[index];
+		if (quote) {
+			if (character == quote) {
+				if (index + 1 < text.size() && text[index + 1] == quote) {
+					current += character;
+					index++;
+				} else {
+					quote = '\0';
+				}
+			} else {
+				current += character;
+			}
+			continue;
+		}
+		if (character == '"' || character == '`') {
+			quote = character;
+			quoted_segment = true;
+			continue;
+		}
+		if (character == '/') {
+			segments.push_back(quoted_segment ? current : StringUtil::Lower(current));
+			current.clear();
+			quoted_segment = false;
+			continue;
+		}
+		current += character;
+	}
+	if (quote) {
+		return false;
+	}
+	segments.push_back(quoted_segment ? current : StringUtil::Lower(current));
+	// A trailing solidus separates the parent from the object name.
+	while (segments.size() > 1 && segments.back().empty()) {
+		segments.pop_back();
+	}
+	if (segments.empty()) {
+		return false;
+	}
+	auto &first = segments[0];
+	if (segments.size() == 1) {
+		if (first == "home_schema") {
+			result = "/";
+			return true;
+		}
+		if (first == "current_schema" || first == ".") {
+			result = ".";
+			return true;
+		}
+	}
+	string normalized;
+	idx_t start = 0;
+	if (first.empty()) {
+		normalized = "/";
+		start = 1;
+	} else if (first == "..") {
+		normalized = "..";
+		start = 1;
+		while (start < segments.size() && segments[start] == "..") {
+			normalized += "/..";
+			start++;
+		}
+		normalized += "/";
+	} else {
+		return false;
+	}
+	for (idx_t index = start; index < segments.size(); index++) {
+		auto &segment = segments[index];
+		if (segment.empty() || segment == "." || segment == ".." || (segment[0] == '$')) {
+			return false;
+		}
+		if (index > start) {
+			normalized += "/";
+		}
+		normalized += segment;
+	}
+	if (normalized.size() > 1 && normalized.back() == '/') {
+		normalized.pop_back();
+	}
+	result = std::move(normalized);
+	return true;
+}
+
+bool GqlTransformer::TransformObjectParent(GQLParser::CatalogObjectParentReferenceContext *parent, string &schema) {
+	if (!parent) {
+		schema.clear();
+		return true;
+	}
+	if (!parent->objectName().empty() || !parent->schemaReference()) {
+		return false;
+	}
+	if (parent->schemaReference()->referenceParameterSpecification()) {
+		return false;
+	}
+	return TransformSchemaText(parent->getText(), schema);
+}
+
+bool GqlTransformer::TransformGraphName(antlr4::ParserRuleContext &name, GqlIdentifier &result) {
+	result = TransformIdentifier(name);
+	return !result.value.empty() && result.value.find('/') == string::npos;
+}
+
+bool GqlTransformer::TransformGraphExpression(GQLParser::GraphExpressionContext *expression,
+                                              GqlCatalogReference &result, bool &current) {
+	current = false;
+	if (!expression) {
+		return false;
+	}
+	if (expression->currentGraph()) {
+		current = true;
+		return true;
+	}
+	if (auto name = expression->objectNameOrBindingVariable()) {
+		return TransformGraphName(*name, result.name);
+	}
+	auto reference = expression->graphReference();
+	if (!reference) {
+		// A bare regular identifier can also parse as a value expression primary.
+		if (IsRegularIdentifier(expression->getText())) {
+			return TransformGraphName(*expression, result.name);
+		}
+		return false;
+	}
+	if (auto delimited = reference->delimitedGraphName()) {
+		return TransformGraphName(*delimited, result.name);
+	}
+	if (!reference->catalogObjectParentReference() || !reference->graphName()) {
+		return false;
+	}
+	return TransformObjectParent(reference->catalogObjectParentReference(), result.schema) &&
+	       TransformGraphName(*reference->graphName(), result.name);
+}
+
+bool GqlTransformer::TransformGraphTypeReference(GQLParser::GraphTypeReferenceContext *reference,
+                                                 GqlCatalogReference &result) {
+	if (!reference || !reference->catalogGraphTypeParentAndName()) {
+		return false;
+	}
+	auto parent_and_name = reference->catalogGraphTypeParentAndName();
+	return TransformObjectParent(parent_and_name->catalogObjectParentReference(), result.schema) &&
+	       TransformGraphName(*parent_and_name->graphTypeName(), result.name);
+}
+
 std::any GqlTransformer::visitCreateGraphStatement(GQLParser::CreateGraphStatementContext *context) {
-	if (context->OR() || context->REPLACE()) {
-		Unsupported(*context, "CREATE OR REPLACE GRAPH");
-		return {};
-	}
-	if (context->graphSource()) {
-		Unsupported(*context, "copied graph creation");
-		return {};
-	}
 	auto parent_and_name = context->catalogGraphParentAndName();
-	if (!parent_and_name || parent_and_name->catalogObjectParentReference()) {
-		Unsupported(*context, "qualified graph names");
+	GqlCatalogReference graph;
+	if (!parent_and_name || !parent_and_name->graphName() ||
+	    !TransformObjectParent(parent_and_name->catalogObjectParentReference(), graph.schema) ||
+	    !TransformGraphName(*parent_and_name->graphName(), graph.name)) {
+		Unsupported(*context, "graph name form");
 		return {};
 	}
-	auto graph_name = parent_and_name->graphName();
-	if (!graph_name) {
-		Unsupported(*context, "graph names");
+	// TYPE is not reserved, so "CREATE GRAPH TYPE t AS COPY OF s" also parses as a graph
+	// named TYPE of graph type t copied from graph s. It is the graph type statement.
+	auto of_type_reference = context->ofGraphType() ? context->ofGraphType()->graphTypeReference() : nullptr;
+	if (!context->IF() && !graph.name.delimited && graph.name.value == "type" && graph.schema.empty() &&
+	    of_type_reference && !context->ofGraphType()->typed() && context->graphSource()) {
+		GqlCatalogReference graph_type;
+		GqlGraphSchemaDefinition schema;
+		schema.kind = GqlGraphSchemaKind::INLINE;
+		schema.typed = true;
+		schema.source = GqlGraphSchemaSource::COPY_OF_GRAPH_TYPE;
+		bool current = false;
+		if (!TransformGraphTypeReference(of_type_reference, graph_type) ||
+		    !TransformGraphExpression(context->graphSource()->graphExpression(), schema.source_reference, current) ||
+		    current) {
+			Unsupported(*context, "graph type reference form");
+			return {};
+		}
+		statement = make_shared_ptr<GqlCreateGraphTypeStatement>(SourceRange(*context), std::move(graph_type), false,
+		                                                         context->OR() != nullptr, std::move(schema));
 		return {};
 	}
 	GqlGraphSchemaDefinition schema;
-	if (auto open = context->openGraphType()) {
-		if (!open->ANY() || open->typed()) {
-			Unsupported(*context, "typed open graph creation");
-			return {};
-		}
+	if (context->openGraphType()) {
+		// ANY, ::ANY and TYPED ANY all describe an open graph.
+		schema.kind = GqlGraphSchemaKind::ANY;
 	} else if (auto of_type = context->ofGraphType()) {
-		if (!of_type->typed() || !of_type->nestedGraphTypeSpecification() || of_type->graphTypeReference() ||
-		    of_type->graphTypeLikeGraph()) {
-			Unsupported(*context, "non-inline typed graph creation");
-			return {};
-		}
 		schema.kind = GqlGraphSchemaKind::INLINE;
 		schema.typed = true;
-		if (!TransformInlineGraphSchema(*of_type->nestedGraphTypeSpecification(), schema)) {
+		bool current = false;
+		if (auto like = of_type->graphTypeLikeGraph()) {
+			schema.source = GqlGraphSchemaSource::LIKE_GRAPH;
+			if (!TransformGraphExpression(like->graphExpression(), schema.source_reference, current) || current) {
+				Unsupported(*context, "LIKE graph expression form");
+				return {};
+			}
+		} else if (auto reference = of_type->graphTypeReference()) {
+			schema.source = GqlGraphSchemaSource::GRAPH_TYPE;
+			if (!TransformGraphTypeReference(reference, schema.source_reference)) {
+				Unsupported(*context, "graph type reference form");
+				return {};
+			}
+		} else if (!of_type->nestedGraphTypeSpecification() ||
+		           !TransformInlineGraphSchema(*of_type->nestedGraphTypeSpecification(), schema)) {
 			Unsupported(*context, "typed inline graph schema form");
 			return {};
 		}
@@ -211,8 +435,109 @@ std::any GqlTransformer::visitCreateGraphStatement(GQLParser::CreateGraphStateme
 		Unsupported(*context, "graph schema");
 		return {};
 	}
-	statement = make_shared_ptr<GqlCreateGraphStatement>(SourceRange(*context), TransformIdentifier(*graph_name),
-	                                                     context->IF() != nullptr, std::move(schema));
+	auto create = make_shared_ptr<GqlCreateGraphStatement>(SourceRange(*context), std::move(graph.name),
+	                                                       context->IF() != nullptr, std::move(schema));
+	create->graph_schema = std::move(graph.schema);
+	create->or_replace = context->OR() != nullptr;
+	if (auto source = context->graphSource()) {
+		bool current = false;
+		if (!TransformGraphExpression(source->graphExpression(), create->copy_source, current) || current) {
+			Unsupported(*context, "AS COPY OF graph expression form");
+			return {};
+		}
+	}
+	statement = std::move(create);
+	return {};
+}
+
+std::any GqlTransformer::visitCreateGraphTypeStatement(GQLParser::CreateGraphTypeStatementContext *context) {
+	auto parent_and_name = context->catalogGraphTypeParentAndName();
+	GqlCatalogReference graph_type;
+	if (!parent_and_name || !parent_and_name->graphTypeName() ||
+	    !TransformObjectParent(parent_and_name->catalogObjectParentReference(), graph_type.schema) ||
+	    !TransformGraphName(*parent_and_name->graphTypeName(), graph_type.name)) {
+		Unsupported(*context, "graph type name form");
+		return {};
+	}
+	auto source = context->graphTypeSource();
+	GqlGraphSchemaDefinition schema;
+	schema.kind = GqlGraphSchemaKind::INLINE;
+	schema.typed = true;
+	bool current = false;
+	if (!source) {
+		Unsupported(*context, "graph type source");
+		return {};
+	}
+	if (auto copy = source->copyOfGraphType()) {
+		schema.source = GqlGraphSchemaSource::COPY_OF_GRAPH_TYPE;
+		if (!TransformGraphTypeReference(copy->graphTypeReference(), schema.source_reference)) {
+			Unsupported(*context, "graph type reference form");
+			return {};
+		}
+	} else if (auto like = source->graphTypeLikeGraph()) {
+		schema.source = GqlGraphSchemaSource::LIKE_GRAPH;
+		if (!TransformGraphExpression(like->graphExpression(), schema.source_reference, current) || current) {
+			Unsupported(*context, "LIKE graph expression form");
+			return {};
+		}
+	} else if (!source->nestedGraphTypeSpecification() ||
+	           !TransformInlineGraphSchema(*source->nestedGraphTypeSpecification(), schema)) {
+		Unsupported(*context, "graph type specification form");
+		return {};
+	}
+	statement = make_shared_ptr<GqlCreateGraphTypeStatement>(SourceRange(*context), std::move(graph_type),
+	                                                         context->IF() != nullptr, context->OR() != nullptr,
+	                                                         std::move(schema));
+	return {};
+}
+
+std::any GqlTransformer::visitDropGraphTypeStatement(GQLParser::DropGraphTypeStatementContext *context) {
+	auto parent_and_name = context->catalogGraphTypeParentAndName();
+	GqlCatalogReference graph_type;
+	if (!parent_and_name || !parent_and_name->graphTypeName() ||
+	    !TransformObjectParent(parent_and_name->catalogObjectParentReference(), graph_type.schema) ||
+	    !TransformGraphName(*parent_and_name->graphTypeName(), graph_type.name)) {
+		Unsupported(*context, "graph type name form");
+		return {};
+	}
+	statement = make_shared_ptr<GqlDropGraphTypeStatement>(SourceRange(*context), std::move(graph_type),
+	                                                       context->IF() != nullptr);
+	return {};
+}
+
+std::any GqlTransformer::visitCreateSchemaStatement(GQLParser::CreateSchemaStatementContext *context) {
+	string schema;
+	if (!context->catalogSchemaParentAndName() ||
+	    !TransformSchemaText(context->catalogSchemaParentAndName()->getText(), schema) || schema == "/") {
+		Unsupported(*context, "schema name form");
+		return {};
+	}
+	statement =
+	    make_shared_ptr<GqlCreateSchemaStatement>(SourceRange(*context), std::move(schema), context->IF() != nullptr);
+	return {};
+}
+
+std::any GqlTransformer::visitDropSchemaStatement(GQLParser::DropSchemaStatementContext *context) {
+	string schema;
+	if (!context->catalogSchemaParentAndName() ||
+	    !TransformSchemaText(context->catalogSchemaParentAndName()->getText(), schema) || schema == "/") {
+		Unsupported(*context, "schema name form");
+		return {};
+	}
+	statement =
+	    make_shared_ptr<GqlDropSchemaStatement>(SourceRange(*context), std::move(schema), context->IF() != nullptr);
+	return {};
+}
+
+std::any GqlTransformer::visitSessionSetSchemaClause(GQLParser::SessionSetSchemaClauseContext *context) {
+	string schema;
+	auto reference = context->schemaReference();
+	if (!reference || reference->referenceParameterSpecification() ||
+	    !TransformSchemaText(reference->getText(), schema)) {
+		Unsupported(*context, "schema reference form");
+		return {};
+	}
+	statement = make_shared_ptr<GqlSessionSetSchemaStatement>(SourceRange(*context), std::move(schema));
 	return {};
 }
 
@@ -243,26 +568,42 @@ bool GqlTransformer::TransformInlineGraphSchema(GQLParser::NestedGraphTypeSpecif
 
 bool GqlTransformer::TransformNodeType(GQLParser::NodeTypeSpecificationContext &context,
                                        GqlGraphElementDefinition &result) {
-	auto pattern = context.nodeTypePattern();
-	if (!pattern || context.nodeTypePhrase()) {
+	result.kind = GqlPatternElementType::VERTEX;
+	GQLParser::NodeTypeFillerContext *filler = nullptr;
+	GQLParser::LocalNodeTypeAliasContext *alias = nullptr;
+	if (auto pattern = context.nodeTypePattern()) {
+		if (auto name = pattern->nodeTypeName()) {
+			result.type_name = TransformIdentifier(*name);
+		}
+		alias = pattern->localNodeTypeAlias();
+		filler = pattern->nodeTypeFiller();
+	} else if (auto phrase = context.nodeTypePhrase()) {
+		auto phrase_filler = phrase->nodeTypePhraseFiller();
+		if (!phrase_filler) {
+			return false;
+		}
+		if (auto name = phrase_filler->nodeTypeName()) {
+			result.type_name = TransformIdentifier(*name);
+		}
+		alias = phrase->localNodeTypeAlias();
+		filler = phrase_filler->nodeTypeFiller();
+	} else {
 		return false;
 	}
-	result.kind = GqlPatternElementType::VERTEX;
-	if (auto name = pattern->nodeTypeName()) {
-		result.type_name = TransformIdentifier(*name);
-	}
-	if (auto alias = pattern->localNodeTypeAlias()) {
+	if (alias) {
 		if (!IsRegularIdentifier(alias->getText())) {
 			return false;
 		}
 		result.local_alias = TransformIdentifier(*alias);
 	}
-	if (!TransformNodeTypeFiller(pattern->nodeTypeFiller(), result)) {
+	if (!TransformNodeTypeFiller(filler, result)) {
 		return false;
 	}
 	if (result.type_name.IsEmpty()) {
 		if (!result.local_alias.IsEmpty()) {
 			result.type_name = result.local_alias;
+		} else if (!result.key_labels.empty()) {
+			result.type_name = result.key_labels[0];
 		} else if (!result.labels.empty()) {
 			result.type_name = result.labels[0];
 		}
@@ -273,57 +614,132 @@ bool GqlTransformer::TransformNodeType(GQLParser::NodeTypeSpecificationContext &
 	return !result.type_name.IsEmpty();
 }
 
-bool GqlTransformer::TransformEdgeType(GQLParser::EdgeTypeSpecificationContext &context,
-                                       GqlGraphElementDefinition &result) {
-	auto pattern = context.edgeTypePattern();
-	if (!pattern || context.edgeTypePhrase()) {
+bool GqlTransformer::TransformEndpointType(antlr4::ParserRuleContext *alias, GQLParser::NodeTypeFillerContext *filler,
+                                           GqlIdentifier &result_alias, vector<GqlIdentifier> &result_labels) {
+	if (alias) {
+		if (!IsRegularIdentifier(alias->getText())) {
+			return false;
+		}
+		result_alias = TransformIdentifier(*alias);
+		return true;
+	}
+	// An endpoint written as a filler names the node type that has those labels.
+	GqlGraphElementDefinition endpoint;
+	if (!filler || !TransformNodeTypeFiller(filler, endpoint) || !endpoint.properties.empty()) {
 		return false;
 	}
-	result.kind = GqlPatternElementType::EDGE;
-	if (auto name = pattern->edgeTypeName()) {
-		result.type_name = TransformIdentifier(*name);
-	}
+	result_labels = endpoint.labels;
+	return !result_labels.empty();
+}
 
-	GQLParser::SourceNodeTypeReferenceContext *source = nullptr;
-	GQLParser::DestinationNodeTypeReferenceContext *target = nullptr;
-	GQLParser::EdgeTypeFillerContext *filler = nullptr;
-	if (auto directed = pattern->edgeTypePatternDirected()) {
-		if (auto right = directed->edgeTypePatternPointingRight()) {
-			source = right->sourceNodeTypeReference();
-			target = right->destinationNodeTypeReference();
-			filler = right->arcTypePointingRight()->edgeTypeFiller();
-			result.direction = GqlEdgeDirection::RIGHT;
-		} else if (auto left = directed->edgeTypePatternPointingLeft()) {
-			source = left->sourceNodeTypeReference();
-			target = left->destinationNodeTypeReference();
-			filler = left->arcTypePointingLeft()->edgeTypeFiller();
-			result.direction = GqlEdgeDirection::LEFT;
+bool GqlTransformer::TransformEdgeType(GQLParser::EdgeTypeSpecificationContext &context,
+                                       GqlGraphElementDefinition &result) {
+	result.kind = GqlPatternElementType::EDGE;
+	if (auto phrase = context.edgeTypePhrase()) {
+		auto phrase_filler = phrase->edgeTypePhraseFiller();
+		auto pair_phrase = phrase->endpointPairPhrase();
+		if (!phrase_filler || !pair_phrase || !pair_phrase->endpointPair()) {
+			return false;
+		}
+		if (auto name = phrase_filler->edgeTypeName()) {
+			result.type_name = TransformIdentifier(*name);
+		}
+		auto pair = pair_phrase->endpointPair();
+		antlr4::ParserRuleContext *source = nullptr;
+		antlr4::ParserRuleContext *target = nullptr;
+		if (auto directed = pair->endpointPairDirected()) {
+			if (auto right = directed->endpointPairPointingRight()) {
+				source = right->sourceNodeTypeAlias();
+				target = right->destinationNodeTypeAlias();
+				result.direction = GqlEdgeDirection::RIGHT;
+			} else if (auto left = directed->endpointPairPointingLeft()) {
+				source = left->sourceNodeTypeAlias();
+				target = left->destinationNodeTypeAlias();
+				result.direction = GqlEdgeDirection::LEFT;
+			}
+		} else if (auto undirected = pair->endpointPairUndirected()) {
+			source = undirected->sourceNodeTypeAlias();
+			target = undirected->destinationNodeTypeAlias();
+			result.direction = GqlEdgeDirection::ANY;
+		}
+		if (phrase->edgeKind() &&
+		    (phrase->edgeKind()->UNDIRECTED() != nullptr) != (result.direction == GqlEdgeDirection::ANY)) {
+			return false;
+		}
+		if (!TransformEndpointType(source, nullptr, result.source_alias, result.source_labels) ||
+		    !TransformEndpointType(target, nullptr, result.target_alias, result.target_labels) ||
+		    !TransformEdgeTypeFiller(phrase_filler->edgeTypeFiller(), result)) {
+			return false;
+		}
+	} else if (auto pattern = context.edgeTypePattern()) {
+		if (auto name = pattern->edgeTypeName()) {
+			result.type_name = TransformIdentifier(*name);
+		}
+		GQLParser::SourceNodeTypeReferenceContext *source = nullptr;
+		GQLParser::DestinationNodeTypeReferenceContext *target = nullptr;
+		GQLParser::EdgeTypeFillerContext *filler = nullptr;
+		if (auto directed = pattern->edgeTypePatternDirected()) {
+			if (auto right = directed->edgeTypePatternPointingRight()) {
+				source = right->sourceNodeTypeReference();
+				target = right->destinationNodeTypeReference();
+				filler = right->arcTypePointingRight()->edgeTypeFiller();
+				result.direction = GqlEdgeDirection::RIGHT;
+			} else if (auto left = directed->edgeTypePatternPointingLeft()) {
+				source = left->sourceNodeTypeReference();
+				target = left->destinationNodeTypeReference();
+				filler = left->arcTypePointingLeft()->edgeTypeFiller();
+				result.direction = GqlEdgeDirection::LEFT;
+			} else {
+				return false;
+			}
+		} else if (auto undirected = pattern->edgeTypePatternUndirected()) {
+			source = undirected->sourceNodeTypeReference();
+			target = undirected->destinationNodeTypeReference();
+			filler = undirected->arcTypeUndirected()->edgeTypeFiller();
+			result.direction = GqlEdgeDirection::ANY;
 		} else {
 			return false;
 		}
-	} else if (auto undirected = pattern->edgeTypePatternUndirected()) {
-		source = undirected->sourceNodeTypeReference();
-		target = undirected->destinationNodeTypeReference();
-		filler = undirected->arcTypeUndirected()->edgeTypeFiller();
-		result.direction = GqlEdgeDirection::ANY;
+		if (pattern->edgeKind() &&
+		    (pattern->edgeKind()->UNDIRECTED() != nullptr) != (result.direction == GqlEdgeDirection::ANY)) {
+			return false;
+		}
+		if (!source || !target ||
+		    !TransformEndpointType(source->sourceNodeTypeAlias(), source->nodeTypeFiller(), result.source_alias,
+		                           result.source_labels) ||
+		    !TransformEndpointType(target->destinationNodeTypeAlias(), target->nodeTypeFiller(), result.target_alias,
+		                           result.target_labels) ||
+		    !TransformEdgeTypeFiller(filler, result)) {
+			return false;
+		}
 	} else {
 		return false;
 	}
-	if (!source || !target || !source->sourceNodeTypeAlias() || !target->destinationNodeTypeAlias() ||
-	    source->nodeTypeFiller() || target->nodeTypeFiller() ||
-	    !IsRegularIdentifier(source->sourceNodeTypeAlias()->getText()) ||
-	    !IsRegularIdentifier(target->destinationNodeTypeAlias()->getText())) {
-		return false;
-	}
-	result.source_alias = TransformIdentifier(*source->sourceNodeTypeAlias());
-	result.target_alias = TransformIdentifier(*target->destinationNodeTypeAlias());
-	if (!TransformEdgeTypeFiller(filler, result)) {
-		return false;
-	}
-	if (result.type_name.IsEmpty() && !result.labels.empty()) {
-		result.type_name = result.labels[0];
+	if (result.type_name.IsEmpty()) {
+		if (!result.key_labels.empty()) {
+			result.type_name = result.key_labels[0];
+		} else if (!result.labels.empty()) {
+			result.type_name = result.labels[0];
+		}
 	}
 	return !result.type_name.IsEmpty();
+}
+
+// A key label set's labels identify the element type; every element of the type
+// also carries them, so they lead the full label set.
+static bool MergeKeyLabels(GqlGraphElementDefinition &result) {
+	vector<GqlIdentifier> labels = result.key_labels;
+	for (auto &label : result.labels) {
+		bool duplicate = false;
+		for (auto &key : result.key_labels) {
+			duplicate = duplicate || key.value == label.value;
+		}
+		if (!duplicate) {
+			labels.push_back(label);
+		}
+	}
+	result.labels = std::move(labels);
+	return true;
 }
 
 bool GqlTransformer::TransformNodeTypeFiller(GQLParser::NodeTypeFillerContext *filler,
@@ -331,24 +747,25 @@ bool GqlTransformer::TransformNodeTypeFiller(GQLParser::NodeTypeFillerContext *f
 	if (!filler) {
 		return true;
 	}
-	if (filler->nodeTypeKeyLabelSet()) {
-		return false;
+	if (auto key = filler->nodeTypeKeyLabelSet()) {
+		if (!key->labelSetPhrase() || !TransformGraphTypeLabels(key->labelSetPhrase(), result.key_labels)) {
+			return false;
+		}
 	}
 	auto content = filler->nodeTypeImpliedContent();
-	if (!content) {
-		return true;
-	}
-	if (auto labels = content->nodeTypeLabelSet()) {
-		if (!TransformGraphTypeLabels(labels->labelSetPhrase(), result.labels)) {
-			return false;
+	if (content) {
+		if (auto labels = content->nodeTypeLabelSet()) {
+			if (!TransformGraphTypeLabels(labels->labelSetPhrase(), result.labels)) {
+				return false;
+			}
+		}
+		if (auto properties = content->nodeTypePropertyTypes()) {
+			if (!TransformGraphTypeProperties(properties->propertyTypesSpecification(), result.properties)) {
+				return false;
+			}
 		}
 	}
-	if (auto properties = content->nodeTypePropertyTypes()) {
-		if (!TransformGraphTypeProperties(properties->propertyTypesSpecification(), result.properties)) {
-			return false;
-		}
-	}
-	return true;
+	return MergeKeyLabels(result);
 }
 
 bool GqlTransformer::TransformEdgeTypeFiller(GQLParser::EdgeTypeFillerContext *filler,
@@ -356,24 +773,25 @@ bool GqlTransformer::TransformEdgeTypeFiller(GQLParser::EdgeTypeFillerContext *f
 	if (!filler) {
 		return true;
 	}
-	if (filler->edgeTypeKeyLabelSet()) {
-		return false;
+	if (auto key = filler->edgeTypeKeyLabelSet()) {
+		if (!key->labelSetPhrase() || !TransformGraphTypeLabels(key->labelSetPhrase(), result.key_labels)) {
+			return false;
+		}
 	}
 	auto content = filler->edgeTypeImpliedContent();
-	if (!content) {
-		return true;
-	}
-	if (auto labels = content->edgeTypeLabelSet()) {
-		if (!TransformGraphTypeLabels(labels->labelSetPhrase(), result.labels)) {
-			return false;
+	if (content) {
+		if (auto labels = content->edgeTypeLabelSet()) {
+			if (!TransformGraphTypeLabels(labels->labelSetPhrase(), result.labels)) {
+				return false;
+			}
+		}
+		if (auto properties = content->edgeTypePropertyTypes()) {
+			if (!TransformGraphTypeProperties(properties->propertyTypesSpecification(), result.properties)) {
+				return false;
+			}
 		}
 	}
-	if (auto properties = content->edgeTypePropertyTypes()) {
-		if (!TransformGraphTypeProperties(properties->propertyTypesSpecification(), result.properties)) {
-			return false;
-		}
-	}
-	return true;
+	return MergeKeyLabels(result);
 }
 
 bool GqlTransformer::TransformGraphTypeLabels(GQLParser::LabelSetPhraseContext *phrase, vector<GqlIdentifier> &result) {
@@ -421,41 +839,47 @@ bool GqlTransformer::TransformGraphTypeProperties(GQLParser::PropertyTypesSpecif
 
 std::any GqlTransformer::visitDropGraphStatement(GQLParser::DropGraphStatementContext *context) {
 	auto parent_and_name = context->catalogGraphParentAndName();
-	if (!parent_and_name || parent_and_name->catalogObjectParentReference()) {
-		Unsupported(*context, "qualified graph names");
+	GqlCatalogReference graph;
+	if (!parent_and_name || !parent_and_name->graphName() ||
+	    !TransformObjectParent(parent_and_name->catalogObjectParentReference(), graph.schema) ||
+	    !TransformGraphName(*parent_and_name->graphName(), graph.name)) {
+		Unsupported(*context, "graph name form");
 		return {};
 	}
-	auto graph_name = parent_and_name->graphName();
-	if (!graph_name) {
-		Unsupported(*context, "graph names");
-		return {};
-	}
-	statement = make_shared_ptr<GqlDropGraphStatement>(SourceRange(*context), TransformIdentifier(*graph_name),
-	                                                   context->IF() != nullptr);
+	auto drop =
+	    make_shared_ptr<GqlDropGraphStatement>(SourceRange(*context), std::move(graph.name), context->IF() != nullptr);
+	drop->graph_schema = std::move(graph.schema);
+	statement = std::move(drop);
 	return {};
 }
 
 std::any GqlTransformer::visitSessionSetGraphClause(GQLParser::SessionSetGraphClauseContext *context) {
-	auto expression = context->graphExpression();
-	auto graph_reference = expression ? expression->graphReference() : nullptr;
-	auto delimited_name = graph_reference ? graph_reference->delimitedGraphName() : nullptr;
-	if (!expression || (!IsRegularIdentifier(expression->getText()) && !delimited_name)) {
+	GqlCatalogReference graph;
+	bool current = false;
+	if (!TransformGraphExpression(context->graphExpression(), graph, current) || current) {
 		Unsupported(*context, "non-simple graph expressions");
 		return {};
 	}
-	auto &name = delimited_name ? static_cast<antlr4::ParserRuleContext &>(*delimited_name)
-	                            : static_cast<antlr4::ParserRuleContext &>(*expression);
-	statement = make_shared_ptr<GqlSessionSetGraphStatement>(SourceRange(*context), TransformIdentifier(name));
+	auto set_graph = make_shared_ptr<GqlSessionSetGraphStatement>(SourceRange(*context), std::move(graph.name));
+	set_graph->graph_schema = std::move(graph.schema);
+	statement = std::move(set_graph);
 	return {};
 }
 
 std::any GqlTransformer::visitSessionResetCommand(GQLParser::SessionResetCommandContext *context) {
 	auto arguments = context->sessionResetArguments();
-	if (!arguments || !arguments->GRAPH()) {
-		Unsupported(*context, "SESSION RESET variant other than [PROPERTY] GRAPH");
-		return {};
+	if (arguments && arguments->GRAPH()) {
+		statement = make_shared_ptr<GqlSessionResetGraphStatement>(SourceRange(*context));
+	} else if (arguments && arguments->SCHEMA()) {
+		statement =
+		    make_shared_ptr<GqlSessionResetStatement>(GqlStatementType::SESSION_RESET_SCHEMA, SourceRange(*context));
+	} else if (!arguments || arguments->CHARACTERISTICS()) {
+		// With no arguments, SESSION RESET resets every session characteristic.
+		statement = make_shared_ptr<GqlSessionResetStatement>(GqlStatementType::SESSION_RESET_CHARACTERISTICS,
+		                                                      SourceRange(*context));
+	} else {
+		Unsupported(*context, "SESSION RESET of parameters or time zone");
 	}
-	statement = make_shared_ptr<GqlSessionResetGraphStatement>(SourceRange(*context));
 	return {};
 }
 
@@ -765,7 +1189,8 @@ bool GqlTransformer::TransformMatch(GQLParser::GqlProgramContext &root) {
 		}
 		return false;
 	};
-	auto base_primitives = match_statements.size() + let_statements.size() + filter_statements.size() + for_statements.size();
+	auto base_primitives =
+	    match_statements.size() + let_statements.size() + filter_statements.size() + for_statements.size();
 	auto expected_primitives = base_primitives + procedure_calls.size();
 	if (modifying_statements.size() > 1 || procedure_calls.size() > 1 || (has_mutation && !procedure_calls.empty()) ||
 	    (has_mutation ? !return_statements.empty() || !order_statements.empty() : return_statements.size() != 1) ||
@@ -825,7 +1250,8 @@ bool GqlTransformer::TransformMatch(GQLParser::GqlProgramContext &root) {
 			if (auto declaration = path->pathVariableDeclaration()) {
 				ast_pattern.variable = TransformIdentifier(*declaration->pathVariable());
 			}
-			if (path_search && (factors.size() != 3 || !dynamic_cast<GQLParser::PfQuantifiedPathPrimaryContext *>(factors[1]))) {
+			if (path_search &&
+			    (factors.size() != 3 || !dynamic_cast<GQLParser::PfQuantifiedPathPrimaryContext *>(factors[1]))) {
 				return false;
 			}
 			for (idx_t index = 0; index < factors.size(); index++) {
@@ -1832,7 +2258,8 @@ bool GqlTransformer::TransformExpressionPrimary(GQLParser::ValueExpressionPrimar
 			return false;
 		}
 		// The rewritten form of [n IN NODES(p) | n.property].
-		if (expression->left->type == GqlExpressionType::FUNCTION && expression->left->function_name == "__gql_elements") {
+		if (expression->left->type == GqlExpressionType::FUNCTION &&
+		    expression->left->function_name == "__gql_elements") {
 			auto name = make_shared_ptr<GqlExpression>();
 			name->type = GqlExpressionType::LITERAL;
 			name->literal.type = GqlLiteralType::STRING;

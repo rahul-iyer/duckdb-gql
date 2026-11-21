@@ -24,10 +24,11 @@ CREATE GRAPH broken
 ----
 <REGEX>:.*GQL parser error.*
 
-statement error
+# ISO makes TYPED optional before a nested graph type specification.
+query IT
 CREATE GRAPH typed_graph { (Person :Person {name STRING}) }
 ----
-<REGEX>:.*GQL feature not implemented: non-inline typed graph creation \(line 1, column 0\).*
+true	typed_graph
 
 statement error
 CREATE GRAPH broken

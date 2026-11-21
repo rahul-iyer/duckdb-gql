@@ -17,6 +17,42 @@ TableFunction GqlCreatePropertyIndexFunction();
 TableFunction GqlDropPropertyIndexFunction();
 TableFunction GqlPropertyIndexesFunction();
 TableFunction GqlMutationControlFunction();
+TableFunction GqlCreateSchemaFunction();
+TableFunction GqlDropSchemaFunction();
+TableFunction GqlSetSchemaFunction();
+TableFunction GqlResetSchemaFunction();
+TableFunction GqlResetSessionFunction();
+TableFunction GqlCreateGraphTypeFunction();
+TableFunction GqlDropGraphTypeFunction();
+TableFunction GqlSchemasFunction();
+TableFunction GqlGraphTypesFunction();
+TableFunction GqlFocusGraphFunction();
+
+//! The session's graph, or the graph a USE clause focuses the running statement on.
 string GqlGetSelectedGraph(ClientContext &context);
+//! Whether a graph exists, reading committed catalog metadata; false before any graph was created.
+bool GqlGraphExists(ClientContext &context, const string &graph_name);
+//! The session's current schema as an absolute path; "/" is the home schema.
+string GqlGetSessionSchema(ClientContext &context);
+//! Resolves a schema reference (empty, ".", "/a/b" or "../a") against an absolute base schema.
+string GqlResolveSchemaPath(const string &base, const string &reference);
+//! The absolute schema that unqualified names in a statement resolve against: its AT schema, else the session's.
+string GqlStatementSchema(ClientContext &context, const string &at_schema, bool has_at_schema);
+//! The catalog name of an object in a schema: bare in the home schema, else "/schema/path/name".
+string GqlCatalogObjectName(const string &schema, const string &name);
+
+struct GqlClientState;
+
+//! Focuses the session on a graph while a USE statement is lowered, then restores the prior focus.
+class GqlGraphFocus {
+public:
+	GqlGraphFocus(ClientContext &context, const string &graph_name);
+	~GqlGraphFocus();
+
+private:
+	shared_ptr<GqlClientState> state;
+	string previous_graph;
+	bool previous_lowering;
+};
 
 } // namespace duckdb

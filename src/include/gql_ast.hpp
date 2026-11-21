@@ -231,6 +231,13 @@ enum class GqlStatementType : uint8_t {
 	DROP_GRAPH,
 	SESSION_SET_GRAPH,
 	SESSION_RESET_GRAPH,
+	CREATE_SCHEMA,
+	DROP_SCHEMA,
+	CREATE_GRAPH_TYPE,
+	DROP_GRAPH_TYPE,
+	SESSION_SET_SCHEMA,
+	SESSION_RESET_SCHEMA,
+	SESSION_RESET_CHARACTERISTICS,
 	INSERT,
 	MERGE,
 	CALL,
@@ -239,6 +246,21 @@ enum class GqlStatementType : uint8_t {
 };
 
 enum class GqlGraphSchemaKind : uint8_t { ANY, INLINE };
+
+//! Where a graph's or graph type's element types come from.
+enum class GqlGraphSchemaSource : uint8_t { DECLARED, GRAPH_TYPE, LIKE_GRAPH, COPY_OF_GRAPH_TYPE };
+
+//! A schema reference kept as written: empty for the session's current schema,
+//! "/" or "/a/b" when absolute, and "." or "../a" when relative to the current schema.
+//! Resolution against the session happens when the statement is planned.
+struct GqlCatalogReference {
+	string schema;
+	GqlIdentifier name;
+
+	bool IsEmpty() const {
+		return name.IsEmpty();
+	}
+};
 
 struct GqlGraphPropertyDefinition {
 	GqlIdentifier name;
@@ -252,9 +274,14 @@ struct GqlGraphElementDefinition {
 	GqlIdentifier type_name;
 	GqlIdentifier local_alias;
 	vector<GqlIdentifier> labels;
+	//! The labels before IMPLIES that identify this element type; empty when it has no key label set.
+	vector<GqlIdentifier> key_labels;
 	vector<GqlGraphPropertyDefinition> properties;
 	GqlIdentifier source_alias;
 	GqlIdentifier target_alias;
+	//! An endpoint given by its node type's labels, as in (:Person)-[:KNOWS]->(:Person), instead of an alias.
+	vector<GqlIdentifier> source_labels;
+	vector<GqlIdentifier> target_labels;
 	GqlEdgeDirection direction = GqlEdgeDirection::RIGHT;
 	GqlSourceRange source;
 };
@@ -263,6 +290,9 @@ struct GqlGraphSchemaDefinition {
 	GqlGraphSchemaKind kind = GqlGraphSchemaKind::ANY;
 	bool typed = false;
 	vector<GqlGraphElementDefinition> elements;
+	//! Non-declared sources name the graph type or graph whose element types are copied at creation.
+	GqlGraphSchemaSource source = GqlGraphSchemaSource::DECLARED;
+	GqlCatalogReference source_reference;
 };
 
 struct GqlGraphPropertyColumnMapping {
@@ -299,6 +329,13 @@ public:
 
 	//! Names of dynamic parameters such as $personId, in order of first appearance.
 	vector<string> parameter_names;
+	//! AT <schema>: the schema that unqualified catalog names resolve against, instead of the session's.
+	string at_schema;
+	bool has_at_schema = false;
+	//! USE <graph>: the graph this statement reads or writes, instead of the session's.
+	GqlCatalogReference use_graph;
+	//! USE CURRENT_GRAPH keeps the session's graph.
+	bool use_current_graph = false;
 
 	template <class TARGET>
 	const TARGET &Cast() const {
@@ -322,9 +359,77 @@ public:
 	}
 
 	GqlIdentifier graph_name;
+	string graph_schema;
 	bool if_not_exists;
+	bool or_replace = false;
 	GqlGraphSchemaDefinition schema;
 	GqlReferencedGraphDefinition referenced;
+	//! AS COPY OF <graph>: the graph whose nodes and edges the new graph starts with.
+	GqlCatalogReference copy_source;
+};
+
+class GqlCreateSchemaStatement final : public GqlStatement {
+public:
+	GqlCreateSchemaStatement(GqlSourceRange source_p, string schema_p, bool if_not_exists_p)
+	    : GqlStatement(GqlStatementType::CREATE_SCHEMA, std::move(source_p)), schema(std::move(schema_p)),
+	      if_not_exists(if_not_exists_p) {
+	}
+
+	string schema;
+	bool if_not_exists;
+};
+
+class GqlDropSchemaStatement final : public GqlStatement {
+public:
+	GqlDropSchemaStatement(GqlSourceRange source_p, string schema_p, bool if_exists_p)
+	    : GqlStatement(GqlStatementType::DROP_SCHEMA, std::move(source_p)), schema(std::move(schema_p)),
+	      if_exists(if_exists_p) {
+	}
+
+	string schema;
+	bool if_exists;
+};
+
+class GqlCreateGraphTypeStatement final : public GqlStatement {
+public:
+	GqlCreateGraphTypeStatement(GqlSourceRange source_p, GqlCatalogReference graph_type_p, bool if_not_exists_p,
+	                            bool or_replace_p, GqlGraphSchemaDefinition schema_p)
+	    : GqlStatement(GqlStatementType::CREATE_GRAPH_TYPE, std::move(source_p)), graph_type(std::move(graph_type_p)),
+	      if_not_exists(if_not_exists_p), or_replace(or_replace_p), schema(std::move(schema_p)) {
+	}
+
+	GqlCatalogReference graph_type;
+	bool if_not_exists;
+	bool or_replace;
+	GqlGraphSchemaDefinition schema;
+};
+
+class GqlDropGraphTypeStatement final : public GqlStatement {
+public:
+	GqlDropGraphTypeStatement(GqlSourceRange source_p, GqlCatalogReference graph_type_p, bool if_exists_p)
+	    : GqlStatement(GqlStatementType::DROP_GRAPH_TYPE, std::move(source_p)), graph_type(std::move(graph_type_p)),
+	      if_exists(if_exists_p) {
+	}
+
+	GqlCatalogReference graph_type;
+	bool if_exists;
+};
+
+class GqlSessionSetSchemaStatement final : public GqlStatement {
+public:
+	GqlSessionSetSchemaStatement(GqlSourceRange source_p, string schema_p)
+	    : GqlStatement(GqlStatementType::SESSION_SET_SCHEMA, std::move(source_p)), schema(std::move(schema_p)) {
+	}
+
+	string schema;
+};
+
+//! SESSION RESET SCHEMA, or SESSION RESET [ALL] CHARACTERISTICS when type is SESSION_RESET_CHARACTERISTICS.
+class GqlSessionResetStatement final : public GqlStatement {
+public:
+	GqlSessionResetStatement(GqlStatementType type_p, GqlSourceRange source_p)
+	    : GqlStatement(type_p, std::move(source_p)) {
+	}
 };
 
 struct GqlAnalyzeGraphStatement : GqlStatement {
@@ -356,6 +461,7 @@ public:
 	}
 
 	GqlIdentifier graph_name;
+	string graph_schema;
 	bool if_exists;
 };
 
@@ -366,6 +472,7 @@ public:
 	}
 
 	GqlIdentifier graph_name;
+	string graph_schema;
 };
 
 class GqlSessionResetGraphStatement final : public GqlStatement {

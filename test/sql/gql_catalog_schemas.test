@@ -1,0 +1,323 @@
+# name: test/sql/gql_catalog_schemas.test
+# description: ISO GQL catalog schemas, qualified names, AT SCHEMA, USE, and session schema reset
+# group: [gql]
+
+load __TEST_DIR__/gql_catalog_schemas.db
+
+require duckgql
+
+# SQL keeps CREATE SCHEMA and USE for names that are not GQL directory paths.
+statement ok
+CREATE SCHEMA sql_schema
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE schema_name = 'sql_schema'
+----
+1
+
+query T
+SELECT schema_name FROM gql_schemas()
+----
+/
+
+query IT
+CREATE SCHEMA /analytics
+----
+true	/analytics
+
+query IT
+CREATE SCHEMA IF NOT EXISTS /analytics
+----
+true	/analytics
+
+statement error
+CREATE SCHEMA /analytics
+----
+<REGEX>:.*Schema '/analytics' already exists.*
+
+query IT
+CREATE SCHEMA /reports/monthly
+----
+true	/reports/monthly
+
+statement error
+CREATE SCHEMA /
+----
+<REGEX>:.*GQL.*
+
+# Objects need an existing schema.
+statement error
+CREATE GRAPH /absent/g ANY
+----
+<REGEX>:.*Schema '/absent' does not exist.*
+
+query IT
+CREATE GRAPH /analytics/people {
+    (Person :Person {id INT64 NOT NULL, name STRING})
+}
+----
+true	/analytics/people
+
+# A graph's name is its schema path plus its own name; home schema graphs keep bare names.
+query IT
+CREATE GRAPH people { (Unrelated :Unrelated) }
+----
+true	people
+
+query TII
+SELECT schema_name, graph_count, graph_type_count FROM gql_schemas()
+----
+/	1	0
+/analytics	1	0
+/reports/monthly	0	0
+
+# Unqualified names resolve against the session schema.
+query IT
+SESSION SET SCHEMA /analytics
+----
+true	/analytics
+
+query IT
+SESSION SET GRAPH people
+----
+true	/analytics/people
+
+statement ok
+INSERT (:Person {id: 1, name: 'Ada'})
+
+query T
+MATCH (p:Person) RETURN p.name
+----
+Ada
+
+statement error
+SESSION SET SCHEMA /absent
+----
+<REGEX>:.*Schema '/absent' does not exist.*
+
+query IT
+SESSION RESET SCHEMA
+----
+true	/
+
+query IT
+SESSION SET GRAPH people
+----
+true	people
+
+query IT
+SESSION SET GRAPH /analytics/people
+----
+true	/analytics/people
+
+# Relative references: CURRENT_SCHEMA, the current schema as ".", and parent directories.
+query IT
+SESSION SET SCHEMA /reports/monthly
+----
+true	/reports/monthly
+
+query IT
+CREATE GRAPH ../../analytics/sibling ANY
+----
+true	/analytics/sibling
+
+query IT
+SESSION SET SCHEMA ../../analytics
+----
+true	/analytics
+
+query IT
+CREATE GRAPH CURRENT_SCHEMA/via_current ANY
+----
+true	/analytics/via_current
+
+query IT
+CREATE GRAPH ./via_period ANY
+----
+true	/analytics/via_period
+
+query IT
+SESSION SET SCHEMA HOME_SCHEMA
+----
+true	/
+
+statement error
+SESSION SET SCHEMA ../../escape
+----
+<REGEX>:.*leads above the root directory.*
+
+# AT sets the schema a single statement resolves unqualified names against.
+query IT
+AT /reports/monthly CREATE GRAPH summary LIKE ../../analytics/people AS COPY OF ../../analytics/people
+----
+true	/reports/monthly/summary
+
+query T
+AT /reports/monthly USE summary MATCH (p:Person) RETURN p.name
+----
+Ada
+
+query IT
+AT /analytics DROP GRAPH via_current
+----
+true	/analytics/via_current
+
+# USE focuses one statement on a graph without changing the session graph.
+query IT
+SESSION SET GRAPH people
+----
+true	people
+
+statement ok
+INSERT (:Unrelated)
+
+query T
+USE /analytics/people MATCH (p:Person) RETURN p.name
+----
+Ada
+
+query I
+MATCH (n) RETURN count(*)
+----
+1
+
+statement ok
+USE /reports/monthly/summary INSERT (:Person {id: 2, name: 'Grace'})
+
+query T
+USE /reports/monthly/summary MATCH (p:Person) RETURN p.name ORDER BY p.name
+----
+Ada
+Grace
+
+query T
+USE /analytics/people MATCH (p:Person) RETURN p.name
+----
+Ada
+
+query I
+USE CURRENT_GRAPH MATCH (n) RETURN count(*)
+----
+1
+
+# A failed USE statement leaves no focus behind.
+statement error
+USE /analytics/missing MATCH (n) RETURN n
+----
+<REGEX>:.*Graph '/analytics/missing' does not exist.*
+
+query I
+MATCH (n) RETURN count(*)
+----
+1
+
+# USE focuses queries and data modification, not catalog statements.
+statement error
+USE people CREATE GRAPH other ANY
+----
+<REGEX>:.*(syntax error|GQL).*
+
+# A schema is dropped only once it holds no graphs or graph types.
+statement error
+DROP SCHEMA /analytics
+----
+<REGEX>:.*Schema '/analytics' is not empty; drop '/analytics/people' first.*
+
+statement error
+DROP SCHEMA /absent
+----
+<REGEX>:.*Schema '/absent' does not exist.*
+
+query IT
+DROP SCHEMA IF EXISTS /absent
+----
+true	/absent
+
+statement ok
+DROP GRAPH /reports/monthly/summary
+
+query IT
+SESSION SET SCHEMA /reports/monthly
+----
+true	/reports/monthly
+
+query IT
+DROP SCHEMA /reports/monthly
+----
+true	/reports/monthly
+
+# Dropping the session schema returns the session to the home schema.
+query IT
+CREATE GRAPH home_check ANY
+----
+true	home_check
+
+restart
+
+# Schemas and qualified graphs persist; session characteristics do not.
+query TII
+SELECT schema_name, graph_count, graph_type_count FROM gql_schemas()
+----
+/	2	0
+/analytics	3	0
+
+query T
+SELECT graph_name FROM gql_graphs() ORDER BY graph_name
+----
+/analytics/people
+/analytics/sibling
+/analytics/via_period
+home_check
+people
+
+query T
+USE /analytics/people MATCH (p:Person) RETURN p.name
+----
+Ada
+
+query IT
+SESSION SET SCHEMA /analytics
+----
+true	/analytics
+
+query IT
+SESSION SET GRAPH people
+----
+true	/analytics/people
+
+# SESSION RESET with no arguments, or of all characteristics, resets the schema and graph.
+query IT
+SESSION RESET
+----
+true	/
+
+statement error
+MATCH (n) RETURN n
+----
+<REGEX>:.*No graph selected.*
+
+query IT
+SESSION SET SCHEMA /analytics
+----
+true	/analytics
+
+query IT
+SESSION RESET ALL CHARACTERISTICS
+----
+true	/
+
+query IT
+SESSION SET GRAPH people
+----
+true	people
+
+statement ok
+BEGIN
+
+statement error
+CREATE SCHEMA /in_transaction
+----
+<REGEX>:.*CREATE SCHEMA is not eligible inside an explicit transaction.*
+
+statement ok
+ROLLBACK

@@ -91,6 +91,26 @@ MANUAL
 statement ok
 SESSION SET GRAPH social
 
+# AS COPY OF materializes a referenced graph's mapped elements as a managed graph.
+query IT
+CREATE GRAPH social_managed LIKE social AS COPY OF social
+----
+true	social_managed
+
+query TIIT
+USE social_managed MATCH (a:Person)-[e:KNOWS]->(b:Person) RETURN a.name, a.age, e.since, b.name
+----
+Ada	42	2020	Grace
+
+query T
+SELECT DISTINCT et.ownership FROM gql_internal.graph_element_tables et
+JOIN gql_internal.graphs g USING (graph_id) WHERE g.graph_name = 'social_managed'
+----
+MANAGED
+
+statement ok
+DROP GRAPH social_managed
+
 statement ok
 CALL gql_build_csr('social')
 
