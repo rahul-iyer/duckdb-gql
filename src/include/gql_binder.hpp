@@ -31,6 +31,15 @@ private:
 	idx_t current_scope = DConstants::INVALID_INDEX;
 	unordered_map<idx_t, vector<GqlBoundPatternElement>> path_bindings;
 	unordered_map<string, const GqlExpression *> let_bindings;
+
+	//! A FOR value or position variable. Its references carry binding_source FOR and a
+	//! slot above every graph binding index until the FOR lowering renumbers them.
+	struct ForVariable {
+		idx_t slot = 0;
+		GqlType type;
+		bool offset = false;
+	};
+	unordered_map<string, ForVariable> for_variables;
 };
 
 } // namespace duckdb

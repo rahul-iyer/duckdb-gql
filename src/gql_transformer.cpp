@@ -1609,17 +1609,75 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 		match->procedure_calls.push_back(std::move(call));
 		match->clauses.push_back(std::move(clause));
 	}
+	// FOR over an ALL SHORTEST group variable unwinds the search itself; any other FOR
+	// unnests a list value.
+	vector<GQLParser::ForStatementContext *> group_for_statements;
+	for (auto for_statement : for_statements) {
+		auto item = for_statement->forItem();
+		if (!item || !item->forItemAlias() || !item->forItemSource()) {
+			return fail();
+		}
+		const auto source = item->forItemSource()->getText();
+		const auto for_start = for_statement->getStart()->getStartIndex();
+		bool group_variable = false;
+		for (auto &pattern : match->patterns) {
+			for (auto &element : pattern.elements) {
+				group_variable =
+				    group_variable || (element.shortest == GQL_PATH_SEARCH_ALL && element.variable.value == source &&
+				                       pattern.source.start_offset < for_start);
+			}
+		}
+		if (group_variable) {
+			group_for_statements.push_back(for_statement);
+			continue;
+		}
+		if (has_mutation) {
+			return fail();
+		}
+		GqlForItem for_item;
+		for_item.source = SourceRange(*for_statement);
+		auto variable = item->forItemAlias()->bindingVariable();
+		if (!variable || !IsRegularIdentifier(variable->getText()) ||
+		    !TransformExpression(*item->forItemSource()->valueExpression(), for_item.list)) {
+			return fail();
+		}
+		for_item.variable = TransformIdentifier(*variable);
+		if (auto position = for_statement->forOrdinalityOrOffset()) {
+			if (!position->bindingVariable() || !IsRegularIdentifier(position->bindingVariable()->getText())) {
+				return fail();
+			}
+			for_item.position = TransformIdentifier(*position->bindingVariable());
+			for_item.offset = position->OFFSET() != nullptr;
+		}
+		GqlQueryClause clause;
+		clause.type = GqlQueryClauseType::FOR;
+		clause.source = for_item.source;
+		clause.for_index = match->for_items.size();
+		match->for_items.push_back(std::move(for_item));
+		match->clauses.push_back(std::move(clause));
+	}
 	std::stable_sort(match->clauses.begin(), match->clauses.end(),
 	                 [](const GqlQueryClause &left, const GqlQueryClause &right) {
 		                 return left.source.start_offset < right.source.start_offset;
 	                 });
 	bool saw_match_clause = false;
 	bool saw_call_clause = false;
+	bool saw_for_clause = false;
 	idx_t active_optional_stage = 0;
 	for (auto &clause : match->clauses) {
-		if (clause.type == GqlQueryClauseType::MATCH) {
-			if (saw_call_clause) {
+		if (clause.type == GqlQueryClauseType::FOR) {
+			if (!saw_match_clause || saw_call_clause) {
 				return fail();
+			}
+			saw_for_clause = true;
+			active_optional_stage = 0;
+			continue;
+		}
+		if (clause.type == GqlQueryClauseType::MATCH) {
+			// The rows a FOR produces are not matched against the graph again.
+			if (saw_call_clause || saw_for_clause) {
+				Unsupported(root, "MATCH after FOR");
+				return false;
 			}
 			saw_match_clause = true;
 			active_optional_stage = clause.optional ? clause.optional_stage : 0;
@@ -1671,7 +1729,7 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 		finish_clause.type = GqlQueryClauseType::RETURN;
 		finish_clause.source = SourceRange(*finish);
 		match->clauses.push_back(std::move(finish_clause));
-		if (!for_statements.empty()) {
+		if (!group_for_statements.empty()) {
 			return fail();
 		}
 		for (const auto &pattern : match->patterns) {
@@ -1775,9 +1833,9 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 	return_clause.type = GqlQueryClauseType::RETURN;
 	return_clause.source = SourceRange(*return_statements[0]);
 	match->clauses.push_back(std::move(return_clause));
-	// FOR over an ALL SHORTEST group variable is the only form: the search itself then
-	// emits one row per edge, and the group variable names that edge instead of a list.
-	for (auto for_statement : for_statements) {
+	// FOR over an ALL SHORTEST group variable makes the search emit one row per edge,
+	// and the group variable then names that edge instead of a list.
+	for (auto for_statement : group_for_statements) {
 		auto item = for_statement->forItem();
 		if (for_statement->forOrdinalityOrOffset() || has_mutation) {
 			return fail();

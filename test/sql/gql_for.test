@@ -1,0 +1,150 @@
+# name: test/sql/gql_for.test
+# description: ISO GQL FOR over lists, WITH ORDINALITY and WITH OFFSET
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH g {
+    (Person :Person {id INT64 NOT NULL, name STRING, age INT64}),
+    (City :City {name STRING}),
+    (Person)-[:KNOWS]->(Person)
+}
+
+statement ok
+SESSION SET GRAPH g
+
+statement ok
+INSERT (:Person {id: 1, name: 'Ada', age: 30})-[:KNOWS]->(:Person {id: 2, name: 'Bob', age: 40})
+
+# FOR yields one row per list element for each matched row.
+query TI
+MATCH (p:Person) FOR x IN [1, 2] RETURN p.name, x ORDER BY p.name, x
+----
+Ada	1
+Ada	2
+Bob	1
+Bob	2
+
+query TTI
+MATCH (p:Person) FOR x IN ['a', 'b'] WITH ORDINALITY i RETURN p.name, x, i ORDER BY p.name, i
+----
+Ada	a	1
+Ada	b	2
+Bob	a	1
+Bob	b	2
+
+query II
+MATCH (p:Person) WHERE p.id = 1 FOR x IN [10, 20] WITH OFFSET o RETURN x, o ORDER BY o
+----
+10	0
+20	1
+
+# Lists and later expressions may read the matched elements.
+query TI
+MATCH (p:Person) FOR x IN [p.age, p.age + 1] RETURN p.name, x + 1 AS y ORDER BY y
+----
+Ada	31
+Ada	32
+Bob	41
+Bob	42
+
+query TI
+MATCH (p:Person) LET ages = [p.id, p.age] FOR x IN ages RETURN p.name, x ORDER BY x
+----
+Ada	1
+Bob	2
+Ada	30
+Bob	40
+
+# FILTER after FOR applies to the unnested rows.
+query TI
+MATCH (p:Person) FOR x IN [1, 2, 3] FILTER x > p.id RETURN p.name, x ORDER BY p.name, x
+----
+Ada	2
+Ada	3
+Bob	3
+
+# Aggregation groups by the non-aggregated projections.
+query II
+MATCH (p:Person) FOR x IN [1, 2, 3] RETURN x, count(*) AS n ORDER BY x
+----
+1	2
+2	2
+3	2
+
+query I
+MATCH (p:Person) FOR x IN [1, 2, 3] RETURN sum(x) AS total
+----
+12
+
+# Later FOR lists may read earlier FOR variables.
+query II
+MATCH (p:Person) WHERE p.id = 1 FOR x IN [1, 2] FOR y IN [x, x * 10] RETURN x, y ORDER BY x, y
+----
+1	1
+1	10
+2	2
+2	20
+
+query I
+MATCH (p:Person) FOR x IN [1, 1, 2] RETURN DISTINCT x ORDER BY x DESC LIMIT 1
+----
+2
+
+query I
+MATCH (p:Person) FOR x IN [3, 1, 2] RETURN p.name ORDER BY x, p.name LIMIT 2
+----
+Ada
+Bob
+
+# RETURN * includes FOR variables, in name order.
+query ITI
+MATCH (p:Person) WHERE p.id = 1 FOR x IN [5] WITH ORDINALITY i RETURN *
+----
+1	{'vertex_id': 1, '__gql_labels': person, 'age': 30, 'id': 1, 'name': Ada}	5
+
+# An empty list yields no rows.
+query I
+MATCH (p:Person) FOR x IN [] RETURN x
+----
+
+# FOR works with undirected patterns and composite queries.
+query TTI
+MATCH (p:Person)-[:KNOWS]-(q) FOR x IN [1, 2] RETURN p.name, q.name, x ORDER BY p.name, x
+----
+Ada	Bob	1
+Ada	Bob	2
+Bob	Ada	1
+Bob	Ada	2
+
+query T rowsort
+MATCH (p:Person) FOR x IN [1, 2] RETURN p.name UNION MATCH (c:City) RETURN c.name
+----
+Ada
+Bob
+
+statement error
+MATCH (p:Person) FOR x IN [1] MATCH (q) RETURN q
+----
+<REGEX>:.*MATCH after FOR.*
+
+statement error
+MATCH (p:Person) FOR p IN [1] RETURN p
+----
+<REGEX>:.*GQL FOR variable 'p' is already defined.*
+
+statement error
+MATCH (p:Person) FOR x IN [1] WITH ORDINALITY x RETURN x
+----
+<REGEX>:.*GQL FOR variable 'x' is already defined.*
+
+statement error
+MATCH (p:Person) FOR x IN 5 RETURN x
+----
+<REGEX>:.*GQL FOR requires a list.*
+
+statement error
+MATCH (p:Person) FOR x IN [1] SET p.age = x
+----
+<REGEX>:.*GQL.*

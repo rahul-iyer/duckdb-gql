@@ -67,6 +67,99 @@ static bool ExpressionsEqual(const GqlBoundExpression &left, const GqlBoundExpre
 	return true;
 }
 
+//! FOR references use slots from here on, so they never equal a graph binding index.
+static constexpr idx_t GQL_FOR_SLOT_BASE = idx_t(1) << 40;
+
+static bool ContainsForReference(const GqlBoundExpression &expression) {
+	if (expression.expression_type == GqlExpressionType::VARIABLE_REFERENCE &&
+	    expression.binding_source == GqlBinding::Source::FOR) {
+		return true;
+	}
+	for (const auto &child : {expression.left, expression.right}) {
+		if (child && ContainsForReference(*child)) {
+			return true;
+		}
+	}
+	for (const auto &argument : expression.arguments) {
+		if (ContainsForReference(*argument)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Moves each largest subexpression that reads neither a FOR variable nor an aggregate into
+//! the per-match inputs, and renumbers FOR references to follow the inputs.
+static shared_ptr<GqlBoundExpression> ExtractForInputs(const shared_ptr<GqlBoundExpression> &expression,
+                                                       vector<GqlBoundProjection> &inputs,
+                                                       vector<Value> &input_programs) {
+	if (expression->expression_type == GqlExpressionType::LITERAL ||
+	    (expression->expression_type == GqlExpressionType::VARIABLE_REFERENCE &&
+	     expression->binding_source == GqlBinding::Source::FOR)) {
+		return expression;
+	}
+	if (!ContainsForReference(*expression) && !ContainsAggregate(*expression)) {
+		auto program = GqlSerializeExpression(*expression);
+		idx_t index = 0;
+		while (index < input_programs.size() && !Value::NotDistinctFrom(program, input_programs[index])) {
+			index++;
+		}
+		if (index == inputs.size()) {
+			inputs.push_back({expression, "__gql_for_input_" + to_string(index), expression->source});
+			input_programs.push_back(std::move(program));
+		}
+		auto reference = make_shared_ptr<GqlBoundExpression>();
+		reference->expression_type = GqlExpressionType::VARIABLE_REFERENCE;
+		reference->result_type = expression->result_type;
+		reference->binding_index = index;
+		reference->source = expression->source;
+		return reference;
+	}
+	auto result = make_shared_ptr<GqlBoundExpression>(*expression);
+	if (expression->left) {
+		result->left = ExtractForInputs(expression->left, inputs, input_programs);
+	}
+	if (expression->right) {
+		result->right = ExtractForInputs(expression->right, inputs, input_programs);
+	}
+	result->arguments.clear();
+	for (const auto &argument : expression->arguments) {
+		result->arguments.push_back(ExtractForInputs(argument, inputs, input_programs));
+	}
+	return result;
+}
+
+static void RenumberForReferences(GqlBoundExpression &expression, idx_t first_column) {
+	if (expression.expression_type == GqlExpressionType::VARIABLE_REFERENCE &&
+	    expression.binding_source == GqlBinding::Source::FOR) {
+		expression.binding_index = first_column + expression.binding_index - GQL_FOR_SLOT_BASE;
+		expression.binding_source = GqlBinding::Source::GRAPH;
+	}
+	for (auto &child : {expression.left, expression.right}) {
+		if (child) {
+			RenumberForReferences(*child, first_column);
+		}
+	}
+	for (auto &argument : expression.arguments) {
+		RenumberForReferences(*argument, first_column);
+	}
+}
+
+//! Copies an expression tree so renumbering one use leaves shared subtrees intact.
+static shared_ptr<GqlBoundExpression> CopyExpression(const shared_ptr<GqlBoundExpression> &expression) {
+	auto result = make_shared_ptr<GqlBoundExpression>(*expression);
+	if (expression->left) {
+		result->left = CopyExpression(expression->left);
+	}
+	if (expression->right) {
+		result->right = CopyExpression(expression->right);
+	}
+	for (auto &argument : result->arguments) {
+		argument = CopyExpression(argument);
+	}
+	return result;
+}
+
 static GqlType LiteralType(const GqlLiteral &literal) {
 	switch (literal.type) {
 	case GqlLiteralType::NULL_VALUE:
@@ -266,6 +359,28 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 	case GqlExpressionType::RECORD_CONSTRUCTOR:
 		throw BinderException("GQL record constructors are currently supported only as DELETE targets");
 	case GqlExpressionType::VARIABLE_REFERENCE: {
+		auto for_variable = for_variables.find(expression.variable.value);
+		if (for_variable != for_variables.end()) {
+			result->binding_source = GqlBinding::Source::FOR;
+			result->binding_index = GQL_FOR_SLOT_BASE + for_variable->second.slot;
+			result->result_type = for_variable->second.type;
+			if (!for_variable->second.offset) {
+				return result;
+			}
+			// WITH OFFSET counts from zero.
+			auto one = make_shared_ptr<GqlBoundExpression>();
+			one->expression_type = GqlExpressionType::LITERAL;
+			one->literal = {GqlLiteralType::INTEGER, "1"};
+			one->result_type = {GqlTypeId::INTEGER, false};
+			auto offset = make_shared_ptr<GqlBoundExpression>();
+			offset->expression_type = GqlExpressionType::BINARY;
+			offset->binary_operator = GqlBinaryOperator::SUBTRACT;
+			offset->result_type = {GqlTypeId::INTEGER, false};
+			offset->source = expression.source;
+			offset->left = std::move(result);
+			offset->right = std::move(one);
+			return offset;
+		}
 		auto binding_index = ResolveIndex(expression.variable);
 		auto &binding = bindings[binding_index];
 		if (binding.type.id == GqlTypeId::PATH) {
@@ -329,10 +444,10 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			    result->arguments[0]->result_type.id == GqlTypeId::LIST) {
 				throw BinderException("GQL CAST requires one scalar argument");
 			}
-			result->result_type = {name == "__gql_cast_integer"   ? GqlTypeId::INTEGER
-			                       : name == "__gql_cast_float"   ? GqlTypeId::DOUBLE
-			                       : name == "__gql_cast_string"  ? GqlTypeId::STRING
-			                                                      : GqlTypeId::BOOLEAN,
+			result->result_type = {name == "__gql_cast_integer"  ? GqlTypeId::INTEGER
+			                       : name == "__gql_cast_float"  ? GqlTypeId::DOUBLE
+			                       : name == "__gql_cast_string" ? GqlTypeId::STRING
+			                                                     : GqlTypeId::BOOLEAN,
 			                       result->arguments[0]->result_type.nullable};
 			return result;
 		}
@@ -568,6 +683,10 @@ string GqlBinder::ProjectionName(const GqlProjection &projection, const GqlBound
 	if (!projection.alias.IsEmpty()) {
 		return projection.alias.value;
 	}
+	if (projection.expression && projection.expression->type == GqlExpressionType::VARIABLE_REFERENCE &&
+	    for_variables.find(projection.expression->variable.value) != for_variables.end()) {
+		return projection.expression->variable.value;
+	}
 	const GqlBinding *binding = nullptr;
 	for (const auto &candidate : bindings) {
 		if (candidate.index == expression.binding_index) {
@@ -621,6 +740,9 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	bindings.clear();
 	path_bindings.clear();
 	let_bindings.clear();
+	for_variables.clear();
+	vector<shared_ptr<GqlBoundExpression>> for_lists;
+	vector<shared_ptr<GqlBoundExpression>> for_filters;
 	ResetScopes();
 	idx_t next_binding_index = 0;
 	auto bind_pattern = [&](const GqlPattern &pattern) {
@@ -823,11 +945,62 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			}
 			break;
 		}
+		case GqlQueryClauseType::FOR: {
+			if (!saw_match_clause || saw_return_clause || saw_call_clause ||
+			    clause.for_index >= statement.for_items.size()) {
+				throw InternalException("Invalid GQL FOR clause payload");
+			}
+			const auto &item = statement.for_items[clause.for_index];
+			if (!item.list) {
+				throw InternalException("GQL FOR item has no list");
+			}
+			auto list = BindExpression(*item.list);
+			if (ContainsAggregate(*list)) {
+				throw BinderException("GQL aggregate functions are not allowed in a FOR list");
+			}
+			if (list->result_type.id != GqlTypeId::LIST && list->result_type.id != GqlTypeId::PROPERTY_VALUE &&
+			    list->result_type.id != GqlTypeId::NULL_VALUE) {
+				throw BinderException("GQL FOR requires a list, but '%s' is not one", item.variable.value);
+			}
+			// A list constructor of one element type gives its elements that type.
+			GqlType element_type {GqlTypeId::PROPERTY_VALUE, true};
+			if (list->expression_type == GqlExpressionType::FUNCTION && list->function_name == "__gql_list" &&
+			    !list->arguments.empty()) {
+				element_type = {list->arguments[0]->result_type.id, true};
+				for (const auto &argument : list->arguments) {
+					if (argument->result_type.id != element_type.id) {
+						element_type = {GqlTypeId::PROPERTY_VALUE, true};
+						break;
+					}
+				}
+			}
+			auto define = [&](const GqlIdentifier &name, ForVariable variable) {
+				if (FindBindingIndex(name.value) != DConstants::INVALID_INDEX ||
+				    let_bindings.find(name.value) != let_bindings.end() ||
+				    !for_variables.emplace(name.value, variable).second) {
+					throw BinderException("GQL FOR variable '%s' is already defined", name.value);
+				}
+			};
+			auto slot = for_lists.size() * 2;
+			define(item.variable, {slot, element_type, false});
+			if (!item.position.IsEmpty()) {
+				define(item.position, {slot + 1, {GqlTypeId::INTEGER, false}, item.offset});
+			}
+			for_lists.push_back(std::move(list));
+			active_optional_apply.reset();
+			break;
+		}
 		case GqlQueryClauseType::FILTER: {
 			if (!saw_match_clause || saw_return_clause || saw_call_clause ||
 			    clause.predicate_index >= bound_predicate_indices.size() ||
 			    bound_predicate_indices[clause.predicate_index]) {
 				throw InternalException("Invalid GQL FILTER clause payload");
+			}
+			if (!for_lists.empty()) {
+				// A filter after FOR applies to the unnested rows.
+				for_filters.push_back(bind_predicate(clause.predicate_index));
+				bound_predicate_indices[clause.predicate_index] = true;
+				break;
 			}
 			auto filter = make_shared_ptr<GqlLogicalFilter>(bind_predicate(clause.predicate_index));
 			if (active_optional_apply && active_optional_apply->optional_stage == clause.optional_stage) {
@@ -1313,6 +1486,9 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			for (const auto &entry : let_bindings) {
 				visible_names.insert(entry.first);
 			}
+			for (const auto &entry : for_variables) {
+				visible_names.insert(entry.first);
+			}
 			auto scope_index = current_scope;
 			while (scope_index != DConstants::INVALID_INDEX) {
 				if (scope_index >= scopes.size()) {
@@ -1395,9 +1571,72 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	if (project->projections.empty()) {
 		throw BinderException("GQL MATCH requires at least one projection");
 	}
+	shared_ptr<GqlForLowering> for_lowering;
+	if (!for_lists.empty()) {
+		if (statement.has_mutation) {
+			throw NotImplementedException("GQL FOR with data modification is not implemented");
+		}
+		// The plan computes the per-match inputs; the FOR lowering unnests and projects.
+		for_lowering = make_shared_ptr<GqlForLowering>();
+		vector<GqlBoundProjection> inputs;
+		vector<Value> input_programs;
+		for (auto &list : for_lists) {
+			for_lowering->items.push_back({ExtractForInputs(CopyExpression(list), inputs, input_programs), "", ""});
+		}
+		for (auto &filter : for_filters) {
+			for_lowering->filters.push_back(ExtractForInputs(CopyExpression(filter), inputs, input_programs));
+		}
+		for (auto &projection : project->projections) {
+			for_lowering->projections.push_back(
+			    {ExtractForInputs(CopyExpression(projection.expression), inputs, input_programs), projection.name,
+			     projection.source});
+		}
+		if (inputs.empty()) {
+			// Each match still yields its own rows.
+			auto marker = make_shared_ptr<GqlBoundExpression>();
+			marker->expression_type = GqlExpressionType::LITERAL;
+			marker->literal = {GqlLiteralType::INTEGER, "1"};
+			marker->result_type = {GqlTypeId::INTEGER, false};
+			inputs.push_back({std::move(marker), "__gql_for_row", statement.source});
+		}
+		for (const auto &input : inputs) {
+			for_lowering->input_names.push_back(input.name);
+		}
+		auto first_column = inputs.size();
+		for (idx_t index = 0; index < for_lowering->items.size(); index++) {
+			auto &item = for_lowering->items[index];
+			item.value_name = "__gql_for_value_" + to_string(index);
+			item.ordinal_name = "__gql_for_ordinal_" + to_string(index);
+			for_lowering->input_names.push_back(item.value_name);
+			for_lowering->input_names.push_back(item.ordinal_name);
+			RenumberForReferences(*item.list, first_column);
+		}
+		for (auto &filter : for_lowering->filters) {
+			RenumberForReferences(*filter, first_column);
+		}
+		for (auto &projection : for_lowering->projections) {
+			RenumberForReferences(*projection.expression, first_column);
+		}
+		for_lowering->visible_projection_count = project->visible_projection_count;
+		for_lowering->order_by = std::move(project->order_by);
+		for_lowering->distinct = project->distinct;
+		for_lowering->has_offset = project->has_offset;
+		for_lowering->has_limit = project->has_limit;
+		for_lowering->offset = project->offset;
+		for_lowering->limit = project->limit;
+		project->projections = std::move(inputs);
+		project->visible_projection_count = project->projections.size();
+		project->order_by.clear();
+		project->distinct = false;
+		project->has_offset = false;
+		project->has_limit = false;
+		project->offset = 0;
+		project->limit = 0;
+	}
 	project->child = std::move(current);
 
 	GqlLogicalPlan result;
+	result.for_lowering = std::move(for_lowering);
 	result.bindings = bindings;
 	result.root = std::move(project);
 	result.binding_count = next_binding_index;

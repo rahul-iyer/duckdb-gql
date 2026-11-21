@@ -4,6 +4,7 @@
 #include "gql_optimizer.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -567,9 +568,125 @@ static shared_ptr<GqlBoundExpression> SumMultiplicity(const shared_ptr<GqlBoundE
 	return result;
 }
 
+static void AppendResultModifiers(QueryNode &root, bool distinct, const vector<GqlBoundOrderBy> &order_by,
+                                  bool has_limit, idx_t limit, bool has_offset, idx_t offset) {
+	if (distinct) {
+		root.modifiers.push_back(make_uniq<DistinctModifier>());
+	}
+	if (!order_by.empty()) {
+		auto order = make_uniq<OrderModifier>();
+		for (const auto &entry : order_by) {
+			order->orders.emplace_back(entry.descending ? OrderType::DESCENDING : OrderType::ASCENDING,
+			                           entry.null_order_specified ? (entry.nulls_first ? OrderByNullType::NULLS_FIRST
+			                                                                           : OrderByNullType::NULLS_LAST)
+			                                                      : OrderByNullType::ORDER_DEFAULT,
+			                           make_uniq<PositionalReferenceExpression>(entry.projection_index + 1));
+		}
+		root.modifiers.push_back(std::move(order));
+	}
+	if (has_limit || has_offset) {
+		auto result_limit = make_uniq<LimitModifier>();
+		if (has_limit) {
+			result_limit->limit = ConstantExpression::FromValue(Value::UBIGINT(limit));
+		}
+		if (has_offset) {
+			result_limit->offset = ConstantExpression::FromValue(Value::UBIGINT(offset));
+		}
+		root.modifiers.push_back(std::move(result_limit));
+	}
+}
+
+//! Unnests each FOR list over the rows of the inner query, then filters, groups, orders,
+//! and projects the unnested rows.
+static unique_ptr<SQLStatement> LowerForSelect(const GqlForLowering &lowering, unique_ptr<SQLStatement> inner) {
+	auto rows = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(inner));
+	string alias = "__gql_for_rows_0";
+	for (idx_t index = 0; index < lowering.items.size(); index++) {
+		const auto &item = lowering.items[index];
+		auto level = make_uniq<SelectNode>();
+		level->select_list.push_back(make_uniq<StarExpression>());
+		vector<unique_ptr<ParsedExpression>> unnest_arguments;
+		unnest_arguments.push_back(GqlLowerProjectedExpression(*item.list, lowering.input_names, alias));
+		auto value = make_uniq<FunctionExpression>("unnest", std::move(unnest_arguments));
+		value->SetAlias(Identifier(item.value_name));
+		level->select_list.push_back(std::move(value));
+		vector<unique_ptr<ParsedExpression>> subscript_arguments;
+		subscript_arguments.push_back(GqlLowerProjectedExpression(*item.list, lowering.input_names, alias));
+		subscript_arguments.push_back(ConstantExpression::FromValue(Value::INTEGER(1)));
+		auto ordinal = make_uniq<FunctionExpression>("generate_subscripts", std::move(subscript_arguments));
+		ordinal->SetAlias(Identifier(item.ordinal_name));
+		level->select_list.push_back(std::move(ordinal));
+		level->from_table = make_uniq<SubqueryRef>(std::move(rows), Identifier(alias));
+		rows = make_uniq<SelectStatement>();
+		rows->node = std::move(level);
+		alias = "__gql_for_rows_" + to_string(index + 1);
+	}
+
+	auto result = make_uniq<SelectNode>();
+	result->from_table = make_uniq<SubqueryRef>(std::move(rows), Identifier(alias));
+	for (const auto &filter : lowering.filters) {
+		auto condition = GqlLowerProjectedExpression(*filter, lowering.input_names, alias);
+		result->where_clause = result->where_clause ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+		                                                                               std::move(result->where_clause),
+		                                                                               std::move(condition))
+		                                            : std::move(condition);
+	}
+	bool has_aggregate = false;
+	for (const auto &projection : lowering.projections) {
+		has_aggregate |= ContainsAggregate(*projection.expression);
+	}
+	GroupingSet grouping_set;
+	for (const auto &projection : lowering.projections) {
+		auto expression = GqlLowerProjectedExpression(*projection.expression, lowering.input_names, alias);
+		if (has_aggregate && !ContainsAggregate(*projection.expression)) {
+			grouping_set.insert(ProjectionIndex(result->groups.group_expressions.size()));
+			result->groups.group_expressions.push_back(expression->Copy());
+		}
+		expression->SetAlias(Identifier(projection.name));
+		result->select_list.push_back(std::move(expression));
+	}
+	if (!grouping_set.empty()) {
+		result->groups.grouping_sets.push_back(std::move(grouping_set));
+	}
+	unique_ptr<QueryNode> root = std::move(result);
+	AppendResultModifiers(*root, lowering.distinct, lowering.order_by, lowering.has_limit, lowering.limit,
+	                      lowering.has_offset, lowering.offset);
+	if (lowering.visible_projection_count < lowering.projections.size()) {
+		// ORDER BY added hidden projections; only the visible ones are returned.
+		auto result_statement = make_uniq<SelectStatement>();
+		result_statement->node = std::move(root);
+		auto source = make_uniq<SubqueryRef>(std::move(result_statement), "__gql_for_result");
+		for (idx_t index = 0; index < lowering.projections.size(); index++) {
+			source->column_name_alias.emplace_back("__gql_result_" + to_string(index));
+		}
+		auto visible = make_uniq<SelectNode>();
+		for (idx_t index = 0; index < lowering.visible_projection_count; index++) {
+			auto column =
+			    make_uniq<ColumnRefExpression>(Identifier(source->column_name_alias[index]), Identifier(source->alias));
+			column->SetAlias(Identifier(lowering.projections[index].name));
+			visible->select_list.push_back(std::move(column));
+		}
+		visible->from_table = std::move(source);
+		root = std::move(visible);
+	}
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(root);
+	return std::move(statement);
+}
+
 unique_ptr<SQLStatement> GqlLowerSelect(vector<GqlLogicalPlan> plans) {
 	if (plans.empty()) {
 		throw InternalException("GQL MATCH produced no native alternatives");
+	}
+	if (plans[0].for_lowering) {
+		auto lowering = plans[0].for_lowering;
+		for (auto &plan : plans) {
+			if (!plan.for_lowering || plan.for_lowering->input_names != lowering->input_names) {
+				throw InternalException("GQL alternatives have inconsistent FOR inputs");
+			}
+			plan.for_lowering.reset();
+		}
+		return LowerForSelect(*lowering, GqlLowerSelect(std::move(plans)));
 	}
 	auto statement = make_uniq<SelectStatement>();
 	if (plans.size() == 1) {
@@ -631,9 +748,9 @@ unique_ptr<SQLStatement> GqlLowerSelect(vector<GqlLogicalPlan> plans) {
 			if (inputs.empty()) {
 				// When nothing but COUNT(*) reads the rows, each may stand for several matches: the
 				// column says how many, and an alternative may then return fewer rows than matches.
-				const bool counts_rows =
-				    std::all_of(expressions.begin(), expressions.end(),
-				                [](const shared_ptr<GqlBoundExpression> &expression) { return CountsRowsOnly(*expression); });
+				const bool counts_rows = std::all_of(
+				    expressions.begin(), expressions.end(),
+				    [](const shared_ptr<GqlBoundExpression> &expression) { return CountsRowsOnly(*expression); });
 				auto present = make_shared_ptr<GqlBoundExpression>();
 				present->expression_type = GqlExpressionType::LITERAL;
 				present->literal = {GqlLiteralType::INTEGER, "1"};

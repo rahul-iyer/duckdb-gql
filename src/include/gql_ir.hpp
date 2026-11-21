@@ -37,7 +37,8 @@ Value GqlByteStringValue(const string &hexadecimal);
 Value GqlIntegerValue(const string &text);
 
 struct GqlBinding {
-	enum class Source : uint8_t { GRAPH, PROCEDURE };
+	//! FOR references are not graph bindings; the binder rewrites them before planning.
+	enum class Source : uint8_t { GRAPH, PROCEDURE, FOR };
 
 	string name;
 	idx_t index = 0;
@@ -269,12 +270,36 @@ public:
 	vector<GqlType> output_types;
 };
 
+//! The rows of a query with FOR: the plan computes `input_names` per match, each FOR
+//! level unnests its list over them, and the result is computed over the unnested rows.
+//! Variable references in these expressions index `input_names`, which ends with each
+//! level's value and 1-based ordinal columns.
+struct GqlForLowering {
+	struct Item {
+		shared_ptr<GqlBoundExpression> list;
+		string value_name;
+		string ordinal_name;
+	};
+	vector<string> input_names;
+	vector<Item> items;
+	vector<shared_ptr<GqlBoundExpression>> filters;
+	vector<GqlBoundProjection> projections;
+	idx_t visible_projection_count = 0;
+	vector<GqlBoundOrderBy> order_by;
+	bool distinct = false;
+	bool has_offset = false;
+	bool has_limit = false;
+	idx_t offset = 0;
+	idx_t limit = 0;
+};
+
 struct GqlLogicalPlan {
 	vector<GqlBinding> bindings;
 	shared_ptr<GqlLogicalOperator> root;
 	idx_t binding_count = 0;
 	vector<GqlBoundMutation> mutations;
 	shared_ptr<GqlBoundInsert> insertion;
+	shared_ptr<GqlForLowering> for_lowering;
 };
 
 struct GqlExpressionProgram {

@@ -172,7 +172,7 @@ struct GqlProcedureCall {
 // a physical alternative does not duplicate or invalidate its query shape.
 // This is the compatibility seam for migrating the remaining flat fields below
 // into dedicated clause payload arenas.
-enum class GqlQueryClauseType : uint8_t { MATCH, LET, FILTER, CALL, RETURN };
+enum class GqlQueryClauseType : uint8_t { MATCH, LET, FILTER, CALL, RETURN, FOR };
 
 struct GqlQueryClause {
 	GqlQueryClauseType type = GqlQueryClauseType::MATCH;
@@ -195,6 +195,20 @@ struct GqlQueryClause {
 
 	// CALL payload: one entry in GqlMatchStatement::procedure_calls.
 	idx_t procedure_call_index = DConstants::INVALID_INDEX;
+
+	// FOR payload: one entry in GqlMatchStatement::for_items.
+	idx_t for_index = DConstants::INVALID_INDEX;
+};
+
+//! FOR variable IN list [WITH ORDINALITY | WITH OFFSET position]: one row per list element.
+struct GqlForItem {
+	GqlIdentifier variable;
+	shared_ptr<GqlExpression> list;
+	//! Empty without WITH ORDINALITY or WITH OFFSET.
+	GqlIdentifier position;
+	//! WITH OFFSET counts from 0; WITH ORDINALITY counts from 1.
+	bool offset = false;
+	GqlSourceRange source;
 };
 
 struct GqlLetBinding {
@@ -541,6 +555,7 @@ public:
 	vector<GqlPattern> patterns;
 	vector<shared_ptr<GqlExpression>> predicates;
 	vector<GqlLetBinding> let_bindings;
+	vector<GqlForItem> for_items;
 	vector<GqlProcedureCall> procedure_calls;
 	vector<GqlProjection> projections;
 	vector<GqlOrderBy> order_by;
