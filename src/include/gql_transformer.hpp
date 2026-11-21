@@ -60,6 +60,8 @@ private:
 	                                  vector<GqlGraphPropertyDefinition> &result);
 	bool TransformMatch(antlr4::ParserRuleContext &root);
 	bool TransformComposite(GQLParser::CompositeQueryExpressionContext &expression);
+	shared_ptr<GqlStatement> TransformQueryOperand(antlr4::ParserRuleContext &operand);
+	bool TransformNext(GQLParser::StatementBlockContext &block);
 	bool TransformCall(GQLParser::GqlProgramContext &root);
 	bool TransformMutation(GQLParser::PrimitiveDataModifyingStatementContext &context, GqlMatchStatement &match);
 	bool TransformMatchElement(GQLParser::ElementPatternFillerContext *filler, GqlPatternElementType type,

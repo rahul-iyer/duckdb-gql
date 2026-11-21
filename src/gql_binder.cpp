@@ -69,6 +69,8 @@ static bool ExpressionsEqual(const GqlBoundExpression &left, const GqlBoundExpre
 
 //! FOR references use slots from here on, so they never equal a graph binding index.
 static constexpr idx_t GQL_FOR_SLOT_BASE = idx_t(1) << 40;
+//! Columns of the result a NEXT statement reads use FOR slots from here on.
+static constexpr idx_t GQL_NEXT_INPUT_SLOT = idx_t(1) << 20;
 
 static bool ContainsForReference(const GqlBoundExpression &expression) {
 	if (expression.expression_type == GqlExpressionType::VARIABLE_REFERENCE &&
@@ -129,19 +131,21 @@ static shared_ptr<GqlBoundExpression> ExtractForInputs(const shared_ptr<GqlBound
 	return result;
 }
 
-static void RenumberForReferences(GqlBoundExpression &expression, idx_t first_column) {
+static void RenumberForReferences(GqlBoundExpression &expression, idx_t first_input_column, idx_t first_for_column) {
 	if (expression.expression_type == GqlExpressionType::VARIABLE_REFERENCE &&
 	    expression.binding_source == GqlBinding::Source::FOR) {
-		expression.binding_index = first_column + expression.binding_index - GQL_FOR_SLOT_BASE;
+		auto slot = expression.binding_index - GQL_FOR_SLOT_BASE;
+		expression.binding_index =
+		    slot >= GQL_NEXT_INPUT_SLOT ? first_input_column + slot - GQL_NEXT_INPUT_SLOT : first_for_column + slot;
 		expression.binding_source = GqlBinding::Source::GRAPH;
 	}
 	for (auto &child : {expression.left, expression.right}) {
 		if (child) {
-			RenumberForReferences(*child, first_column);
+			RenumberForReferences(*child, first_input_column, first_for_column);
 		}
 	}
 	for (auto &argument : expression.arguments) {
-		RenumberForReferences(*argument, first_column);
+		RenumberForReferences(*argument, first_input_column, first_for_column);
 	}
 }
 
@@ -264,6 +268,10 @@ idx_t GqlBinder::DefineBinding(GqlBinding binding) {
 		throw InternalException("GQL binder has no active scope");
 	}
 	auto binding_index = bindings.size();
+	if (for_variables.find(binding.name) != for_variables.end()) {
+		throw BinderException("GQL variable '%s' is already defined by FOR or by the statement before NEXT",
+		                      binding.name);
+	}
 	if (!scopes[current_scope].bindings.emplace(binding.name, binding_index).second) {
 		throw BinderException("GQL binding variable '%s' is already defined", binding.name);
 	}
@@ -703,6 +711,31 @@ string GqlBinder::ProjectionName(const GqlProjection &projection, const GqlBound
 	return "expression";
 }
 
+void GqlBinder::SetInputColumns(vector<pair<string, GqlType>> columns) {
+	input_columns = std::move(columns);
+}
+
+vector<pair<string, GqlType>> GqlBinder::ResultColumns(const GqlLogicalPlan &plan) {
+	vector<pair<string, GqlType>> result;
+	if (plan.for_lowering) {
+		for (idx_t index = 0; index < plan.for_lowering->visible_projection_count; index++) {
+			const auto &projection = plan.for_lowering->projections[index];
+			result.emplace_back(projection.name, projection.expression->result_type);
+		}
+		return result;
+	}
+	if (!plan.root || plan.root->type != GqlLogicalOperatorType::PROJECT) {
+		throw InternalException("GQL query must end in projection");
+	}
+	auto &project = plan.root->Cast<GqlLogicalProject>();
+	auto visible = project.visible_projection_count == DConstants::INVALID_INDEX ? project.projections.size()
+	                                                                             : project.visible_projection_count;
+	for (idx_t index = 0; index < visible; index++) {
+		result.emplace_back(project.projections[index].name, project.projections[index].expression->result_type);
+	}
+	return result;
+}
+
 vector<GqlLogicalPlan> GqlBinder::BindAlternatives(const GqlMatchStatement &statement) {
 	vector<pair<idx_t, idx_t>> any_direction_elements;
 	idx_t alternative_count = 1;
@@ -743,6 +776,42 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	for_variables.clear();
 	vector<shared_ptr<GqlBoundExpression>> for_lists;
 	vector<shared_ptr<GqlBoundExpression>> for_filters;
+	if (statement.previous && input_columns.empty()) {
+		throw InternalException("GQL NEXT statement has no input columns");
+	}
+	// The previous result's columns, or those its YIELD names, are values here.
+	for (idx_t column = 0; column < input_columns.size(); column++) {
+		auto &name = input_columns[column].first;
+		if (statement.previous_yield.empty()) {
+			for_variables[name] = {GQL_NEXT_INPUT_SLOT + column, input_columns[column].second, false};
+		}
+	}
+	for (const auto &yield : statement.previous_yield) {
+		idx_t column = 0;
+		while (column < input_columns.size() && input_columns[column].first != yield.field.value) {
+			column++;
+		}
+		if (column == input_columns.size()) {
+			throw BinderException("GQL NEXT YIELD names '%s', which the previous statement does not return",
+			                      yield.field.value);
+		}
+		auto name = yield.alias.IsEmpty() ? yield.field.value : yield.alias.value;
+		if (!for_variables
+		         .emplace(name, ForVariable {GQL_NEXT_INPUT_SLOT + column, input_columns[column].second, false})
+		         .second) {
+			throw BinderException("Duplicate GQL NEXT YIELD name '%s'", name);
+		}
+	}
+	auto defer_input_predicate = [&](const shared_ptr<GqlBoundExpression> &predicate, bool optional) {
+		if (!ContainsForReference(*predicate)) {
+			return false;
+		}
+		if (optional) {
+			throw NotImplementedException("GQL OPTIONAL MATCH predicates that read FOR or NEXT values");
+		}
+		for_filters.push_back(predicate);
+		return true;
+	};
 	ResetScopes();
 	idx_t next_binding_index = 0;
 	auto bind_pattern = [&](const GqlPattern &pattern) {
@@ -922,10 +991,15 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 				if (predicate_index >= bound_predicate_indices.size() || bound_predicate_indices[predicate_index]) {
 					throw InternalException("Invalid GQL MATCH predicate ownership");
 				}
-				auto filter = make_shared_ptr<GqlLogicalFilter>(bind_predicate(predicate_index));
+				auto predicate = bind_predicate(predicate_index);
+				bound_predicate_indices[predicate_index] = true;
+				// A predicate reading the previous result applies to the joined rows.
+				if (defer_input_predicate(predicate, clause.optional)) {
+					continue;
+				}
+				auto filter = make_shared_ptr<GqlLogicalFilter>(std::move(predicate));
 				filter->child = std::move(stage);
 				stage = std::move(filter);
-				bound_predicate_indices[predicate_index] = true;
 			}
 			if (clause.optional) {
 				auto apply = make_shared_ptr<GqlLogicalLeftApply>(clause.optional_stage);
@@ -996,13 +1070,18 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			    bound_predicate_indices[clause.predicate_index]) {
 				throw InternalException("Invalid GQL FILTER clause payload");
 			}
+			auto predicate = bind_predicate(clause.predicate_index);
 			if (!for_lists.empty()) {
 				// A filter after FOR applies to the unnested rows.
-				for_filters.push_back(bind_predicate(clause.predicate_index));
+				for_filters.push_back(std::move(predicate));
 				bound_predicate_indices[clause.predicate_index] = true;
 				break;
 			}
-			auto filter = make_shared_ptr<GqlLogicalFilter>(bind_predicate(clause.predicate_index));
+			if (defer_input_predicate(predicate, clause.optional_stage > 0)) {
+				bound_predicate_indices[clause.predicate_index] = true;
+				break;
+			}
+			auto filter = make_shared_ptr<GqlLogicalFilter>(std::move(predicate));
 			if (active_optional_apply && active_optional_apply->optional_stage == clause.optional_stage) {
 				filter->child = std::move(active_optional_apply->right);
 				active_optional_apply->right = std::move(filter);
@@ -1572,9 +1651,9 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 		throw BinderException("GQL MATCH requires at least one projection");
 	}
 	shared_ptr<GqlForLowering> for_lowering;
-	if (!for_lists.empty()) {
+	if (!for_lists.empty() || !input_columns.empty()) {
 		if (statement.has_mutation) {
-			throw NotImplementedException("GQL FOR with data modification is not implemented");
+			throw NotImplementedException("GQL FOR or NEXT with data modification is not implemented");
 		}
 		// The plan computes the per-match inputs; the FOR lowering unnests and projects.
 		for_lowering = make_shared_ptr<GqlForLowering>();
@@ -1602,20 +1681,25 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 		for (const auto &input : inputs) {
 			for_lowering->input_names.push_back(input.name);
 		}
-		auto first_column = inputs.size();
+		auto first_input_column = for_lowering->input_names.size();
+		for (idx_t column = 0; column < input_columns.size(); column++) {
+			for_lowering->next_input_names.push_back("__gql_next_" + to_string(column));
+			for_lowering->input_names.push_back(for_lowering->next_input_names.back());
+		}
+		auto first_for_column = for_lowering->input_names.size();
 		for (idx_t index = 0; index < for_lowering->items.size(); index++) {
 			auto &item = for_lowering->items[index];
 			item.value_name = "__gql_for_value_" + to_string(index);
 			item.ordinal_name = "__gql_for_ordinal_" + to_string(index);
 			for_lowering->input_names.push_back(item.value_name);
 			for_lowering->input_names.push_back(item.ordinal_name);
-			RenumberForReferences(*item.list, first_column);
+			RenumberForReferences(*item.list, first_input_column, first_for_column);
 		}
 		for (auto &filter : for_lowering->filters) {
-			RenumberForReferences(*filter, first_column);
+			RenumberForReferences(*filter, first_input_column, first_for_column);
 		}
 		for (auto &projection : for_lowering->projections) {
-			RenumberForReferences(*projection.expression, first_column);
+			RenumberForReferences(*projection.expression, first_input_column, first_for_column);
 		}
 		for_lowering->visible_projection_count = project->visible_projection_count;
 		for_lowering->order_by = std::move(project->order_by);

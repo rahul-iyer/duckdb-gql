@@ -1,0 +1,109 @@
+# name: test/sql/gql_next.test
+# description: ISO GQL NEXT linear composition, with YIELD
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH g {
+    (Person :Person {id INT64 NOT NULL, name STRING, age INT64}),
+    (City :City {name STRING}),
+    (Person)-[:KNOWS]->(Person)
+}
+
+statement ok
+SESSION SET GRAPH g
+
+statement ok
+INSERT (:Person {id: 1, name: 'Ada', age: 30})-[:KNOWS]->(:Person {id: 2, name: 'Bob', age: 40})
+
+statement ok
+INSERT (:Person {id: 3, name: 'Cy', age: 50})
+
+statement ok
+INSERT (:City {name: 'Oslo'})
+
+# The previous statement's result columns are values in the next one.
+query T
+MATCH (p:Person) WHERE p.id = 1 RETURN p.age AS a
+NEXT MATCH (q:Person) WHERE q.age > a RETURN q.name ORDER BY q.name
+----
+Bob
+Cy
+
+query TT
+MATCH (p:Person) RETURN p.name AS n, p.age AS a
+NEXT MATCH (q:Person) FILTER q.age = a + 10 RETURN n, q.name ORDER BY n
+----
+Ada	Bob
+Bob	Cy
+
+query T
+MATCH (p:Person) RETURN max(p.age) AS m
+NEXT MATCH (q:Person) WHERE q.age = m RETURN q.name
+----
+Cy
+
+# Each previous row pairs with each match.
+query I
+MATCH (p:Person) RETURN p.id AS i NEXT MATCH (q:Person) RETURN count(*) AS c
+----
+9
+
+# YIELD selects and renames the previous columns.
+query IT
+MATCH (p:Person) RETURN p.id AS i
+NEXT YIELD i AS k MATCH (q:Person) WHERE q.id = k + 1 RETURN k, q.name ORDER BY k
+----
+1	Bob
+2	Cy
+
+statement error
+MATCH (p:Person) RETURN p.id AS i NEXT YIELD i AS k MATCH (q:Person) WHERE q.id = i RETURN q.name
+----
+<REGEX>:.*GQL binding variable 'i' is not defined.*
+
+statement error
+MATCH (p:Person) RETURN p.id AS i NEXT YIELD missing MATCH (q:Person) RETURN q.name
+----
+<REGEX>:.*GQL NEXT YIELD names 'missing', which the previous statement does not return.*
+
+# NEXT chains, and combines with FOR, ordering, and paging.
+query IT
+MATCH (p:Person) RETURN p.id AS i
+NEXT MATCH (q:Person) WHERE q.id = i RETURN i
+NEXT MATCH (r:Person) WHERE r.id = i + 1 RETURN i, r.name ORDER BY i
+----
+1	Bob
+2	Cy
+
+query I
+MATCH (p:Person) RETURN p.id AS i
+NEXT MATCH (q:Person) FOR x IN [i, i * 10] RETURN DISTINCT x ORDER BY x LIMIT 3
+----
+1
+2
+3
+
+# A composite query can precede NEXT.
+query I
+MATCH (p:Person) WHERE p.id = 1 RETURN p.name AS n UNION MATCH (c:City) RETURN c.name AS n
+NEXT MATCH (q:Person) WHERE q.name = n RETURN q.id
+----
+1
+
+statement error
+MATCH (p:Person) RETURN p.id AS p NEXT MATCH (p:Person) RETURN p
+----
+<REGEX>:.*GQL variable 'p' is already defined by FOR or by the statement before NEXT.*
+
+statement error
+MATCH (p:Person) RETURN p.id AS i
+NEXT MATCH (q:Person) OPTIONAL MATCH (q)-[:KNOWS]->(r) WHERE r.id = i RETURN q.name
+----
+<REGEX>:.*OPTIONAL MATCH predicates that read FOR or NEXT values.*
+
+statement error
+MATCH (p:Person) RETURN p.id AS i NEXT INSERT (:City {name: 'x'})
+----
+<REGEX>:.*NEXT with data modification.*

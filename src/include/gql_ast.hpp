@@ -361,6 +361,15 @@ public:
 		return *result;
 	}
 
+	template <class TARGET>
+	TARGET &Cast() {
+		auto result = dynamic_cast<TARGET *>(this);
+		if (!result) {
+			throw InternalException("Invalid GQL AST statement cast");
+		}
+		return *result;
+	}
+
 	GqlStatementType type;
 	GqlSourceRange source;
 };
@@ -562,6 +571,9 @@ public:
 	vector<GqlIdentifier> group_by_variables;
 	vector<GqlMutation> mutations;
 	shared_ptr<GqlInsertStatement> insertion;
+	//! NEXT: the query whose result rows this statement reads, and the YIELD naming its columns.
+	shared_ptr<GqlStatement> previous;
+	vector<GqlYieldItem> previous_yield;
 	bool has_mutation = false;
 	bool return_all = false;
 	bool distinct = false;

@@ -2,7 +2,7 @@ feature_id	area	feature_family	status	test_scope
 GQL-06	program	program activity, session close, and procedure sequencing	planned	parser,binder,execution,diagnostics
 GQL-07	session	session set/reset schema, graph, time zone, and parameters	partial	parser,binder,execution,transactions
 GQL-08	transaction	start transaction modes, commit, and rollback	planned	parser,execution,transactions
-GQL-09	procedure	nested procedures, statement blocks, NEXT, and YIELD	planned	parser,binder,execution
+GQL-09	procedure	nested procedures, statement blocks, NEXT, and YIELD	partial	parser,binder,execution
 GQL-10	variables	graph, binding-table, and value variable definitions	planned	parser,binder,types
 GQL-11	expressions	graph, binding-table, and object expressions	planned	parser,binder,types,execution
 GQL-12	catalog	schema, graph, and graph-type create/drop/copy/replace	implemented	parser,binder,execution,persistence

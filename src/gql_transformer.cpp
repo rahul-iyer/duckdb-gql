@@ -148,6 +148,15 @@ shared_ptr<GqlStatement> GqlTransformer::Transform(GQLParser::GqlProgramContext 
 
 shared_ptr<GqlStatement> GqlTransformer::TransformStatement(GQLParser::GqlProgramContext &root) {
 	statement.reset();
+	vector<GQLParser::StatementBlockContext *> blocks;
+	CollectContexts(&root, blocks);
+	if (!blocks.empty() && !blocks[0]->nextStatement().empty()) {
+		TransformNext(*blocks[0]);
+		if (!statement) {
+			Unsupported(*blocks[0], "NEXT statement form");
+		}
+		return statement;
+	}
 	vector<GQLParser::CompositeQueryExpressionContext *> composites;
 	CollectContexts(&root, composites);
 	// The outermost expression comes first; it has a conjunction when queries are combined.
@@ -1174,6 +1183,74 @@ bool GqlTransformer::TransformCall(GQLParser::GqlProgramContext &root) {
 		}
 	}
 	statement = std::move(call);
+	return true;
+}
+
+shared_ptr<GqlStatement> GqlTransformer::TransformQueryOperand(antlr4::ParserRuleContext &operand) {
+	statement.reset();
+	vector<GQLParser::CompositeQueryExpressionContext *> composites;
+	CollectContexts(&operand, composites);
+	if (!composites.empty() && composites[0]->queryConjunction()) {
+		TransformComposite(*composites[0]);
+	} else {
+		TransformMatch(operand);
+	}
+	if (!statement) {
+		Unsupported(operand, "NEXT operand");
+	}
+	return statement;
+}
+
+bool GqlTransformer::TransformNext(GQLParser::StatementBlockContext &block) {
+	auto query_operand = [&](antlr4::ParserRuleContext &operand) -> shared_ptr<GqlStatement> {
+		auto result = TransformQueryOperand(operand);
+		if (result->type == GqlStatementType::UNSUPPORTED) {
+			return nullptr;
+		}
+		if ((result->type != GqlStatementType::MATCH && result->type != GqlStatementType::COMPOSITE_QUERY) ||
+		    (result->type == GqlStatementType::MATCH && result->Cast<GqlMatchStatement>().has_mutation)) {
+			Unsupported(operand, "NEXT with data modification");
+			return nullptr;
+		}
+		return result;
+	};
+	auto previous = query_operand(*block.statement());
+	if (!previous) {
+		return false;
+	}
+	for (auto next : block.nextStatement()) {
+		auto current = query_operand(*next->statement());
+		if (!current) {
+			return false;
+		}
+		if (current->type != GqlStatementType::MATCH) {
+			Unsupported(*next, "composite query after NEXT");
+			return false;
+		}
+		auto &match = current->Cast<GqlMatchStatement>();
+		match.previous = std::move(previous);
+		if (auto yield = next->yieldClause()) {
+			for (auto item : yield->yieldItemList()->yieldItem()) {
+				if (!item->yieldItemName() || !item->yieldItemName()->fieldName()) {
+					Unsupported(*next, "NEXT YIELD item");
+					return false;
+				}
+				GqlYieldItem yield_item;
+				yield_item.field = TransformIdentifier(*item->yieldItemName()->fieldName());
+				yield_item.source = SourceRange(*item);
+				if (auto alias = item->yieldItemAlias()) {
+					if (!alias->bindingVariable() || !IsRegularIdentifier(alias->bindingVariable()->getText())) {
+						Unsupported(*next, "NEXT YIELD alias");
+						return false;
+					}
+					yield_item.alias = TransformIdentifier(*alias->bindingVariable());
+				}
+				match.previous_yield.push_back(std::move(yield_item));
+			}
+		}
+		previous = std::move(current);
+	}
+	statement = std::move(previous);
 	return true;
 }
 

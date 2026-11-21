@@ -2593,14 +2593,50 @@ static bool SpliceQueryNode(QueryNode &target, const string &placeholder, unique
 	return false;
 }
 
+static unique_ptr<SQLStatement> LowerCompositeQuery(const GqlCompositeQueryStatement &composite,
+                                                    ParserOptions &options);
+
+//! Binds a MATCH statement, first lowering the query a NEXT statement reads.
+static vector<GqlLogicalPlan> BindQueryPlans(const GqlMatchStatement &match, ParserOptions &options);
+
+//! Lowers a query statement and reports its result columns.
+static unique_ptr<SQLStatement> LowerQueryStatement(const GqlStatement &statement, ParserOptions &options,
+                                                    vector<pair<string, GqlType>> &columns) {
+	if (statement.type == GqlStatementType::COMPOSITE_QUERY) {
+		auto &composite = statement.Cast<GqlCompositeQueryStatement>();
+		columns =
+		    GqlBinder::ResultColumns(BindQueryPlans(composite.branches[0]->Cast<GqlMatchStatement>(), options)[0]);
+		return LowerCompositeQuery(composite, options);
+	}
+	auto plans = BindQueryPlans(statement.Cast<GqlMatchStatement>(), options);
+	columns = GqlBinder::ResultColumns(plans[0]);
+	return GqlLowerSelect(std::move(plans));
+}
+
+static vector<GqlLogicalPlan> BindQueryPlans(const GqlMatchStatement &match, ParserOptions &options) {
+	GqlBinder binder;
+	shared_ptr<SQLStatement> previous;
+	if (match.previous) {
+		vector<pair<string, GqlType>> columns;
+		previous = LowerQueryStatement(*match.previous, options, columns);
+		binder.SetInputColumns(std::move(columns));
+	}
+	auto plans = binder.BindAlternatives(match);
+	for (auto &plan : plans) {
+		if (previous) {
+			plan.for_lowering->previous = previous;
+		}
+	}
+	return plans;
+}
+
 //! Lowers each linear query and combines them left to right. OTHERWISE keeps the left
 //! result when it has rows and the right result otherwise, evaluating each once.
 static unique_ptr<SQLStatement> LowerCompositeQuery(const GqlCompositeQueryStatement &composite,
                                                     ParserOptions &options) {
 	unique_ptr<QueryNode> result;
 	for (idx_t index = 0; index < composite.branches.size(); index++) {
-		GqlBinder binder;
-		auto plans = binder.BindAlternatives(composite.branches[index]->Cast<GqlMatchStatement>());
+		auto plans = BindQueryPlans(composite.branches[index]->Cast<GqlMatchStatement>(), options);
 		auto lowered = GqlLowerSelect(std::move(plans));
 		auto node = WrapQueryNode(std::move(lowered->Cast<SelectStatement>().node), "__gql_branch_" + to_string(index));
 		if (!result) {
@@ -2812,9 +2848,8 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 			statements.push_back(std::move(statement));
 			return focus(std::move(statements));
 		}
-		GqlBinder binder;
 		auto &match = gql_ptr->statement->Cast<GqlMatchStatement>();
-		auto plans = binder.BindAlternatives(match);
+		auto plans = BindQueryPlans(match, options);
 		vector<unique_ptr<SQLStatement>> statements;
 		if (match.has_mutation) {
 			if (referenced_write) {

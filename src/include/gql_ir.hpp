@@ -6,6 +6,8 @@
 
 namespace duckdb {
 
+class SQLStatement;
+
 // Version of the compact logical-node arena passed through DuckDB's
 // parser-extension Value boundary for ordinary fixed MATCH queries.
 static constexpr uint8_t GQL_LOGICAL_PROGRAM_VERSION = 2;
@@ -270,7 +272,8 @@ public:
 	vector<GqlType> output_types;
 };
 
-//! The rows of a query with FOR: the plan computes `input_names` per match, each FOR
+//! The rows of a query with FOR or NEXT: the plan computes `input_names` per match, joined
+//! with the previous query's rows under NEXT, then each FOR
 //! level unnests its list over them, and the result is computed over the unnested rows.
 //! Variable references in these expressions index `input_names`, which ends with each
 //! level's value and 1-based ordinal columns.
@@ -281,6 +284,10 @@ struct GqlForLowering {
 		string ordinal_name;
 	};
 	vector<string> input_names;
+	//! NEXT: the previous query and the names its result columns take, which follow the
+	//! per-match inputs in input_names.
+	shared_ptr<SQLStatement> previous;
+	vector<string> next_input_names;
 	vector<Item> items;
 	vector<shared_ptr<GqlBoundExpression>> filters;
 	vector<GqlBoundProjection> projections;

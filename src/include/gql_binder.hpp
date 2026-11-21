@@ -8,6 +8,10 @@ class GqlBinder {
 public:
 	GqlLogicalPlan Bind(const GqlMatchStatement &statement);
 	vector<GqlLogicalPlan> BindAlternatives(const GqlMatchStatement &statement);
+	//! The result columns of the query a NEXT statement reads, in order.
+	void SetInputColumns(vector<pair<string, GqlType>> columns);
+	//! The visible result columns of a bound query.
+	static vector<pair<string, GqlType>> ResultColumns(const GqlLogicalPlan &plan);
 
 private:
 	struct BindingScope {
@@ -40,6 +44,7 @@ private:
 		bool offset = false;
 	};
 	unordered_map<string, ForVariable> for_variables;
+	vector<pair<string, GqlType>> input_columns;
 };
 
 } // namespace duckdb

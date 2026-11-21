@@ -16,6 +16,7 @@
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 
 namespace duckdb {
@@ -601,6 +602,23 @@ static void AppendResultModifiers(QueryNode &root, bool distinct, const vector<G
 static unique_ptr<SQLStatement> LowerForSelect(const GqlForLowering &lowering, unique_ptr<SQLStatement> inner) {
 	auto rows = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(inner));
 	string alias = "__gql_for_rows_0";
+	if (lowering.previous) {
+		// Every match pairs with every row of the previous result; predicates on both
+		// let DuckDB join them.
+		auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+		join->left = make_uniq<SubqueryRef>(std::move(rows), Identifier("__gql_next_matches"));
+		auto previous = unique_ptr_cast<SQLStatement, SelectStatement>(lowering.previous->Copy());
+		auto previous_rows = make_uniq<SubqueryRef>(std::move(previous), Identifier("__gql_next_input"));
+		for (const auto &name : lowering.next_input_names) {
+			previous_rows->column_name_alias.emplace_back(name);
+		}
+		join->right = std::move(previous_rows);
+		auto joined = make_uniq<SelectNode>();
+		joined->select_list.push_back(make_uniq<StarExpression>());
+		joined->from_table = std::move(join);
+		rows = make_uniq<SelectStatement>();
+		rows->node = std::move(joined);
+	}
 	for (idx_t index = 0; index < lowering.items.size(); index++) {
 		const auto &item = lowering.items[index];
 		auto level = make_uniq<SelectNode>();
