@@ -11,14 +11,14 @@ GQL-13.2	modification	insert statement and match-and-insert pipelines	partial	pa
 GQL-13.3	modification	set properties, property maps, and labels	partial	parser,binder,types,execution,transactions
 GQL-13.4	modification	remove properties and labels	partial	parser,binder,execution,transactions
 GQL-13.5	modification	delete edges, delete isolated nodes, and detach delete	partial	parser,binder,execution,transactions
-GQL-14	query	linear/composite queries and union/except/intersect/otherwise	planned	parser,binder,execution
+GQL-14	query	linear/composite queries and union/except/intersect/otherwise	partial	parser,binder,execution
 GQL-14.4	query	match and optional match	partial	parser,binder,execution
 GQL-14.6	query	filter	partial	parser,binder,execution
 GQL-14.7	query	let	partial	parser,binder,types,execution
 GQL-14.8	query	for, ordinality, and offset	partial	parser,binder,execution
 GQL-14.9	result	order by, offset, and limit	partial	parser,binder,execution
 GQL-14.10	result	return, finish, projection, distinct, grouping, and aggregation	partial	parser,binder,types,execution
-GQL-14.12	query	select, from graph match, where, having, grouping, and paging	planned	parser,binder,execution
+GQL-14.12	query	select, from graph match, where, having, grouping, and paging	partial	parser,binder,execution
 GQL-15	procedure	named and inline procedure calls, arguments, scope, and yield	planned	parser,binder,execution
 GQL-16.1	focus	at schema and use graph	partial	parser,binder,execution
 GQL-16.3	pattern	graph pattern binding tables and yield	partial	parser,binder,execution

@@ -1,0 +1,211 @@
+# name: test/sql/gql_composite_queries.test
+# description: ISO GQL composite queries (UNION, EXCEPT, INTERSECT, OTHERWISE) and FINISH
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH g {
+    (Person :Person {id INT64 NOT NULL, name STRING, age INT64}),
+    (City :City {name STRING}),
+    (Person)-[:KNOWS]->(Person)
+}
+
+statement ok
+SESSION SET GRAPH g
+
+statement ok
+INSERT (:Person {id: 1, name: 'Ada', age: 30})-[:KNOWS]->(:Person {id: 2, name: 'Bob', age: 40})
+
+statement ok
+INSERT (:Person {id: 3, name: 'Ada', age: 50})
+
+statement ok
+INSERT (:City {name: 'Oslo'})
+
+# UNION and UNION DISTINCT remove duplicates; UNION ALL keeps them.
+query T rowsort
+MATCH (p:Person) RETURN p.name UNION MATCH (c:City) RETURN c.name
+----
+Ada
+Bob
+Oslo
+
+query T rowsort
+MATCH (p:Person) RETURN p.name UNION DISTINCT MATCH (c:City) RETURN c.name
+----
+Ada
+Bob
+Oslo
+
+query T rowsort
+MATCH (p:Person) RETURN p.name UNION ALL MATCH (c:City) RETURN c.name
+----
+Ada
+Ada
+Bob
+Oslo
+
+# EXCEPT and INTERSECT, as sets and as multisets with ALL.
+query T rowsort
+MATCH (p:Person) RETURN p.name EXCEPT MATCH (p:Person) WHERE p.id = 2 RETURN p.name
+----
+Ada
+
+query T rowsort
+MATCH (p:Person) RETURN p.name EXCEPT ALL MATCH (p:Person) WHERE p.id = 1 RETURN p.name
+----
+Ada
+Bob
+
+query T rowsort
+MATCH (p:Person) RETURN p.name INTERSECT MATCH (p:Person) WHERE p.age > 25 RETURN p.name
+----
+Ada
+Bob
+
+query T rowsort
+MATCH (p:Person) RETURN p.name INTERSECT ALL MATCH (p:Person) WHERE p.id <> 2 RETURN p.name
+----
+Ada
+Ada
+
+# OTHERWISE returns the left result when it has rows, else the right result.
+query T
+MATCH (p:Person) WHERE p.id = 9 RETURN p.name OTHERWISE MATCH (c:City) RETURN c.name
+----
+Oslo
+
+query T
+MATCH (p:Person) WHERE p.id = 2 RETURN p.name OTHERWISE MATCH (c:City) RETURN c.name
+----
+Bob
+
+query T
+MATCH (p:Person) WHERE p.id = 9 RETURN p.name OTHERWISE MATCH (c:City) WHERE c.name = 'Rome' RETURN c.name
+----
+
+# Conjunctions combine left to right, and each operand keeps its own ordering and paging.
+query T rowsort
+MATCH (p:Person) WHERE p.id = 9 RETURN p.name
+OTHERWISE MATCH (p:Person) RETURN p.name ORDER BY p.age DESC LIMIT 1
+UNION MATCH (c:City) RETURN c.name
+----
+Ada
+Oslo
+
+query T rowsort
+MATCH (p:Person) RETURN p.name
+UNION MATCH (c:City) RETURN c.name
+EXCEPT MATCH (p:Person) WHERE p.id = 1 RETURN p.name
+----
+Bob
+Oslo
+
+# Operands may bind patterns, aggregates, and several columns.
+query TI rowsort
+MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name, b.age
+UNION ALL MATCH (p:Person) RETURN p.name, count(*) AS age
+----
+Ada	2
+Ada	40
+Bob	1
+
+statement error
+MATCH (p:Person) RETURN p.name, p.age UNION MATCH (c:City) RETURN c.name
+----
+<REGEX>:.*same number of result columns.*
+
+# USE focuses a composite query when every operand uses the same graph.
+statement ok
+CREATE GRAPH other { (Person :Person {name STRING}) }
+
+statement ok
+USE other INSERT (:Person {name: 'Zed'})
+
+query T rowsort
+USE other MATCH (p:Person) RETURN p.name UNION USE other MATCH (p:Person) WHERE p.name = 'Zed' RETURN p.name
+----
+Zed
+
+statement error
+USE other MATCH (p:Person) RETURN p.name UNION MATCH (p:Person) RETURN p.name
+----
+<REGEX>:.*USE on only some operands of a composite query.*
+
+statement error
+USE other MATCH (p:Person) RETURN p.name UNION USE g MATCH (p:Person) RETURN p.name
+----
+<REGEX>:.*USE of more than one graph in a statement.*
+
+query T rowsort
+MATCH (p:Person) WHERE p.id = 1 RETURN p.name UNION MATCH (c:City) RETURN c.name
+----
+Ada
+Oslo
+
+# A composite query is a query; data modification cannot be one of its operands.
+statement error
+MATCH (p:Person) RETURN p.name UNION INSERT (:City {name: 'X'})
+----
+<REGEX>:.*GQL parser error.*
+
+# FINISH evaluates a query and returns no rows.
+query II
+MATCH (p:Person)-[:KNOWS]->(q:Person) FINISH
+----
+
+statement error
+MATCH (p:Person) RETURN p.name FINISH
+----
+<REGEX>:.*GQL.*
+
+# SELECT reads FROM a graph's MATCH and means the corresponding linear query.
+query TI
+SELECT p.name, p.age FROM g MATCH (p:Person) WHERE p.age > 35 ORDER BY p.age
+----
+Bob	40
+Ada	50
+
+query T
+SELECT DISTINCT p.name AS who FROM CURRENT_GRAPH MATCH (p:Person) ORDER BY who
+----
+Ada
+Bob
+
+query TI
+SELECT p.name AS name, count(*) AS n FROM g MATCH (p:Person) ORDER BY n DESC LIMIT 1
+----
+Ada	2
+
+query TT
+SELECT a.name, b.name FROM g MATCH (a:Person), g MATCH (a)-[:KNOWS]->(b)
+----
+Ada	Bob
+
+query T rowsort
+SELECT p.name FROM g MATCH (p:Person) WHERE p.id = 2 UNION SELECT c.name FROM g MATCH (c:City)
+----
+Bob
+Oslo
+
+query T
+SELECT p.name FROM other MATCH (p:Person)
+----
+Zed
+
+statement error
+SELECT p.name FROM g MATCH (p:Person), other MATCH (q:Person)
+----
+<REGEX>:.*SELECT FROM more than one graph.*
+
+statement error
+SELECT p.name FROM g MATCH (p:Person) HAVING count(*) > 1
+----
+<REGEX>:.*SELECT with HAVING.*
+
+# SQL SELECT statements are unaffected, even when they mention MATCH.
+query T
+SELECT 'MATCH' AS sql_string
+----
+MATCH

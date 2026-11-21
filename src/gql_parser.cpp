@@ -16,6 +16,12 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/simplified_token.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "gql_binder.hpp"
@@ -274,6 +280,11 @@ static bool StartsWithGqlSchemaCommand(const string &query) {
 	return false;
 }
 
+// A GQL SELECT reads FROM a graph's MATCH. SQL is tried first for any other SELECT.
+static bool StartsWithGqlSelect(const string &query) {
+	return StartsWithGqlKeywords(query, {"SELECT"}) && ContainsUnquotedKeyword(query, "MATCH");
+}
+
 static bool StartsWithGqlCommand(const string &query) {
 	return StartsWithGqlKeywords(query, {"CREATE", "GRAPH"}) || StartsWithGqlSchemaCommand(query) ||
 	       StartsWithGqlKeywords(query, {"CREATE", "OR", "REPLACE", "GRAPH"}) ||
@@ -283,7 +294,7 @@ static bool StartsWithGqlCommand(const string &query) {
 	       // SQL's USE names only a database; a GQL USE clause precedes the statement it focuses.
 	       (StartsWithGqlKeywords(query, {"USE"}) &&
 	        (ContainsUnquotedKeyword(query, "MATCH") || ContainsUnquotedKeyword(query, "INSERT"))) ||
-	       StartsWithGqlKeywords(query, {"CREATE", "PROPERTY", "GRAPH"}) ||
+	       StartsWithGqlSelect(query) || StartsWithGqlKeywords(query, {"CREATE", "PROPERTY", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"DROP", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"DROP", "PROPERTY", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"SESSION", "SET", "GRAPH"}) ||
@@ -1799,8 +1810,9 @@ static identifier_map_t<idx_t> GqlParameterMap(const GqlStatement &statement) {
 		                   [](char c) { return std::isdigit(static_cast<unsigned char>(c)); });
 	};
 	const bool mutation = statement.type == GqlStatementType::MATCH && statement.Cast<GqlMatchStatement>().has_mutation;
-	if (statement.type != GqlStatementType::MATCH || mutation) {
-		throw NotImplementedException("GQL parameters are only supported in read-only MATCH statements");
+	const bool query = statement.type == GqlStatementType::MATCH || statement.type == GqlStatementType::COMPOSITE_QUERY;
+	if (!query || mutation) {
+		throw NotImplementedException("GQL parameters are only supported in read-only queries");
 	}
 	const auto positional = is_position(statement.parameter_names[0]);
 	idx_t next = 1;
@@ -1811,6 +1823,95 @@ static identifier_map_t<idx_t> GqlParameterMap(const GqlStatement &statement) {
 		result[Identifier(name)] = positional ? NumericCast<idx_t>(std::stoull(name)) : next++;
 	}
 	return result;
+}
+
+//! A parse of one GQL program; the tree lives as long as its parser.
+struct GqlParsedProgram {
+	explicit GqlParsedProgram(const string &text_p)
+	    : text(text_p), input(text), lexer(&input), tokens(&lexer), parser(&tokens), errors(text) {
+		lexer.removeErrorListeners();
+		parser.removeErrorListeners();
+		lexer.addErrorListener(&errors);
+		tree = ParseProgramTwoStage(parser, tokens, errors);
+	}
+
+	string text;
+	antlr4::ANTLRInputStream input;
+	GQLLexer lexer;
+	antlr4::CommonTokenStream tokens;
+	GQLParser parser;
+	GqlErrorListener errors;
+	GQLParser::GqlProgramContext *tree = nullptr;
+};
+
+template <class TARGET>
+static void CollectParseContexts(antlr4::tree::ParseTree *tree, vector<TARGET *> &result) {
+	if (auto context = dynamic_cast<TARGET *>(tree)) {
+		result.push_back(context);
+	}
+	for (auto child : tree->children) {
+		CollectParseContexts(child, result);
+	}
+}
+
+static string ContextText(const string &text, antlr4::ParserRuleContext *context) {
+	auto start = context->getStart()->getStartIndex();
+	auto stop = context->getStop()->getStopIndex();
+	return text.substr(start, stop + 1 - start);
+}
+
+//! Rewrites each SELECT ... FROM <graph> MATCH ... statement as the equivalent linear query
+//! USE <graph> MATCH ... FILTER WHERE ... RETURN ... Returns false when there is none.
+static bool RewriteSelectStatements(GQLParser::GqlProgramContext &tree, const string &text, string &result) {
+	vector<GQLParser::SelectStatementContext *> selects;
+	CollectParseContexts(&tree, selects);
+	if (selects.empty()) {
+		return false;
+	}
+	result = text;
+	// Replaced from the end so earlier offsets stay valid.
+	for (idx_t index = selects.size(); index > 0; index--) {
+		auto select = selects[index - 1];
+		auto body = select->selectStatementBody();
+		if (!body) {
+			throw NotImplementedException("GQL feature not implemented: SELECT without FROM");
+		}
+		if (body->selectQuerySpecification()) {
+			throw NotImplementedException("GQL feature not implemented: SELECT FROM a nested query");
+		}
+		if (select->havingClause()) {
+			throw NotImplementedException("GQL feature not implemented: SELECT with HAVING");
+		}
+		string graph;
+		string matches;
+		for (auto graph_match : body->selectGraphMatchList()->selectGraphMatch()) {
+			auto graph_text = ContextText(text, graph_match->graphExpression());
+			if (!graph.empty() && !StringUtil::CIEquals(graph, graph_text)) {
+				throw NotImplementedException("GQL feature not implemented: SELECT FROM more than one graph");
+			}
+			graph = graph_text;
+			matches += " " + ContextText(text, graph_match->matchStatement());
+		}
+		string rewritten = "USE " + graph + matches;
+		if (auto where = select->whereClause()) {
+			rewritten += " FILTER " + ContextText(text, where);
+		}
+		rewritten += " RETURN ";
+		if (auto quantifier = select->setQuantifier()) {
+			rewritten += ContextText(text, quantifier) + " ";
+		}
+		rewritten += select->ASTERISK() ? "*" : ContextText(text, select->selectItemList());
+		for (antlr4::ParserRuleContext *clause : std::initializer_list<antlr4::ParserRuleContext *> {
+		         select->groupByClause(), select->orderByClause(), select->offsetClause(), select->limitClause()}) {
+			if (clause) {
+				rewritten += " " + ContextText(text, clause);
+			}
+		}
+		auto start = select->getStart()->getStartIndex();
+		auto stop = select->getStop()->getStopIndex();
+		result.replace(start, stop + 1 - start, rewritten);
+	}
+	return true;
 }
 
 ParserExtensionParseResult GqlParse(ParserExtensionInfo *, const string &query) {
@@ -1869,25 +1970,31 @@ ParserExtensionParseResult GqlParse(ParserExtensionInfo *, const string &query) 
 	}
 	auto parser_query = RewritePathNodeListSyntax(RewriteCallNamedArgumentSyntax(
 	    RewriteChainedLabelSyntax(RewritePropertyMapExpressionSyntax(RewritePropertyMapMergeSyntax(gql_query)))));
-	antlr4::ANTLRInputStream input(parser_query);
-	GQLLexer lexer(&input);
-	antlr4::CommonTokenStream tokens(&lexer);
-	GQLParser parser(&tokens);
-	GqlErrorListener errors(parser_query);
-	lexer.removeErrorListeners();
-	parser.removeErrorListeners();
-	lexer.addErrorListener(&errors);
-	auto tree = ParseProgramTwoStage(parser, tokens, errors);
-	if (!errors.error.empty()) {
-		ParserExtensionParseResult result(errors.error);
-		result.error_location = errors.location;
+	auto program = make_uniq<GqlParsedProgram>(parser_query);
+	if (!program->errors.error.empty()) {
+		ParserExtensionParseResult result(program->errors.error);
+		result.error_location = program->errors.location;
 		return result;
 	}
+	// SELECT statements are parsed again as the linear queries they mean, so the transformer
+	// reads offsets in the rewritten text.
+	auto transformer_query = gql_query;
+	string select_query;
+	if (RewriteSelectStatements(*program->tree, parser_query, select_query)) {
+		program = make_uniq<GqlParsedProgram>(select_query);
+		if (!program->errors.error.empty()) {
+			ParserExtensionParseResult result(program->errors.error);
+			result.error_location = program->errors.location;
+			return result;
+		}
+		transformer_query = select_query;
+	}
+	auto tree = program->tree;
 
 	auto parse_data = make_uniq<GqlParseData>();
 	parse_data->query = gql_query;
 	ValidateExecutionHint(gql_query);
-	GqlTransformer transformer(gql_query);
+	GqlTransformer transformer(transformer_query);
 	parse_data->statement = transformer.Transform(*tree);
 	if (!parse_data->statement) {
 		throw InternalException("GQL transformer returned no statement");
@@ -2414,6 +2521,8 @@ ParserExtensionPlanResult GqlPlan(ParserExtensionInfo *, ClientContext &context,
 		throw InternalException("MERGE requires DuckDB parser-override lowering");
 	case GqlStatementType::CALL:
 		throw InternalException("GQL CALL pipeline requires DuckDB parser-override lowering");
+	case GqlStatementType::COMPOSITE_QUERY:
+		throw InternalException("GQL composite queries require DuckDB parser-override lowering");
 	case GqlStatementType::MATCH: {
 		GqlBinder binder;
 		auto &match = statement.Cast<GqlMatchStatement>();
@@ -2437,6 +2546,96 @@ ParserExtensionPlanResult GqlPlan(ParserExtensionInfo *, ClientContext &context,
 	throw InternalException("Unknown GQL statement type");
 }
 
+//! Wraps a query node as SELECT * FROM (node), so its ORDER BY and LIMIT stay inside it.
+static unique_ptr<QueryNode> WrapQueryNode(unique_ptr<QueryNode> node, const string &alias) {
+	auto subquery = make_uniq<SelectStatement>();
+	subquery->node = std::move(node);
+	auto select = make_uniq<SelectNode>();
+	select->select_list.push_back(make_uniq<StarExpression>());
+	select->from_table = make_uniq<SubqueryRef>(std::move(subquery), Identifier(alias));
+	return std::move(select);
+}
+
+//! Replaces the table reference named placeholder in a parsed template with a subquery over node.
+static bool SpliceQueryNode(QueryNode &target, const string &placeholder, unique_ptr<QueryNode> &node);
+
+static bool SpliceTableRef(unique_ptr<TableRef> &table, const string &placeholder, unique_ptr<QueryNode> &node) {
+	if (!table) {
+		return false;
+	}
+	if (table->type == TableReferenceType::BASE_TABLE) {
+		auto &base = table->Cast<BaseTableRef>();
+		if (base.GetQualifiedName().Name().GetIdentifierName() != placeholder) {
+			return false;
+		}
+		auto subquery = make_uniq<SelectStatement>();
+		subquery->node = std::move(node);
+		table = make_uniq<SubqueryRef>(std::move(subquery), Identifier(placeholder));
+		return true;
+	}
+	if (table->type == TableReferenceType::SUBQUERY) {
+		return SpliceQueryNode(*table->Cast<SubqueryRef>().subquery->node, placeholder, node);
+	}
+	return false;
+}
+
+static bool SpliceQueryNode(QueryNode &target, const string &placeholder, unique_ptr<QueryNode> &node) {
+	if (target.type == QueryNodeType::SELECT_NODE) {
+		return SpliceTableRef(target.Cast<SelectNode>().from_table, placeholder, node);
+	}
+	if (target.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : target.Cast<SetOperationNode>().children) {
+			if (SpliceQueryNode(*child, placeholder, node)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+//! Lowers each linear query and combines them left to right. OTHERWISE keeps the left
+//! result when it has rows and the right result otherwise, evaluating each once.
+static unique_ptr<SQLStatement> LowerCompositeQuery(const GqlCompositeQueryStatement &composite,
+                                                    ParserOptions &options) {
+	unique_ptr<QueryNode> result;
+	for (idx_t index = 0; index < composite.branches.size(); index++) {
+		GqlBinder binder;
+		auto plans = binder.BindAlternatives(composite.branches[index]->Cast<GqlMatchStatement>());
+		auto lowered = GqlLowerSelect(std::move(plans));
+		auto node = WrapQueryNode(std::move(lowered->Cast<SelectStatement>().node), "__gql_branch_" + to_string(index));
+		if (!result) {
+			result = std::move(node);
+			continue;
+		}
+		auto conjunction = composite.conjunctions[index - 1];
+		if (conjunction == GqlQueryConjunction::OTHERWISE) {
+			Parser parser(options);
+			parser.ParseQuery("SELECT * EXCLUDE (__gql_otherwise_branch) FROM (SELECT *, 0 AS __gql_otherwise_branch "
+			                  "FROM __gql_otherwise_left UNION ALL SELECT *, 1 AS __gql_otherwise_branch FROM "
+			                  "__gql_otherwise_right) __gql_otherwise QUALIFY __gql_otherwise_branch = "
+			                  "min(__gql_otherwise_branch) OVER ()");
+			auto combined = std::move(parser.statements[0]->Cast<SelectStatement>().node);
+			if (!SpliceQueryNode(*combined, "__gql_otherwise_left", result) ||
+			    !SpliceQueryNode(*combined, "__gql_otherwise_right", node)) {
+				throw InternalException("Invalid GQL OTHERWISE template");
+			}
+			result = std::move(combined);
+			continue;
+		}
+		auto set_operation = make_uniq<SetOperationNode>();
+		set_operation->setop_type = conjunction == GqlQueryConjunction::UNION    ? SetOperationType::UNION
+		                            : conjunction == GqlQueryConjunction::EXCEPT ? SetOperationType::EXCEPT
+		                                                                         : SetOperationType::INTERSECT;
+		set_operation->setop_all = composite.all[index - 1];
+		set_operation->children.push_back(std::move(result));
+		set_operation->children.push_back(std::move(node));
+		result = std::move(set_operation);
+	}
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(result);
+	return std::move(statement);
+}
+
 ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &query, ParserOptions &options) {
 	auto queries = SplitGqlOverrideQueries(query);
 	if (queries.size() > 1) {
@@ -2457,7 +2656,8 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 
 	// These prefixes also name valid SQL commands on a table called "graph".
 	// Preserve native SQL dispatch before claiming the raw query as GQL.
-	if (StartsWithGqlKeywords(query, {"ANALYZE", "GRAPH"}) || StartsWithGqlKeywords(query, {"COPY", "GRAPH"})) {
+	if (StartsWithGqlKeywords(query, {"ANALYZE", "GRAPH"}) || StartsWithGqlKeywords(query, {"COPY", "GRAPH"}) ||
+	    StartsWithGqlSelect(query)) {
 		try {
 			auto parser = Parser::GetBuiltinParser();
 			parser.ParseQuery(query);
@@ -2594,6 +2794,15 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 				statement->stmt_location = QueryLocation(0, query.size());
 			}
 			return focus(std::move(parser.statements));
+		}
+		if (gql_ptr->statement->type == GqlStatementType::COMPOSITE_QUERY) {
+			auto statement = LowerCompositeQuery(gql_ptr->statement->Cast<GqlCompositeQueryStatement>(), options);
+			statement->query = query;
+			statement->stmt_location = QueryLocation(0, query.size());
+			statement->named_param_map = parameter_map;
+			vector<unique_ptr<SQLStatement>> statements;
+			statements.push_back(std::move(statement));
+			return focus(std::move(statements));
 		}
 		if (gql_ptr->statement->type != GqlStatementType::MATCH) {
 			vector<unique_ptr<SQLStatement>> statements;

@@ -58,7 +58,8 @@ private:
 	bool TransformGraphTypeLabels(GQLParser::LabelSetPhraseContext *phrase, vector<GqlIdentifier> &result);
 	bool TransformGraphTypeProperties(GQLParser::PropertyTypesSpecificationContext *specification,
 	                                  vector<GqlGraphPropertyDefinition> &result);
-	bool TransformMatch(GQLParser::GqlProgramContext &root);
+	bool TransformMatch(antlr4::ParserRuleContext &root);
+	bool TransformComposite(GQLParser::CompositeQueryExpressionContext &expression);
 	bool TransformCall(GQLParser::GqlProgramContext &root);
 	bool TransformMutation(GQLParser::PrimitiveDataModifyingStatementContext &context, GqlMatchStatement &match);
 	bool TransformMatchElement(GQLParser::ElementPatternFillerContext *filler, GqlPatternElementType type,

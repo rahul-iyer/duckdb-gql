@@ -125,6 +125,13 @@ shared_ptr<GqlStatement> GqlTransformer::Transform(GQLParser::GqlProgramContext 
 			current = candidate_current;
 		}
 		switch (result->type) {
+		case GqlStatementType::COMPOSITE_QUERY:
+			// One focus serves the whole statement, so each operand must name the same graph.
+			if (use_graphs.size() != result->Cast<GqlCompositeQueryStatement>().branches.size()) {
+				Unsupported(*use_graphs[0], "USE on only some operands of a composite query");
+				return statement;
+			}
+			break;
 		case GqlStatementType::MATCH:
 		case GqlStatementType::INSERT:
 		case GqlStatementType::CALL:
@@ -141,6 +148,16 @@ shared_ptr<GqlStatement> GqlTransformer::Transform(GQLParser::GqlProgramContext 
 
 shared_ptr<GqlStatement> GqlTransformer::TransformStatement(GQLParser::GqlProgramContext &root) {
 	statement.reset();
+	vector<GQLParser::CompositeQueryExpressionContext *> composites;
+	CollectContexts(&root, composites);
+	// The outermost expression comes first; it has a conjunction when queries are combined.
+	if (!composites.empty() && composites[0]->queryConjunction()) {
+		TransformComposite(*composites[0]);
+		if (!statement) {
+			Unsupported(*composites[0], "composite query form");
+		}
+		return statement;
+	}
 	vector<GQLParser::NamedProcedureCallContext *> procedure_calls;
 	vector<GQLParser::SimpleMatchStatementContext *> match_statements;
 	vector<GQLParser::PrimitiveDataModifyingStatementContext *> modifying_statements;
@@ -1160,7 +1177,59 @@ bool GqlTransformer::TransformCall(GQLParser::GqlProgramContext &root) {
 	return true;
 }
 
-bool GqlTransformer::TransformMatch(GQLParser::GqlProgramContext &root) {
+bool GqlTransformer::TransformComposite(GQLParser::CompositeQueryExpressionContext &expression) {
+	auto composite = make_shared_ptr<GqlCompositeQueryStatement>(SourceRange(expression));
+	// The grammar is left recursive, so the leftmost primary is innermost.
+	vector<GQLParser::CompositeQueryPrimaryContext *> primaries;
+	vector<GQLParser::QueryConjunctionContext *> conjunctions;
+	auto current = &expression;
+	while (current) {
+		primaries.push_back(current->compositeQueryPrimary());
+		if (current->queryConjunction()) {
+			conjunctions.push_back(current->queryConjunction());
+		}
+		current = current->compositeQueryExpression();
+	}
+	std::reverse(primaries.begin(), primaries.end());
+	std::reverse(conjunctions.begin(), conjunctions.end());
+	if (primaries.size() != conjunctions.size() + 1) {
+		return false;
+	}
+	for (auto conjunction : conjunctions) {
+		if (conjunction->OTHERWISE()) {
+			composite->conjunctions.push_back(GqlQueryConjunction::OTHERWISE);
+			composite->all.push_back(true);
+			continue;
+		}
+		auto set_operator = conjunction->setOperator();
+		composite->conjunctions.push_back(set_operator->UNION()    ? GqlQueryConjunction::UNION
+		                                  : set_operator->EXCEPT() ? GqlQueryConjunction::EXCEPT
+		                                                           : GqlQueryConjunction::INTERSECT);
+		auto quantifier = set_operator->setQuantifier();
+		composite->all.push_back(quantifier && quantifier->ALL());
+	}
+	for (auto primary : primaries) {
+		if (!primary) {
+			return false;
+		}
+		statement.reset();
+		if (!TransformMatch(*primary) || !statement) {
+			if (!statement) {
+				Unsupported(*primary, "composite query operand");
+			}
+			return false;
+		}
+		if (statement->type != GqlStatementType::MATCH || statement->Cast<GqlMatchStatement>().has_mutation) {
+			Unsupported(*primary, "data modification in a composite query");
+			return false;
+		}
+		composite->branches.push_back(std::move(statement));
+	}
+	statement = std::move(composite);
+	return true;
+}
+
+bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 	vector<GQLParser::MatchStatementContext *> match_statements;
 	vector<GQLParser::LetStatementContext *> let_statements;
 	vector<GQLParser::FilterStatementContext *> filter_statements;
@@ -1180,6 +1249,14 @@ bool GqlTransformer::TransformMatch(GQLParser::GqlProgramContext &root) {
 	vector<GQLParser::ForStatementContext *> for_statements;
 	CollectContexts(&root, for_statements);
 	auto has_mutation = !modifying_statements.empty();
+	vector<GQLParser::PrimitiveResultStatementContext *> result_statements;
+	CollectContexts(&root, result_statements);
+	GQLParser::PrimitiveResultStatementContext *finish = nullptr;
+	for (auto result_statement : result_statements) {
+		if (result_statement->FINISH()) {
+			finish = result_statement;
+		}
+	}
 	if (match_statements.empty() && return_statements.empty() && !has_mutation) {
 		return false;
 	}
@@ -1193,7 +1270,9 @@ bool GqlTransformer::TransformMatch(GQLParser::GqlProgramContext &root) {
 	    match_statements.size() + let_statements.size() + filter_statements.size() + for_statements.size();
 	auto expected_primitives = base_primitives + procedure_calls.size();
 	if (modifying_statements.size() > 1 || procedure_calls.size() > 1 || (has_mutation && !procedure_calls.empty()) ||
-	    (has_mutation ? !return_statements.empty() || !order_statements.empty() : return_statements.size() != 1) ||
+	    (finish && (!return_statements.empty() || result_statements.size() != 1)) ||
+	    (has_mutation ? !return_statements.empty() || !order_statements.empty()
+	                  : return_statements.size() != (finish ? 0 : 1)) ||
 	    order_statements.size() > 1 ||
 	    (primitive_statements.size() != base_primitives &&
 	     primitive_statements.size() != base_primitives + order_statements.size() &&
@@ -1583,6 +1662,28 @@ bool GqlTransformer::TransformMatch(GQLParser::GqlProgramContext &root) {
 		return fail();
 	}
 
+	if (finish) {
+		// FINISH evaluates the query and returns no rows.
+		match->return_all = true;
+		match->has_limit = true;
+		match->limit = 0;
+		GqlQueryClause finish_clause;
+		finish_clause.type = GqlQueryClauseType::RETURN;
+		finish_clause.source = SourceRange(*finish);
+		match->clauses.push_back(std::move(finish_clause));
+		if (!for_statements.empty()) {
+			return fail();
+		}
+		for (const auto &pattern : match->patterns) {
+			for (const auto &element : pattern.elements) {
+				if (element.shortest == GQL_PATH_SEARCH_ALL && !element.variable.IsEmpty()) {
+					return fail();
+				}
+			}
+		}
+		statement = std::move(match);
+		return true;
+	}
 	auto body = return_statements[0]->returnStatementBody();
 	if (!body->ASTERISK() && !body->returnItemList()) {
 		return fail();

@@ -238,6 +238,7 @@ enum class GqlStatementType : uint8_t {
 	SESSION_SET_SCHEMA,
 	SESSION_RESET_SCHEMA,
 	SESSION_RESET_CHARACTERISTICS,
+	COMPOSITE_QUERY,
 	INSERT,
 	MERGE,
 	CALL,
@@ -553,6 +554,22 @@ public:
 	bool has_limit = false;
 	idx_t offset = 0;
 	idx_t limit = 0;
+};
+
+enum class GqlQueryConjunction : uint8_t { UNION, EXCEPT, INTERSECT, OTHERWISE };
+
+//! Linear queries combined left to right: conjunctions[i] joins the result so far with branches[i + 1].
+class GqlCompositeQueryStatement final : public GqlStatement {
+public:
+	explicit GqlCompositeQueryStatement(GqlSourceRange source_p)
+	    : GqlStatement(GqlStatementType::COMPOSITE_QUERY, std::move(source_p)) {
+	}
+
+	//! Each branch is a GqlMatchStatement without data modification.
+	vector<shared_ptr<GqlStatement>> branches;
+	vector<GqlQueryConjunction> conjunctions;
+	//! Per conjunction: ALL keeps duplicates; set operations default to DISTINCT.
+	vector<bool> all;
 };
 
 class GqlUnsupportedStatement final : public GqlStatement {
