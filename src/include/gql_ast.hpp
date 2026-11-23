@@ -85,6 +85,9 @@ struct GqlPatternElement {
 	idx_t maximum_repetitions = 1;
 	GqlIdentifier variable;
 	vector<GqlIdentifier> labels;
+	//! A label expression that is not a conjunction of labels, such as A|B or !A, in place of labels. Its LABELED
+	//! leaves name one label each and have no element yet; the binder applies them to this element.
+	shared_ptr<GqlExpression> label_expression;
 	GqlSourceRange source;
 	GqlSourceRange quantifier_source;
 };

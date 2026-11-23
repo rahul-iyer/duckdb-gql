@@ -70,6 +70,9 @@ private:
 	bool TransformMatchElement(GQLParser::ElementPatternFillerContext *filler, GqlPatternElementType type,
 	                           GqlPatternElement &result);
 	bool TransformLabelExpression(GQLParser::LabelExpressionContext &context, vector<GqlIdentifier> &labels);
+	//! Any label expression as a boolean expression over one-label LABELED tests of element.
+	bool TransformLabelPredicate(GQLParser::LabelExpressionContext &context, const shared_ptr<GqlExpression> &element,
+	                             shared_ptr<GqlExpression> &result);
 	bool TransformProjection(GQLParser::ReturnItemContext *item, GqlProjection &result);
 	bool TransformSearchCondition(GQLParser::SearchConditionContext &context, shared_ptr<GqlExpression> &result);
 	bool TransformExpression(GQLParser::ValueExpressionContext &context, shared_ptr<GqlExpression> &result);

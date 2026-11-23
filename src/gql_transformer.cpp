@@ -2542,7 +2542,10 @@ bool GqlTransformer::TransformMatchElement(GQLParser::ElementPatternFillerContex
 	}
 	if (auto is_label = filler->isLabelExpression()) {
 		if (!TransformLabelExpression(*is_label->labelExpression(), result.labels)) {
-			return false;
+			result.labels.clear();
+			if (!TransformLabelPredicate(*is_label->labelExpression(), nullptr, result.label_expression)) {
+				return false;
+			}
 		}
 	}
 	return true;
@@ -2566,6 +2569,53 @@ bool GqlTransformer::TransformLabelExpression(GQLParser::LabelExpressionContext 
 		return TransformLabelExpression(*parenthesized->labelExpression(), labels);
 	}
 	return false;
+}
+
+bool GqlTransformer::TransformLabelPredicate(GQLParser::LabelExpressionContext &context,
+                                             const shared_ptr<GqlExpression> &element,
+                                             shared_ptr<GqlExpression> &result) {
+	auto expression = make_shared_ptr<GqlExpression>();
+	expression->source = SourceRange(context);
+	if (auto name = dynamic_cast<GQLParser::LabelExpressionNameContext *>(&context)) {
+		expression->type = GqlExpressionType::LABELED;
+		expression->property = TransformIdentifier(*name->labelName());
+		expression->left = element;
+		result = std::move(expression);
+		return true;
+	}
+	if (auto parenthesized = dynamic_cast<GQLParser::LabelExpressionParenthesizedContext *>(&context)) {
+		return TransformLabelPredicate(*parenthesized->labelExpression(), element, result);
+	}
+	if (auto negation = dynamic_cast<GQLParser::LabelExpressionNegationContext *>(&context)) {
+		expression->type = GqlExpressionType::UNARY;
+		expression->unary_operator = GqlUnaryOperator::NOT;
+		if (!TransformLabelPredicate(*negation->labelExpression(), element, expression->left)) {
+			return false;
+		}
+		result = std::move(expression);
+		return true;
+	}
+	vector<GQLParser::LabelExpressionContext *> operands;
+	if (auto conjunction = dynamic_cast<GQLParser::LabelExpressionConjunctionContext *>(&context)) {
+		expression->binary_operator = GqlBinaryOperator::AND;
+		operands = conjunction->labelExpression();
+	} else if (auto disjunction = dynamic_cast<GQLParser::LabelExpressionDisjunctionContext *>(&context)) {
+		expression->binary_operator = GqlBinaryOperator::OR;
+		operands = disjunction->labelExpression();
+	} else {
+		// The wildcard % has no one-label test.
+		return false;
+	}
+	if (operands.size() != 2) {
+		return false;
+	}
+	expression->type = GqlExpressionType::BINARY;
+	if (!TransformLabelPredicate(*operands[0], element, expression->left) ||
+	    !TransformLabelPredicate(*operands[1], element, expression->right)) {
+		return false;
+	}
+	result = std::move(expression);
+	return true;
 }
 
 bool GqlTransformer::TransformProjection(GQLParser::ReturnItemContext *item, GqlProjection &result) {
@@ -2766,7 +2816,22 @@ bool GqlTransformer::TransformExpression(GQLParser::ValueExpressionContext &cont
 			}
 			vector<GqlIdentifier> labels;
 			if (!TransformLabelExpression(*part->labelExpression(), labels) || labels.empty()) {
-				return false;
+				auto element = make_shared_ptr<GqlExpression>();
+				element->type = GqlExpressionType::VARIABLE_REFERENCE;
+				element->variable = TransformIdentifier(*variable);
+				element->source = SourceRange(*variable);
+				shared_ptr<GqlExpression> test;
+				if (!TransformLabelPredicate(*part->labelExpression(), element, test)) {
+					return false;
+				}
+				if (part->isLabeledOrColon()->NOT()) {
+					expression->type = GqlExpressionType::UNARY;
+					expression->unary_operator = GqlUnaryOperator::NOT;
+					expression->left = std::move(test);
+					test = std::move(expression);
+				}
+				result = std::move(test);
+				return true;
 			}
 			expression->type = GqlExpressionType::LABELED;
 			expression->negated = part->isLabeledOrColon()->NOT() != nullptr;

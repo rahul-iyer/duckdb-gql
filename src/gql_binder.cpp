@@ -964,6 +964,70 @@ void GqlBinder::SetEdgeTypes(GqlEdgeTypes types) {
 //! A label no edge has, for an edge pattern that can match no edge.
 static constexpr const char *GQL_NO_EDGE_TYPE = "__gql_no_edge_type";
 
+//! The labels of a label expression that is a disjunction of labels, such as A|B; empty for any other expression.
+static bool LabelDisjunction(const GqlExpression &expression, vector<string> &labels) {
+	if (expression.type == GqlExpressionType::LABELED) {
+		labels.push_back(expression.property.value);
+		return true;
+	}
+	return expression.type == GqlExpressionType::BINARY && expression.binary_operator == GqlBinaryOperator::OR &&
+	       LabelDisjunction(*expression.left, labels) && LabelDisjunction(*expression.right, labels);
+}
+
+//! A copy of a pattern element's label expression that tests the element bound to variable.
+static shared_ptr<GqlExpression> ApplyLabelExpression(const GqlExpression &expression, const GqlIdentifier &variable) {
+	auto result = make_shared_ptr<GqlExpression>(expression);
+	if (expression.type == GqlExpressionType::LABELED) {
+		result->left = make_shared_ptr<GqlExpression>();
+		result->left->type = GqlExpressionType::VARIABLE_REFERENCE;
+		result->left->variable = variable;
+		result->left->source = expression.source;
+		return result;
+	}
+	if (expression.left) {
+		result->left = ApplyLabelExpression(*expression.left, variable);
+	}
+	if (expression.right) {
+		result->right = ApplyLabelExpression(*expression.right, variable);
+	}
+	return result;
+}
+
+//! Moves the label expressions of a statement's pattern elements into its MATCH predicates. An anonymous element
+//! gets a hidden variable for its predicate.
+static void ApplyLabelExpressions(GqlMatchStatement &statement) {
+	for (idx_t pattern_index = 0; pattern_index < statement.patterns.size(); pattern_index++) {
+		auto &elements = statement.patterns[pattern_index].elements;
+		for (idx_t element_index = 0; element_index < elements.size(); element_index++) {
+			auto &element = elements[element_index];
+			if (!element.label_expression) {
+				continue;
+			}
+			if (element.quantified) {
+				throw NotImplementedException(
+				    "GQL label expression other than a disjunction of labels on a quantified edge");
+			}
+			if (element.variable.IsEmpty()) {
+				element.variable.value = "__gql_label_" + to_string(pattern_index) + "_" + to_string(element_index);
+				element.variable.source = element.source;
+			}
+			GqlQueryClause *owner = nullptr;
+			for (auto &clause : statement.clauses) {
+				if (clause.type == GqlQueryClauseType::MATCH && pattern_index >= clause.pattern_begin &&
+				    pattern_index < clause.pattern_begin + clause.pattern_count) {
+					owner = &clause;
+				}
+			}
+			if (!owner) {
+				throw InternalException("GQL pattern is not owned by a MATCH clause");
+			}
+			owner->predicate_indices.push_back(statement.predicates.size());
+			statement.predicates.push_back(ApplyLabelExpression(*element.label_expression, element.variable));
+			element.label_expression.reset();
+		}
+	}
+}
+
 vector<GqlLogicalPlan> GqlBinder::BindAlternatives(const GqlMatchStatement &statement) {
 	// Each edge pattern becomes one or more fixed-direction edge patterns, one per alternative. A pattern
 	// that admits only directed or only undirected edges keeps the labels of those edge types.
@@ -979,6 +1043,20 @@ vector<GqlLogicalPlan> GqlBinder::BindAlternatives(const GqlMatchStatement &stat
 	}
 	auto restrict = [&](const GqlPatternElement &element, GqlEdgeDirection direction, EdgeKind kind,
 	                    vector<Variant> &variants) {
+		// An edge has one type, so A|B matches the edges of type A and those of type B.
+		vector<string> choices;
+		if (element.type == GqlPatternElementType::EDGE && element.label_expression &&
+		    LabelDisjunction(*element.label_expression, choices)) {
+			for (const auto &label : choices) {
+				auto entry = edge_types.undirected.find(label);
+				const bool undirected = entry != edge_types.undirected.end() && entry->second;
+				if (kind == EdgeKind::ALL || (kind == EdgeKind::DIRECTED && !undirected) ||
+				    (kind == EdgeKind::UNDIRECTED && undirected)) {
+					variants.push_back({direction, true, label});
+				}
+			}
+			return;
+		}
 		if (kind == EdgeKind::ALL || (kind == EdgeKind::DIRECTED && !has_undirected)) {
 			variants.push_back({direction});
 			return;
@@ -1133,8 +1211,13 @@ vector<GqlLogicalPlan> GqlBinder::BindAlternatives(const GqlMatchStatement &stat
 					label.value = variant.label;
 					label.source = element.source;
 					element.labels = {std::move(label)};
+					vector<string> choices;
+					if (element.label_expression && LabelDisjunction(*element.label_expression, choices)) {
+						element.label_expression.reset();
+					}
 				}
 			}
+			ApplyLabelExpressions(branch);
 			result.push_back(Bind(branch));
 		}
 	}
@@ -2021,7 +2104,9 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 					throw InternalException("GQL binder scope parent is invalid");
 				}
 				for (const auto &entry : scopes[scope_index].bindings) {
-					visible_names.insert(entry.first);
+					if (!StringUtil::StartsWith(entry.first, "__gql_")) {
+						visible_names.insert(entry.first);
+					}
 				}
 				scope_index = scopes[scope_index].parent;
 			}

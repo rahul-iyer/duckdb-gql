@@ -1,0 +1,120 @@
+# name: test/sql/gql_label_expressions.test
+# description: ISO GQL label expressions in patterns and IS LABELED: disjunction, negation, and grouping
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH g {
+    (Person :Person {id INT64 NOT NULL}),
+    (Robot :Robot {id INT64 NOT NULL}),
+    (Cyborg :Person&Robot {id INT64 NOT NULL}),
+    (Person)-[:KNOWS]->(Person),
+    (Person)-[:LIKES]->(Robot),
+    (Person)-[:OWNS]->(Cyborg),
+    (Person)~[:NEAR]~(Person)
+}
+
+statement ok
+SESSION SET GRAPH g
+
+statement ok
+INSERT (a:Person {id: 1}), (b:Person {id: 2}), (r:Robot {id: 3}), (c:Person&Robot {id: 4})
+INSERT (a)-[:KNOWS]->(b) INSERT (a)-[:LIKES]->(r) INSERT (b)~[:NEAR]~(a) INSERT (b)-[:OWNS]->(c)
+
+# A node with both labels matches a disjunction once.
+query I
+MATCH (n:Person|Robot) RETURN n.id ORDER BY n.id
+----
+1
+2
+3
+4
+
+query I
+MATCH (n:!Robot) RETURN n.id ORDER BY n.id
+----
+1
+2
+
+query I
+MATCH (n:Person&!Robot) RETURN n.id ORDER BY n.id
+----
+1
+2
+
+query I
+MATCH (n:(Person|Robot)&!(Person&Robot)) RETURN n.id ORDER BY n.id
+----
+1
+2
+3
+
+query II
+MATCH (a)-[e:KNOWS|LIKES]->(b) RETURN a.id, b.id ORDER BY a.id, b.id
+----
+1	2
+1	3
+
+# Edge label expressions combine with direction: -> never matches the undirected NEAR edge.
+query II
+MATCH (a)-[e:!KNOWS]->(b) RETURN a.id, b.id ORDER BY a.id
+----
+1	3
+2	4
+
+query II
+MATCH (a)~[e:KNOWS|NEAR]~(b) RETURN a.id, b.id ORDER BY a.id
+----
+1	2
+2	1
+
+# Each repetition of a quantified edge may take any label of a disjunction.
+query I
+MATCH (a)-[:KNOWS|OWNS]->{1,2}(b) WHERE a.id = 1 RETURN b.id ORDER BY b.id
+----
+2
+4
+
+query II
+MATCH (a)-[:!KNOWS]->{1,2}(b) RETURN a.id, b.id ORDER BY a.id
+----
+1	3
+2	4
+
+# Anonymous elements are tested through variables RETURN * does not show.
+query II
+MATCH (:Person|Robot)-[e]->(b:Robot) RETURN * NEXT RETURN element_id(b) AS b, element_id(e) AS e ORDER BY b
+----
+3	2
+4	4
+
+query I
+MATCH (n) WHERE n IS LABELED Robot|Person AND n:!Person RETURN n.id
+----
+3
+
+query I
+MATCH (n) WHERE n IS NOT LABELED Robot|Person RETURN count(*) AS c
+----
+0
+
+# Without undirected edge types a quantified edge is not split by label, so only disjunctions apply to it.
+statement ok
+CREATE GRAPH directed { (Person :Person {id INT64 NOT NULL}), (Person)-[:KNOWS]->(Person), (Person)-[:LIKES]->(Person) }
+
+statement ok
+SESSION SET GRAPH directed
+
+statement ok
+INSERT (a:Person {id: 1}), (b:Person {id: 2}), (c:Person {id: 3}) INSERT (a)-[:KNOWS]->(b) INSERT (b)-[:LIKES]->(c)
+
+query I
+MATCH (a)-[:KNOWS|LIKES]->{2}(b) WHERE a.id = 1 RETURN b.id
+----
+3
+
+statement error
+MATCH (a)-[:!KNOWS]->{1,2}(b) RETURN b.id
+----
+<REGEX>:.*GQL label expression other than a disjunction of labels on a quantified edge.*
