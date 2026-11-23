@@ -2687,6 +2687,77 @@ bool GqlTransformer::TransformExpression(GQLParser::ValueExpressionContext &cont
 			result = std::move(expression);
 			return true;
 		}
+		// Element predicates name element variables; the binder rewrites each into element comparisons.
+		auto variable_reference = [&](GQLParser::ElementVariableReferenceContext *variable,
+		                              shared_ptr<GqlExpression> &reference) {
+			if (!variable || !IsRegularIdentifier(variable->getText())) {
+				return false;
+			}
+			reference = make_shared_ptr<GqlExpression>();
+			reference->type = GqlExpressionType::VARIABLE_REFERENCE;
+			reference->variable = TransformIdentifier(*variable);
+			reference->source = SourceRange(*variable);
+			return true;
+		};
+		auto element_predicate = [&](const string &name,
+		                             const vector<GQLParser::ElementVariableReferenceContext *> &variables,
+		                             bool negated) {
+			expression->type = GqlExpressionType::FUNCTION;
+			expression->function_name = name;
+			for (auto variable : variables) {
+				shared_ptr<GqlExpression> reference;
+				if (!variable_reference(variable, reference)) {
+					return false;
+				}
+				expression->arguments.push_back(std::move(reference));
+			}
+			if (!negated) {
+				result = std::move(expression);
+				return true;
+			}
+			result = make_shared_ptr<GqlExpression>();
+			result->type = GqlExpressionType::UNARY;
+			result->unary_operator = GqlUnaryOperator::NOT;
+			result->source = expression->source;
+			result->left = std::move(expression);
+			return true;
+		};
+		if (auto directed = predicate->directedPredicate()) {
+			return element_predicate("__gql_is_directed", {directed->elementVariableReference()},
+			                         directed->directedPredicatePart2()->NOT() != nullptr);
+		}
+		if (auto endpoint = predicate->sourceDestinationPredicate()) {
+			auto node = endpoint->nodeReference()->elementVariableReference();
+			if (auto source = endpoint->sourcePredicatePart2()) {
+				return element_predicate("__gql_is_source", {node, source->edgeReference()->elementVariableReference()},
+				                         source->NOT() != nullptr);
+			}
+			auto destination = endpoint->destinationPredicatePart2();
+			return element_predicate("__gql_is_destination",
+			                         {node, destination->edgeReference()->elementVariableReference()},
+			                         destination->NOT() != nullptr);
+		}
+		if (auto all_different = predicate->all_differentPredicate()) {
+			return element_predicate("__gql_all_different", all_different->elementVariableReference(), false);
+		}
+		if (auto same = predicate->samePredicate()) {
+			return element_predicate("__gql_same", same->elementVariableReference(), false);
+		}
+		if (auto exists = predicate->property_existsPredicate()) {
+			// A GQL property never holds the null value, so it exists exactly when it is not null.
+			auto property = make_shared_ptr<GqlExpression>();
+			property->type = GqlExpressionType::PROPERTY_REFERENCE;
+			property->source = SourceRange(*exists);
+			property->property = TransformIdentifier(*exists->propertyName());
+			if (!variable_reference(exists->elementVariableReference(), property->left)) {
+				return false;
+			}
+			expression->type = GqlExpressionType::IS_NULL;
+			expression->negated = true;
+			expression->left = std::move(property);
+			result = std::move(expression);
+			return true;
+		}
 		if (auto labeled = predicate->labeledPredicate()) {
 			auto variable = labeled->elementVariableReference();
 			auto part = labeled->labeledPredicatePart2();

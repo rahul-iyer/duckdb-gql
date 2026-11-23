@@ -497,6 +497,9 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 		result->result_type = {GqlTypeId::ELEMENT_ID, result->left->result_type.nullable};
 		return result;
 	case GqlExpressionType::FUNCTION: {
+		if (auto predicate = BindElementPredicate(expression)) {
+			return predicate;
+		}
 		for (const auto &argument : expression.arguments) {
 			auto bound = BindExpression(*argument);
 			if (expression.aggregate && ContainsAggregate(*bound)) {
@@ -745,6 +748,162 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 	throw InternalException("Unknown GQL expression type");
 }
 
+static shared_ptr<GqlExpression> ElementPredicateNode(GqlExpressionType type, const GqlSourceRange &source) {
+	auto result = make_shared_ptr<GqlExpression>();
+	result->type = type;
+	result->source = source;
+	return result;
+}
+
+static shared_ptr<GqlExpression> ElementPredicateBinary(GqlBinaryOperator operation, shared_ptr<GqlExpression> left,
+                                                        shared_ptr<GqlExpression> right) {
+	auto result = ElementPredicateNode(GqlExpressionType::BINARY, left->source);
+	result->binary_operator = operation;
+	result->left = std::move(left);
+	result->right = std::move(right);
+	return result;
+}
+
+shared_ptr<GqlBoundExpression> GqlBinder::BindElementPredicate(const GqlExpression &expression) {
+	auto name = StringUtil::Lower(expression.function_name);
+	if (name != "__gql_is_directed" && name != "__gql_is_source" && name != "__gql_is_destination" &&
+	    name != "__gql_all_different" && name != "__gql_same") {
+		return nullptr;
+	}
+	// Each argument is an element variable; its bound reference says whether it is a node or an edge.
+	vector<shared_ptr<GqlBoundExpression>> elements;
+	for (const auto &argument : expression.arguments) {
+		auto element = BindExpression(*argument);
+		if (element->result_type.id != GqlTypeId::NODE && element->result_type.id != GqlTypeId::EDGE) {
+			throw BinderException("GQL element predicate requires node or edge variables");
+		}
+		elements.push_back(std::move(element));
+	}
+	auto element_id = [&](idx_t argument) {
+		auto result = ElementPredicateNode(GqlExpressionType::ELEMENT_ID, expression.arguments[argument]->source);
+		result->left = expression.arguments[argument];
+		return result;
+	};
+	// A predicate on a null element is unknown, whatever its comparisons give.
+	auto unknown_if_null = [&](shared_ptr<GqlExpression> predicate) {
+		shared_ptr<GqlExpression> any_null;
+		for (idx_t argument = 0; argument < elements.size(); argument++) {
+			auto is_null = ElementPredicateNode(GqlExpressionType::IS_NULL, expression.source);
+			is_null->left = element_id(argument);
+			any_null = any_null ? ElementPredicateBinary(GqlBinaryOperator::OR, std::move(any_null), std::move(is_null))
+			                    : std::move(is_null);
+		}
+		auto unknown = ElementPredicateNode(GqlExpressionType::LITERAL, expression.source);
+		unknown->literal = {GqlLiteralType::NULL_VALUE, ""};
+		auto result = ElementPredicateNode(GqlExpressionType::FUNCTION, expression.source);
+		result->function_name = "__gql_case";
+		result->arguments = {std::move(any_null), std::move(unknown), std::move(predicate)};
+		return result;
+	};
+	// An edge is directed unless its type is undirected; NULL for a NULL edge.
+	auto directed = [&](idx_t argument) {
+		if (elements[argument]->result_type.id != GqlTypeId::EDGE) {
+			throw BinderException("GQL IS DIRECTED requires an edge variable");
+		}
+		vector<string> undirected;
+		for (const auto &entry : edge_types.undirected) {
+			if (entry.second) {
+				undirected.push_back(entry.first);
+			}
+		}
+		if (elements[argument]->binding_source == GqlBinding::Source::FOR && !undirected.empty()) {
+			throw NotImplementedException("GQL IS DIRECTED on an edge from FOR or from the statement before NEXT");
+		}
+		if (undirected.empty()) {
+			undirected.push_back("__gql_no_edge_type");
+		}
+		shared_ptr<GqlExpression> result;
+		for (const auto &label : undirected) {
+			auto is_labeled = ElementPredicateNode(GqlExpressionType::LABELED, expression.source);
+			is_labeled->negated = true;
+			is_labeled->property.value = label;
+			is_labeled->left = expression.arguments[argument];
+			result = result ? ElementPredicateBinary(GqlBinaryOperator::AND, std::move(result), std::move(is_labeled))
+			                : std::move(is_labeled);
+		}
+		return result;
+	};
+	if (name == "__gql_is_directed") {
+		return BindExpression(*unknown_if_null(directed(0)));
+	}
+	if (name == "__gql_is_source" || name == "__gql_is_destination") {
+		if (elements[0]->result_type.id != GqlTypeId::NODE || elements[1]->result_type.id != GqlTypeId::EDGE) {
+			throw BinderException("GQL IS SOURCE OF and IS DESTINATION OF compare a node with an edge");
+		}
+		auto endpoints = elements[1]->binding_source == GqlBinding::Source::GRAPH
+		                     ? edge_endpoints.find(elements[1]->binding_index)
+		                     : edge_endpoints.end();
+		if (endpoints == edge_endpoints.end()) {
+			throw NotImplementedException("GQL IS SOURCE OF or IS DESTINATION OF on an edge a pattern does not bind");
+		}
+		auto endpoint = name == "__gql_is_source" ? endpoints->second.first : endpoints->second.second;
+		// The endpoint may be an anonymous node, so its identity is bound directly.
+		auto node = make_shared_ptr<GqlBoundExpression>();
+		node->expression_type = GqlExpressionType::VARIABLE_REFERENCE;
+		node->binding_index = endpoint;
+		node->result_type = {GqlTypeId::NODE, elements[1]->result_type.nullable};
+		auto endpoint_id = make_shared_ptr<GqlBoundExpression>();
+		endpoint_id->expression_type = GqlExpressionType::ELEMENT_ID;
+		endpoint_id->binding_index = endpoint;
+		endpoint_id->left = std::move(node);
+		endpoint_id->result_type = {GqlTypeId::ELEMENT_ID, elements[1]->result_type.nullable};
+		auto same = make_shared_ptr<GqlBoundExpression>();
+		same->expression_type = GqlExpressionType::BINARY;
+		same->binary_operator = GqlBinaryOperator::EQUAL;
+		same->left = BindExpression(*element_id(0));
+		same->right = std::move(endpoint_id);
+		same->result_type = {GqlTypeId::BOOLEAN, true};
+		same->source = expression.source;
+		// An undirected edge has no source or destination.
+		auto result = make_shared_ptr<GqlBoundExpression>();
+		result->expression_type = GqlExpressionType::BINARY;
+		result->binary_operator = GqlBinaryOperator::AND;
+		result->left = std::move(same);
+		result->right = BindExpression(*directed(1));
+		result->result_type = {GqlTypeId::BOOLEAN, true};
+		result->source = expression.source;
+		auto unknown = make_shared_ptr<GqlBoundExpression>();
+		unknown->expression_type = GqlExpressionType::LITERAL;
+		unknown->literal = {GqlLiteralType::NULL_VALUE, ""};
+		unknown->result_type = {GqlTypeId::NULL_VALUE, true};
+		auto guarded = make_shared_ptr<GqlBoundExpression>();
+		guarded->expression_type = GqlExpressionType::FUNCTION;
+		guarded->function_name = "__gql_case";
+		guarded->arguments = {BindExpression(*unknown_if_null(nullptr)->arguments[0]), std::move(unknown),
+		                      std::move(result)};
+		guarded->result_type = {GqlTypeId::BOOLEAN, true};
+		guarded->source = expression.source;
+		return guarded;
+	}
+	// ALL_DIFFERENT holds when no two elements are the same; SAME when all are. Nodes and edges always differ.
+	const bool all_different = name == "__gql_all_different";
+	shared_ptr<GqlExpression> result;
+	for (idx_t left = 0; left < elements.size(); left++) {
+		for (idx_t right = left + 1; right < elements.size(); right++) {
+			if (!all_different && right > left + 1) {
+				break;
+			}
+			shared_ptr<GqlExpression> comparison;
+			if (elements[left]->result_type.id != elements[right]->result_type.id) {
+				comparison = ElementPredicateNode(GqlExpressionType::LITERAL, expression.source);
+				comparison->literal = {GqlLiteralType::BOOLEAN, all_different ? "true" : "false"};
+			} else {
+				comparison =
+				    ElementPredicateBinary(all_different ? GqlBinaryOperator::NOT_EQUAL : GqlBinaryOperator::EQUAL,
+				                           element_id(left), element_id(right));
+			}
+			result = result ? ElementPredicateBinary(GqlBinaryOperator::AND, std::move(result), std::move(comparison))
+			                : std::move(comparison);
+		}
+	}
+	return BindExpression(*unknown_if_null(std::move(result)));
+}
+
 string GqlBinder::ProjectionName(const GqlProjection &projection, const GqlBoundExpression &expression) const {
 	if (!projection.alias.IsEmpty()) {
 		return projection.alias.value;
@@ -984,6 +1143,7 @@ vector<GqlLogicalPlan> GqlBinder::BindAlternatives(const GqlMatchStatement &stat
 
 GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	bindings.clear();
+	edge_endpoints.clear();
 	path_bindings.clear();
 	let_bindings.clear();
 	for_variables.clear();
@@ -1115,6 +1275,17 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			// optimizer can lower them to a composable CSR path expansion without
 			// cloning the rest of the query once per hop count.
 			bind_element(element, element.variable.IsEmpty());
+		}
+		for (idx_t index = 1; index + 1 < bound_pattern.elements.size(); index++) {
+			const auto &edge = bound_pattern.elements[index];
+			if (edge.type != GqlPatternElementType::EDGE || edge.quantified) {
+				continue;
+			}
+			auto left = bound_pattern.elements[index - 1].binding_index;
+			auto right = bound_pattern.elements[index + 1].binding_index;
+			edge_endpoints.emplace(edge.binding_index, edge.edge_direction == GqlEdgeDirection::LEFT
+			                                               ? make_pair(right, left)
+			                                               : make_pair(left, right));
 		}
 		if (!pattern.variable.IsEmpty()) {
 			if (FindBindingIndex(pattern.variable.value) != DConstants::INVALID_INDEX) {

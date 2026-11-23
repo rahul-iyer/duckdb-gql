@@ -29,6 +29,8 @@ private:
 	};
 
 	shared_ptr<GqlBoundExpression> BindExpression(const GqlExpression &expression);
+	//! Binds IS DIRECTED, IS SOURCE OF, IS DESTINATION OF, ALL_DIFFERENT, and SAME, or returns null.
+	shared_ptr<GqlBoundExpression> BindElementPredicate(const GqlExpression &expression);
 	const GqlExpression &ResolveValueExpression(const GqlExpression &expression) const;
 	void ValidateLetExpression(const GqlExpression &expression);
 	GqlBinding &Resolve(const GqlIdentifier &identifier);
@@ -41,6 +43,8 @@ private:
 
 	vector<GqlBinding> bindings;
 	GqlEdgeTypes edge_types;
+	//! The source and target node bindings of each edge a pattern binds, in its stored direction.
+	unordered_map<idx_t, pair<idx_t, idx_t>> edge_endpoints;
 	vector<BindingScope> scopes;
 	idx_t current_scope = DConstants::INVALID_INDEX;
 	unordered_map<idx_t, vector<GqlBoundPatternElement>> path_bindings;

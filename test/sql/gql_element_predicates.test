@@ -1,0 +1,91 @@
+# name: test/sql/gql_element_predicates.test
+# description: ISO GQL element predicates: IS DIRECTED, IS SOURCE OF, IS DESTINATION OF, ALL_DIFFERENT, SAME, PROPERTY_EXISTS
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH g {
+    (Person :Person {id INT64 NOT NULL, name STRING}),
+    (Person)-[:KNOWS]->(Person),
+    (Person)~[:NEAR]~(Person)
+}
+
+statement ok
+SESSION SET GRAPH g
+
+statement ok
+INSERT (a:Person {id: 1, name: 'Ada'}), (b:Person {id: 2}) INSERT (a)-[:KNOWS]->(b) INSERT (a)~[:NEAR]~(b)
+
+# An edge of an undirected type is not directed, and has no source or destination.
+query IITTT
+MATCH (a)-[e]-(b) RETURN a.id, b.id, e IS DIRECTED AS d, a IS SOURCE OF e AS s, b IS DESTINATION OF e AS t
+ORDER BY a.id, d
+----
+1	2	false	false	false
+1	2	true	true	true
+2	1	false	false	false
+2	1	true	false	false
+
+query II
+MATCH (a)-[e]-(b) WHERE e IS NOT DIRECTED AND a.id = 1 RETURN a.id, b.id
+----
+1	2
+
+query II
+MATCH (a)-[e]-(b) WHERE b IS NOT DESTINATION OF e AND e IS DIRECTED RETURN a.id, b.id
+----
+2	1
+
+# A predicate on a null element is unknown.
+query ITTTTT
+MATCH (a:Person) OPTIONAL MATCH (a)-[e:KNOWS]->(b)
+RETURN a.id, e IS DIRECTED AS d, a IS SOURCE OF e AS s, b IS DESTINATION OF e AS t, ALL_DIFFERENT(a, b) AS x,
+       SAME(a, e) AS y
+ORDER BY a.id
+----
+1	true	true	true	true	false
+2	NULL	NULL	NULL	NULL	NULL
+
+query TTTT
+MATCH (a)-[e:KNOWS]->(b), (c)~[f]~(d) WHERE c.id = 1
+RETURN ALL_DIFFERENT(a, b, e, f) AS x, ALL_DIFFERENT(a, b, c) AS y, SAME(a, c, a) AS z, SAME(e, f) AS w
+----
+true	false	true	false
+
+query IT
+MATCH (a:Person) RETURN a.id, PROPERTY_EXISTS(a, name) AS p ORDER BY a.id
+----
+1	true
+2	false
+
+query T
+MATCH (a:Person) WHERE a.id = 1 RETURN PROPERTY_EXISTS(a, missing) AS p
+----
+false
+
+statement error
+MATCH (a)-[e]->(b) RETURN a IS DIRECTED
+----
+<REGEX>:.*GQL IS DIRECTED requires an edge variable.*
+
+statement error
+MATCH (a)-[e]->(b) RETURN e IS SOURCE OF a
+----
+<REGEX>:.*GQL IS SOURCE OF and IS DESTINATION OF compare a node with an edge.*
+
+# A graph without undirected edge types has only directed edges.
+statement ok
+CREATE GRAPH directed { (Person :Person {id INT64 NOT NULL}), (Person)-[:KNOWS]->(Person) }
+
+statement ok
+SESSION SET GRAPH directed
+
+statement ok
+INSERT (:Person {id: 1})-[:KNOWS]->(:Person {id: 2})
+
+query IIT
+MATCH (a)-[e]-(b) RETURN a.id, b.id, e IS DIRECTED AND a IS SOURCE OF e AS s ORDER BY a.id
+----
+1	2	true
+2	1	false
