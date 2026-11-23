@@ -103,7 +103,8 @@ NEXT MATCH (q:Person) OPTIONAL MATCH (q)-[:KNOWS]->(r) WHERE r.id = i RETURN q.n
 ----
 <REGEX>:.*OPTIONAL MATCH predicates that read FOR or NEXT values.*
 
+# Only the last statement of a NEXT chain may modify data.
 statement error
-MATCH (p:Person) RETURN p.id AS i NEXT INSERT (:City {name: 'x'})
+MATCH (p:Person) SET p.age = 1 NEXT MATCH (q:Person) RETURN q.name
 ----
-<REGEX>:.*NEXT with data modification.*
+<REGEX>:.*data modification before NEXT.*

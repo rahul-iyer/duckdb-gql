@@ -90,6 +90,72 @@ static void CollectContexts(antlr4::tree::ParseTree *tree, vector<TARGET *> &res
 
 //! Copies clauses [begin, end) of a linear query, with the patterns, predicates, and other
 //! payloads they own, renumbering their payload indices. RETURN clauses are not copied.
+//! Adds a later INSERT's paths to an earlier one; a node variable a later path names again is the same node.
+static void AppendInsert(GqlInsertStatement &into, const GqlInsertStatement &next) {
+	auto vertex_offset = into.vertices.size();
+	for (const auto &vertex : next.vertices) {
+		into.vertices.push_back(vertex);
+	}
+	for (auto edge : next.edges) {
+		edge.source_vertex += vertex_offset;
+		edge.target_vertex += vertex_offset;
+		into.edges.push_back(std::move(edge));
+	}
+}
+
+//! What earlier data-modifying statements of a query changed: properties by variable, and variables whose
+//! labels or whole property set changed.
+struct GqlChangedElements {
+	unordered_map<string, unordered_set<string>> properties;
+	unordered_set<string> elements;
+
+	void Add(const GqlMutation &mutation) {
+		if (mutation.type == GqlMutationType::SET_PROPERTY || mutation.type == GqlMutationType::REMOVE_PROPERTY) {
+			properties[mutation.variable.value].insert(mutation.name.value);
+		} else {
+			elements.insert(mutation.variable.value);
+		}
+	}
+
+	bool ReadBy(const shared_ptr<GqlExpression> &expression) const {
+		if (!expression) {
+			return false;
+		}
+		if (expression->type == GqlExpressionType::PROPERTY_REFERENCE && expression->left &&
+		    expression->left->type == GqlExpressionType::VARIABLE_REFERENCE) {
+			auto &variable = expression->left->variable.value;
+			auto changed = properties.find(variable);
+			return elements.count(variable) ||
+			       (changed != properties.end() && changed->second.count(expression->property.value));
+		}
+		if (expression->type == GqlExpressionType::VARIABLE_REFERENCE) {
+			return elements.count(expression->variable.value) || properties.count(expression->variable.value);
+		}
+		if (ReadBy(expression->left) || ReadBy(expression->right)) {
+			return true;
+		}
+		for (const auto &argument : expression->arguments) {
+			if (ReadBy(argument)) {
+				return true;
+			}
+		}
+		return false;
+	}
+};
+
+//! Data-modifying statements that run as one command: all INSERT, all SET or REMOVE, or all DELETE.
+static bool CompatibleModifications(const vector<GQLParser::PrimitiveDataModifyingStatementContext *> &statements) {
+	auto kind = [](GQLParser::PrimitiveDataModifyingStatementContext *statement) {
+		return statement->insertStatement() ? 0 : statement->deleteStatement() ? 2 : 1;
+	};
+	for (auto statement : statements) {
+		if (kind(statement) != kind(statements[0])) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static shared_ptr<GqlMatchStatement> CopyClauses(const GqlMatchStatement &source, idx_t begin, idx_t end) {
 	auto result = make_shared_ptr<GqlMatchStatement>(source.source);
 	for (idx_t index = begin; index < end; index++) {
@@ -176,6 +242,9 @@ static shared_ptr<GqlStatement> SplitInlineCalls(shared_ptr<GqlMatchStatement> q
 	suffix->has_limit = query->has_limit;
 	suffix->offset = query->offset;
 	suffix->limit = query->limit;
+	suffix->has_mutation = query->has_mutation;
+	suffix->mutations = query->mutations;
+	suffix->insertion = query->insertion;
 	suffix->previous = std::move(prefix);
 	suffix->input_call = make_shared_ptr<GqlInlineCall>(query->inline_calls[query->clauses[call].inline_call_index]);
 	return SplitInlineCalls(std::move(suffix));
@@ -281,14 +350,39 @@ shared_ptr<GqlStatement> GqlTransformer::TransformStatement(GQLParser::GqlProgra
 		}
 		return statement;
 	}
-	if (!match_statements.empty() && !modifying_statements.empty()) {
+	vector<GQLParser::PrimitiveQueryStatementContext *> query_statements;
+	vector<GQLParser::CallProcedureStatementContext *> call_statements;
+	CollectContexts(&root, query_statements);
+	CollectContexts(&root, call_statements);
+	if (!modifying_statements.empty() &&
+	    (!match_statements.empty() || !query_statements.empty() || !call_statements.empty())) {
 		TransformMatch(root);
 		if (!statement) {
 			Unsupported(root, "MATCH with data modification pipeline");
 		}
 		return statement;
 	}
-	visit(&root);
+	if (modifying_statements.size() > 1) {
+		vector<GQLParser::InsertStatementContext *> insert_statements;
+		CollectContexts(&root, insert_statements);
+		if (insert_statements.size() != modifying_statements.size()) {
+			Unsupported(*modifying_statements[1], "data-modifying statements of different kinds without MATCH");
+			return statement;
+		}
+		auto insert = TransformInsert(*insert_statements[0], false);
+		for (idx_t index = 1; insert && index < insert_statements.size(); index++) {
+			auto next = TransformInsert(*insert_statements[index], false);
+			if (!next) {
+				return statement;
+			}
+			AppendInsert(*insert, *next);
+		}
+		if (insert) {
+			statement = std::move(insert);
+		}
+	} else {
+		visit(&root);
+	}
 	if (statement && statement->type == GqlStatementType::INSERT && !return_statements.empty()) {
 		auto insert = dynamic_cast<GqlInsertStatement *>(statement.get());
 		if (!insert) {
@@ -1352,24 +1446,25 @@ shared_ptr<GqlStatement> GqlTransformer::TransformQueryOperand(antlr4::ParserRul
 }
 
 bool GqlTransformer::TransformNext(GQLParser::StatementBlockContext &block) {
-	auto query_operand = [&](antlr4::ParserRuleContext &operand) -> shared_ptr<GqlStatement> {
+	// Only the last statement may modify data; the statements before it pass rows on.
+	auto query_operand = [&](antlr4::ParserRuleContext &operand, bool last) -> shared_ptr<GqlStatement> {
 		auto result = TransformQueryOperand(operand);
 		if (result->type == GqlStatementType::UNSUPPORTED) {
 			return nullptr;
 		}
 		if ((result->type != GqlStatementType::MATCH && result->type != GqlStatementType::COMPOSITE_QUERY) ||
-		    (result->type == GqlStatementType::MATCH && result->Cast<GqlMatchStatement>().has_mutation)) {
-			Unsupported(operand, "NEXT with data modification");
+		    (!last && result->type == GqlStatementType::MATCH && result->Cast<GqlMatchStatement>().has_mutation)) {
+			Unsupported(operand, "data modification before NEXT");
 			return nullptr;
 		}
 		return result;
 	};
-	auto previous = query_operand(*block.statement());
+	auto previous = query_operand(*block.statement(), false);
 	if (!previous) {
 		return false;
 	}
 	for (auto next : block.nextStatement()) {
-		auto current = query_operand(*next->statement());
+		auto current = query_operand(*next->statement(), next == block.nextStatement().back());
 		if (!current) {
 			return false;
 		}
@@ -1504,9 +1599,12 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 	auto base_primitives =
 	    match_statements.size() + let_statements.size() + filter_statements.size() + for_statements.size();
 	auto expected_primitives = base_primitives + procedure_calls.size();
-	if (modifying_statements.size() > 1 || procedure_calls.size() > 1 || (has_mutation && !procedure_calls.empty()) ||
+	if (!CompatibleModifications(modifying_statements)) {
+		Unsupported(*modifying_statements[1], "INSERT, SET or REMOVE, and DELETE statements in one query");
+		return false;
+	}
+	if (procedure_calls.size() > 1 || (has_mutation && !procedure_calls.empty()) ||
 	    (finish && (!return_statements.empty() || result_statements.size() != 1)) ||
-	    (has_mutation && !inline_call_statements.empty()) ||
 	    (has_mutation ? !return_statements.empty() || !order_statements.empty()
 	                  : return_statements.size() != (finish ? 0 : 1)) ||
 	    order_statements.size() > 1 ||
@@ -1933,9 +2031,6 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 			group_for_statements.push_back(for_statement);
 			continue;
 		}
-		if (has_mutation) {
-			return fail();
-		}
 		GqlForItem for_item;
 		for_item.source = SourceRange(*for_statement);
 		auto variable = item->forItemAlias()->bindingVariable();
@@ -2018,10 +2113,26 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 		clause.optional_stage = active_optional_stage;
 	}
 	if (has_mutation) {
-		if (!TransformMutation(*modifying_statements[0], *match)) {
-			return false;
+		// Every statement reads the matched rows as they were before the first one ran, so a later SET may not read
+		// a variable an earlier one changed.
+		GqlChangedElements changed;
+		for (auto modifying_statement : modifying_statements) {
+			auto first = match->mutations.size();
+			if (!TransformMutation(*modifying_statement, *match)) {
+				return false;
+			}
+			for (idx_t index = first; index < match->mutations.size(); index++) {
+				const auto &mutation = match->mutations[index];
+				if (changed.ReadBy(mutation.value) || changed.ReadBy(mutation.target)) {
+					Unsupported(*modifying_statement, "data modification reading what an earlier statement changes");
+					return false;
+				}
+			}
+			for (idx_t index = first; index < match->mutations.size(); index++) {
+				changed.Add(match->mutations[index]);
+			}
 		}
-		statement = std::move(match);
+		statement = SplitInlineCalls(std::move(match));
 		return true;
 	}
 	if (!procedure_calls.empty() && !saw_call_clause) {
@@ -2373,9 +2484,14 @@ bool GqlTransformer::TransformMutation(GQLParser::PrimitiveDataModifyingStatemen
 			match.mutations.push_back(std::move(mutation));
 		}
 	} else if (auto insertion = context.insertStatement()) {
-		match.insertion = TransformInsert(*insertion, true);
-		if (!match.insertion) {
+		auto insert = TransformInsert(*insertion, true);
+		if (!insert) {
 			return false;
+		}
+		if (match.insertion) {
+			AppendInsert(*match.insertion, *insert);
+		} else {
+			match.insertion = std::move(insert);
 		}
 	} else {
 		return fail(context, "data modification statement");

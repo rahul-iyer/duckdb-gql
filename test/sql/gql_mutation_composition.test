@@ -1,0 +1,163 @@
+# name: test/sql/gql_mutation_composition.test
+# description: ISO GQL linear data-modifying statements: several modifying statements, and modification after FOR, LET, NEXT, and inline calls
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH g {
+    (Person :Person {id INT64 NOT NULL, name STRING, age INT64}),
+    (City :City {name STRING}),
+    (Person)-[:KNOWS {since INT64}]->(Person)
+}
+
+statement ok
+SESSION SET GRAPH g
+
+# Several INSERT statements are one insertion; a later one may connect nodes an earlier one inserted.
+statement ok
+INSERT (:Person {id: 1, name: 'Ada'}) INSERT (:Person {id: 2, name: 'Bob'})
+
+statement ok
+INSERT (a:Person {id: 3}) INSERT (b:Person {id: 4}) INSERT (a)-[:KNOWS {since: 7}]->(b)
+
+query III
+MATCH (a)-[e:KNOWS]->(b) RETURN a.id, e.since, b.id
+----
+3	7	4
+
+statement ok
+MATCH (p:Person) WHERE p.id = 1 INSERT (q:Person {id: 5}) INSERT (p)-[:KNOWS {since: 1}]->(q)
+
+query II
+MATCH (a)-[:KNOWS]->(b) WHERE a.id = 1 RETURN a.id, b.id
+----
+1	5
+
+# SET and REMOVE statements apply in order.
+statement ok
+MATCH (p:Person) WHERE p.id = 1 SET p.age = 30 REMOVE p.age SET p.age = 31 SET p.name = 'Ada L'
+
+query TI
+MATCH (p:Person) WHERE p.id = 1 RETURN p.name, p.age
+----
+Ada L	31
+
+# A later statement may read what earlier ones left unchanged.
+statement ok
+MATCH (p:Person) WHERE p.id = 1 SET p.name = 'Ada' SET p.age = p.age + 1
+
+query TI
+MATCH (p:Person) WHERE p.id = 1 RETURN p.name, p.age
+----
+Ada	32
+
+statement error
+MATCH (p:Person) WHERE p.id = 1 SET p.age = 1 SET p.name = 'x' || p.age
+----
+<REGEX>:.*data modification reading what an earlier statement changes.*
+
+statement error
+MATCH (p:Person) WHERE p.id = 1 SET p.age = 1 INSERT (:City {name: 'x'})
+----
+<REGEX>:.*INSERT, SET or REMOVE, and DELETE statements in one query.*
+
+statement error
+INSERT (:City {name: 'x'}) MATCH (c:City) SET c.name = 'y'
+----
+<REGEX>:.*GQL.*
+
+# FOR and LET values feed INSERT and SET.
+statement ok
+FOR x IN [10, 11] INSERT (:Person {id: x})
+
+statement ok
+LET n = 'Rome' INSERT (:City {name: n})
+
+statement ok
+MATCH (p:Person) WHERE p.id = 1 FOR x IN [20, 21] INSERT (p)-[:KNOWS {since: x}]->(:Person {id: x})
+
+query II
+MATCH (a)-[e:KNOWS]->(b) WHERE a.id = 1 AND b.id >= 20 RETURN e.since, b.id ORDER BY b.id
+----
+20	20
+21	21
+
+statement ok
+MATCH (p:Person) WHERE p.id >= 10 AND p.id <= 11 FOR x IN [1, 2] WITH ORDINALITY i FILTER i = 2 SET p.age = p.id + x
+
+query II
+MATCH (p:Person) WHERE p.id >= 10 AND p.id <= 11 RETURN p.id, p.age ORDER BY p.id
+----
+10	12
+11	13
+
+statement error
+FOR x IN [1] INSERT (x)-[:KNOWS]->(:Person {id: 99})
+----
+<REGEX>:.*GQL INSERT cannot reuse bound non-node variable 'x' as a node.*
+
+# The statement after NEXT modifies the graph with the previous statement's values.
+statement ok
+MATCH (p:Person) WHERE p.id <= 2 RETURN p.id AS i NEXT INSERT (:Person {id: i + 100})
+
+query I
+MATCH (p:Person) WHERE p.id > 100 RETURN p.id ORDER BY p.id
+----
+101
+102
+
+statement ok
+MATCH (p:Person) WHERE p.id = 2 RETURN p NEXT SET p.name = 'Bobby'
+
+statement ok
+MATCH (p:Person) WHERE p.id = 2 RETURN p NEXT INSERT (p)-[:KNOWS {since: 3}]->(:Person {id: 6})
+
+query TI
+MATCH (a)-[e:KNOWS]->(b) WHERE b.id = 6 RETURN a.name, e.since
+----
+Bobby	3
+
+statement ok
+MATCH (p:Person) WHERE p.id = 102 RETURN p NEXT DELETE p
+
+query I
+MATCH (p:Person) WHERE p.id > 100 RETURN p.id
+----
+101
+
+# An inline call's rows feed the modification after it.
+statement ok
+MATCH (p:Person) WHERE p.id = 1 CALL (p) { MATCH (p)-[:KNOWS]->(q) RETURN q } SET q.name = 'friend'
+
+query I
+MATCH (p:Person) WHERE p.name = 'friend' RETURN p.id ORDER BY p.id
+----
+5
+20
+21
+
+statement ok
+MATCH (p:Person) WHERE p.id = 3 CALL (p) { MATCH (p)-[k:KNOWS]->() RETURN k } SET k.since = 99
+
+query I
+MATCH (a)-[e:KNOWS]->() WHERE a.id = 3 RETURN e.since
+----
+99
+
+statement ok
+MATCH (p:Person) WHERE p.id = 4 CALL (p) { RETURN p.id + 100 AS n } INSERT (p)-[:KNOWS]->(:Person {id: n})
+
+query I
+MATCH (a)-[:KNOWS]->(b) WHERE a.id = 4 RETURN b.id
+----
+104
+
+# Several DELETE statements are one deletion.
+statement ok
+MATCH (a:Person), (b:Person) WHERE a.id = 20 AND b.id = 21 DETACH DELETE a DETACH DELETE b
+
+query I
+MATCH (p:Person) WHERE p.id = 20 OR p.id = 21 RETURN count(*) AS c
+----
+0

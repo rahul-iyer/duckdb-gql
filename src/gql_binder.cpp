@@ -1003,7 +1003,8 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 		return bound_predicate;
 	};
 
-	if (statement.clauses.empty()) {
+	// A data-modifying statement after NEXT may have no query clauses of its own.
+	if (statement.clauses.empty() && !statement.has_mutation) {
 		throw InternalException("GQL binder requires an ordered clause AST");
 	}
 	vector<bool> bound_patterns(statement.patterns.size(), false);
@@ -1325,7 +1326,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	}
 	// A query without MATCH reads no graph; it starts from one empty row.
 	const bool matchless = !current;
-	if (matchless && (statement.has_mutation || !statement.procedure_calls.empty())) {
+	if (matchless && !statement.procedure_calls.empty()) {
 		throw InternalException("GQL query has no MATCH pipeline");
 	}
 	if (!statement.procedure_calls.empty() && !saw_call_clause) {
@@ -1372,7 +1373,26 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 				}
 				auto existing =
 				    vertex.variable.IsEmpty() ? DConstants::INVALID_INDEX : FindBindingIndex(vertex.variable.value);
-				if (existing != DConstants::INVALID_INDEX) {
+				if (existing == DConstants::INVALID_INDEX && !vertex.variable.IsEmpty() &&
+				    for_variables.count(vertex.variable.value)) {
+					// A node from FOR or from the statement before NEXT is an existing endpoint.
+					GqlExpression reference;
+					reference.type = GqlExpressionType::VARIABLE_REFERENCE;
+					reference.variable = vertex.variable;
+					reference.source = vertex.source;
+					auto bound = BindExpression(reference);
+					if (bound->result_type.id != GqlTypeId::NODE) {
+						throw BinderException("GQL INSERT cannot reuse bound non-node variable '%s' as a node",
+						                      vertex.variable.value);
+					}
+					if (statement.insertion->edges.empty() || !vertex.labels.empty() || !vertex.properties.empty()) {
+						throw BinderException("GQL INSERT node variable '%s' is already bound", vertex.variable.value);
+					}
+					bound_vertex.existing = true;
+					bound_vertex.existing_id_column = "gql_insert_existing_vertex_" + std::to_string(vertex_index);
+					project->projections.push_back(
+					    {ExternalElementId(std::move(bound)), bound_vertex.existing_id_column, vertex.source});
+				} else if (existing != DConstants::INVALID_INDEX) {
 					auto &binding = bindings[existing];
 					if (binding.type.id != GqlTypeId::NODE) {
 						throw BinderException("GQL INSERT cannot reuse bound non-node "
@@ -1455,7 +1475,8 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			project->projections.push_back({std::move(row_marker), "gql_insert_row_marker", statement.source});
 		} else {
 			bool saw_null_delete_target = false;
-			auto append_mutation = [&](const GqlMutation &mutation, idx_t binding_index, GqlType binding_type) {
+			auto append_mutation = [&](const GqlMutation &mutation, idx_t binding_index, GqlType binding_type,
+			                           shared_ptr<GqlBoundExpression> target_expression = nullptr) {
 				auto mutation_index = bound_mutations.size();
 				GqlBoundMutation bound_mutation;
 				bound_mutation.type = mutation.type;
@@ -1465,10 +1486,12 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 				bound_mutation.detach = mutation.detach;
 				bound_mutation.source = mutation.source;
 
-				auto target_expression = make_shared_ptr<GqlBoundExpression>();
-				target_expression->expression_type = GqlExpressionType::VARIABLE_REFERENCE;
-				target_expression->binding_index = binding_index;
-				target_expression->result_type = {GqlTypeId::ELEMENT_ID, false};
+				if (!target_expression) {
+					target_expression = make_shared_ptr<GqlBoundExpression>();
+					target_expression->expression_type = GqlExpressionType::VARIABLE_REFERENCE;
+					target_expression->binding_index = binding_index;
+					target_expression->result_type = {GqlTypeId::ELEMENT_ID, false};
+				}
 				project->projections.push_back(
 				    {std::move(target_expression), "gql_target_id_" + std::to_string(mutation_index), mutation.source});
 				if (mutation.type == GqlMutationType::SET_PROPERTY) {
@@ -1490,7 +1513,32 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 				}
 				bound_mutations.push_back(std::move(bound_mutation));
 			};
+			// A node or edge from FOR or from the statement before NEXT is changed through its element ID.
+			auto incoming_target = [&](const GqlIdentifier &variable, GqlType &type,
+			                           shared_ptr<GqlBoundExpression> &target) {
+				if (!for_variables.count(variable.value) ||
+				    FindBindingIndex(variable.value) != DConstants::INVALID_INDEX) {
+					return false;
+				}
+				GqlExpression reference;
+				reference.type = GqlExpressionType::VARIABLE_REFERENCE;
+				reference.variable = variable;
+				reference.source = variable.source;
+				auto bound = BindExpression(reference);
+				if (bound->result_type.id != GqlTypeId::NODE && bound->result_type.id != GqlTypeId::EDGE) {
+					throw BinderException("GQL mutation target must be a node or edge");
+				}
+				type = bound->result_type;
+				target = ExternalElementId(std::move(bound));
+				return true;
+			};
 			auto append_delete_binding = [&](const GqlMutation &mutation, const GqlIdentifier &variable) {
+				GqlType incoming_type;
+				shared_ptr<GqlBoundExpression> incoming;
+				if (incoming_target(variable, incoming_type, incoming)) {
+					append_mutation(mutation, DConstants::INVALID_INDEX, incoming_type, std::move(incoming));
+					return;
+				}
 				auto symbol_index = ResolveIndex(variable);
 				auto &target = bindings[symbol_index];
 				if (target.type.id == GqlTypeId::PATH) {
@@ -1564,14 +1612,23 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 					append_delete_target(append_delete_target, mutation, *mutation.target);
 					continue;
 				}
-				auto symbol_index = ResolveIndex(mutation.variable);
-				auto &target = bindings[symbol_index];
-				if (target.type.id == GqlTypeId::PATH) {
-					throw BinderException("GQL path mutation targets are only valid in DELETE");
+				idx_t target_index = DConstants::INVALID_INDEX;
+				GqlType target_type;
+				shared_ptr<GqlBoundExpression> incoming;
+				if (!incoming_target(mutation.variable, target_type, incoming)) {
+					auto &target = bindings[ResolveIndex(mutation.variable)];
+					if (target.type.id == GqlTypeId::PATH) {
+						throw BinderException("GQL path mutation targets are only valid in DELETE");
+					}
+					if (target.type.id != GqlTypeId::NODE && target.type.id != GqlTypeId::EDGE) {
+						throw BinderException("GQL mutation target must be a node or edge");
+					}
+					target_index = target.index;
+					target_type = target.type;
 				}
-				if (target.type.id != GqlTypeId::NODE && target.type.id != GqlTypeId::EDGE) {
-					throw BinderException("GQL mutation target must be a node or edge");
-				}
+				auto append = [&](const GqlMutation &item) {
+					append_mutation(item, target_index, target_type, incoming ? CopyExpression(incoming) : nullptr);
+				};
 				if (mutation.type == GqlMutationType::SET_PROPERTIES ||
 				    (mutation.type == GqlMutationType::MERGE_PROPERTIES && mutation.value)) {
 					if (!mutation.value) {
@@ -1587,7 +1644,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 						clear.type = GqlMutationType::CLEAR_PROPERTIES;
 						clear.variable = mutation.variable;
 						clear.source = mutation.source;
-						append_mutation(clear, target.index, target.type);
+						append(clear);
 					}
 					for (idx_t field_index = 0; field_index < map.field_names.size(); field_index++) {
 						GqlMutation assignment;
@@ -1596,16 +1653,16 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 						assignment.name = map.field_names[field_index];
 						assignment.value = map.arguments[field_index];
 						assignment.source = map.arguments[field_index]->source;
-						append_mutation(assignment, target.index, target.type);
+						append(assignment);
 					}
 					if (mutation.type == GqlMutationType::MERGE_PROPERTIES && map.field_names.empty()) {
 						GqlMutation no_op = mutation;
 						no_op.value.reset();
-						append_mutation(no_op, target.index, target.type);
+						append(no_op);
 					}
 					continue;
 				}
-				append_mutation(mutation, target.index, target.type);
+				append(mutation);
 			}
 			if (bound_mutations.empty() && saw_null_delete_target) {
 				GqlBoundMutation null_mutation;
@@ -1719,9 +1776,6 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	}
 	shared_ptr<GqlForLowering> for_lowering;
 	if (!for_lists.empty() || !input_columns.empty() || matchless) {
-		if (statement.has_mutation) {
-			throw NotImplementedException("GQL FOR or NEXT with data modification is not implemented");
-		}
 		// The plan computes the per-match inputs; the FOR lowering unnests and projects.
 		for_lowering = make_shared_ptr<GqlForLowering>();
 		vector<GqlBoundProjection> inputs;

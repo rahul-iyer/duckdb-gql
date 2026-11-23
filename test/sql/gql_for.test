@@ -145,6 +145,6 @@ MATCH (p:Person) FOR x IN 5 RETURN x
 <REGEX>:.*GQL FOR requires a list.*
 
 statement error
-MATCH (p:Person) FOR x IN [1] SET p.age = x
+MATCH (p:Person) FOR x IN [1] SET x.age = 1
 ----
-<REGEX>:.*GQL.*
+<REGEX>:.*GQL mutation target must be a node or edge.*
