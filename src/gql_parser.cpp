@@ -294,7 +294,10 @@ static bool StartsWithGqlCommand(const string &query) {
 	       // SQL's USE names only a database; a GQL USE clause precedes the statement it focuses.
 	       (StartsWithGqlKeywords(query, {"USE"}) &&
 	        (ContainsUnquotedKeyword(query, "MATCH") || ContainsUnquotedKeyword(query, "INSERT"))) ||
-	       StartsWithGqlSelect(query) || StartsWithGqlKeywords(query, {"CREATE", "PROPERTY", "GRAPH"}) ||
+	       StartsWithGqlSelect(query) ||
+	       // Linear queries need not begin with MATCH; none of these words begins a SQL statement.
+	       StartsWithGqlKeywords(query, {"RETURN"}) || StartsWithGqlKeywords(query, {"FOR"}) ||
+	       StartsWithGqlKeywords(query, {"LET"}) || StartsWithGqlKeywords(query, {"CREATE", "PROPERTY", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"DROP", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"DROP", "PROPERTY", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"SESSION", "SET", "GRAPH"}) ||

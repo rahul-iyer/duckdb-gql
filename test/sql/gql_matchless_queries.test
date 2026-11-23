@@ -1,0 +1,104 @@
+# name: test/sql/gql_matchless_queries.test
+# description: ISO GQL linear queries that do not begin with MATCH
+# group: [gql]
+
+require duckgql
+
+# Without MATCH a query reads no graph and needs no session graph.
+query I
+RETURN 1 AS one
+----
+1
+
+query ITT
+RETURN 1 + 2 AS three, 'a' || 'b' AS ab, upper('x') AS u
+----
+3	ab	X
+
+query I
+RETURN count(*) AS c
+----
+1
+
+query II
+LET a = 1, b = a + 1 RETURN a, b
+----
+1	2
+
+query I
+FOR x IN [1, 2, 3] RETURN x ORDER BY x
+----
+1
+2
+3
+
+query TI
+FOR x IN ['a', 'b'] WITH ORDINALITY i RETURN x, i ORDER BY i DESC
+----
+b	2
+a	1
+
+query I
+FOR x IN [1, 2, 3] FILTER x > 1 RETURN sum(x) AS s
+----
+5
+
+query II
+FOR x IN [1, 2] FOR y IN [x, x + 10] RETURN x, y ORDER BY y
+----
+1	1
+2	2
+1	11
+2	12
+
+query I
+FOR x IN [1, 1, 2] RETURN DISTINCT x ORDER BY x
+----
+1
+2
+
+query I
+FOR x IN [1] FINISH
+----
+
+query I rowsort
+RETURN 1 AS a UNION RETURN 2 AS a
+----
+1
+2
+
+statement error
+RETURN p
+----
+<REGEX>:.*GQL binding variable 'p' is not defined.*
+
+statement error
+FOR x IN [1] MATCH (p) RETURN p
+----
+<REGEX>:.*MATCH after FOR.*
+
+# NEXT can lead into or out of a query without MATCH.
+statement ok
+CREATE GRAPH g { (Person :Person {id INT64 NOT NULL, name STRING}) }
+
+statement ok
+SESSION SET GRAPH g
+
+statement ok
+INSERT (:Person {id: 1, name: 'Ada'})
+
+query I
+MATCH (p:Person) RETURN p.id AS i NEXT RETURN i + 1 AS j
+----
+2
+
+query T
+FOR x IN [1, 2] RETURN x AS id NEXT MATCH (p:Person) WHERE p.id = id RETURN p.name
+----
+Ada
+
+# SQL is unaffected: no SQL statement begins with RETURN, FOR, or LET.
+query I
+SELECT 42
+----
+42

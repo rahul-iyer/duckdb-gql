@@ -1334,7 +1334,7 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 			finish = result_statement;
 		}
 	}
-	if (match_statements.empty() && return_statements.empty() && !has_mutation) {
+	if (match_statements.empty() && return_statements.empty() && !has_mutation && !finish) {
 		return false;
 	}
 	auto fail = [&]() {
@@ -1743,7 +1743,7 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 	idx_t active_optional_stage = 0;
 	for (auto &clause : match->clauses) {
 		if (clause.type == GqlQueryClauseType::FOR) {
-			if (!saw_match_clause || saw_call_clause) {
+			if (saw_call_clause) {
 				return fail();
 			}
 			saw_for_clause = true;
@@ -1761,8 +1761,7 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 			continue;
 		}
 		if (clause.type == GqlQueryClauseType::LET) {
-			if (!saw_match_clause || saw_call_clause || clause.let_count == 0 ||
-			    clause.let_begin > match->let_bindings.size() ||
+			if (saw_call_clause || clause.let_count == 0 || clause.let_begin > match->let_bindings.size() ||
 			    clause.let_count > match->let_bindings.size() - clause.let_begin) {
 				return fail();
 			}
@@ -1780,7 +1779,7 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 			active_optional_stage = 0;
 			continue;
 		}
-		if (clause.type != GqlQueryClauseType::FILTER || !saw_match_clause || saw_call_clause ||
+		if (clause.type != GqlQueryClauseType::FILTER || saw_call_clause ||
 		    clause.predicate_index >= match->predicates.size()) {
 			return fail();
 		}

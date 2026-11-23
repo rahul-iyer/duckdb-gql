@@ -16,6 +16,7 @@
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 
@@ -703,6 +704,16 @@ unique_ptr<SQLStatement> GqlLowerSelect(vector<GqlLogicalPlan> plans) {
 				throw InternalException("GQL alternatives have inconsistent FOR inputs");
 			}
 			plan.for_lowering.reset();
+		}
+		if (lowering->matchless) {
+			auto row = make_uniq<SelectNode>();
+			auto marker = ConstantExpression::FromValue(Value::INTEGER(1));
+			marker->SetAlias(Identifier("__gql_for_row"));
+			row->select_list.push_back(std::move(marker));
+			row->from_table = make_uniq<EmptyTableRef>();
+			auto statement = make_uniq<SelectStatement>();
+			statement->node = std::move(row);
+			return LowerForSelect(*lowering, std::move(statement));
 		}
 		return LowerForSelect(*lowering, GqlLowerSelect(std::move(plans)));
 	}

@@ -692,7 +692,8 @@ string GqlBinder::ProjectionName(const GqlProjection &projection, const GqlBound
 		return projection.alias.value;
 	}
 	if (projection.expression && projection.expression->type == GqlExpressionType::VARIABLE_REFERENCE &&
-	    for_variables.find(projection.expression->variable.value) != for_variables.end()) {
+	    (for_variables.find(projection.expression->variable.value) != for_variables.end() ||
+	     let_bindings.find(projection.expression->variable.value) != let_bindings.end())) {
 		return projection.expression->variable.value;
 	}
 	const GqlBinding *binding = nullptr;
@@ -1020,8 +1021,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			break;
 		}
 		case GqlQueryClauseType::FOR: {
-			if (!saw_match_clause || saw_return_clause || saw_call_clause ||
-			    clause.for_index >= statement.for_items.size()) {
+			if (saw_return_clause || saw_call_clause || clause.for_index >= statement.for_items.size()) {
 				throw InternalException("Invalid GQL FOR clause payload");
 			}
 			const auto &item = statement.for_items[clause.for_index];
@@ -1065,14 +1065,13 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			break;
 		}
 		case GqlQueryClauseType::FILTER: {
-			if (!saw_match_clause || saw_return_clause || saw_call_clause ||
-			    clause.predicate_index >= bound_predicate_indices.size() ||
+			if (saw_return_clause || saw_call_clause || clause.predicate_index >= bound_predicate_indices.size() ||
 			    bound_predicate_indices[clause.predicate_index]) {
 				throw InternalException("Invalid GQL FILTER clause payload");
 			}
 			auto predicate = bind_predicate(clause.predicate_index);
-			if (!for_lists.empty()) {
-				// A filter after FOR applies to the unnested rows.
+			if (!for_lists.empty() || !saw_match_clause) {
+				// A filter after FOR, or in a query without MATCH, applies to the lowered rows.
 				for_filters.push_back(std::move(predicate));
 				bound_predicate_indices[clause.predicate_index] = true;
 				break;
@@ -1095,7 +1094,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			break;
 		}
 		case GqlQueryClauseType::LET: {
-			if (!saw_match_clause || saw_return_clause || saw_call_clause || clause.let_count == 0 ||
+			if (saw_return_clause || saw_call_clause || clause.let_count == 0 ||
 			    clause.let_begin > statement.let_bindings.size() ||
 			    clause.let_count > statement.let_bindings.size() - clause.let_begin) {
 				throw InternalException("Invalid GQL LET clause payload");
@@ -1238,7 +1237,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			break;
 		}
 		case GqlQueryClauseType::RETURN:
-			if (!saw_match_clause || saw_return_clause) {
+			if (saw_return_clause) {
 				throw InternalException("Invalid GQL RETURN clause placement");
 			}
 			saw_return_clause = true;
@@ -1258,7 +1257,9 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	if (!statement.has_mutation && !saw_return_clause) {
 		throw InternalException("GQL query has no RETURN clause");
 	}
-	if (!current) {
+	// A query without MATCH reads no graph; it starts from one empty row.
+	const bool matchless = !current;
+	if (matchless && (statement.has_mutation || !statement.procedure_calls.empty())) {
 		throw InternalException("GQL query has no MATCH pipeline");
 	}
 	if (!statement.procedure_calls.empty() && !saw_call_clause) {
@@ -1651,7 +1652,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 		throw BinderException("GQL MATCH requires at least one projection");
 	}
 	shared_ptr<GqlForLowering> for_lowering;
-	if (!for_lists.empty() || !input_columns.empty()) {
+	if (!for_lists.empty() || !input_columns.empty() || matchless) {
 		if (statement.has_mutation) {
 			throw NotImplementedException("GQL FOR or NEXT with data modification is not implemented");
 		}
@@ -1659,18 +1660,22 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 		for_lowering = make_shared_ptr<GqlForLowering>();
 		vector<GqlBoundProjection> inputs;
 		vector<Value> input_programs;
+		// Without MATCH there are no per-match inputs: every expression is computed after unnesting.
+		auto extract = [&](const shared_ptr<GqlBoundExpression> &expression) {
+			auto copy = CopyExpression(expression);
+			return matchless ? copy : ExtractForInputs(copy, inputs, input_programs);
+		};
 		for (auto &list : for_lists) {
-			for_lowering->items.push_back({ExtractForInputs(CopyExpression(list), inputs, input_programs), "", ""});
+			for_lowering->items.push_back({extract(list), "", ""});
 		}
 		for (auto &filter : for_filters) {
-			for_lowering->filters.push_back(ExtractForInputs(CopyExpression(filter), inputs, input_programs));
+			for_lowering->filters.push_back(extract(filter));
 		}
 		for (auto &projection : project->projections) {
-			for_lowering->projections.push_back(
-			    {ExtractForInputs(CopyExpression(projection.expression), inputs, input_programs), projection.name,
-			     projection.source});
+			for_lowering->projections.push_back({extract(projection.expression), projection.name, projection.source});
 		}
-		if (inputs.empty()) {
+		for_lowering->matchless = matchless;
+		if (inputs.empty() && !matchless) {
 			// Each match still yields its own rows.
 			auto marker = make_shared_ptr<GqlBoundExpression>();
 			marker->expression_type = GqlExpressionType::LITERAL;
@@ -1708,6 +1713,14 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 		for_lowering->has_limit = project->has_limit;
 		for_lowering->offset = project->offset;
 		for_lowering->limit = project->limit;
+		if (matchless) {
+			auto marker = make_shared_ptr<GqlBoundExpression>();
+			marker->expression_type = GqlExpressionType::LITERAL;
+			marker->literal = {GqlLiteralType::INTEGER, "1"};
+			marker->result_type = {GqlTypeId::INTEGER, false};
+			inputs.push_back({std::move(marker), "__gql_for_row", statement.source});
+			current = make_shared_ptr<GqlLogicalUnit>();
+		}
 		project->projections = std::move(inputs);
 		project->visible_projection_count = project->projections.size();
 		project->order_by.clear();
@@ -1726,7 +1739,9 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	result.binding_count = next_binding_index;
 	result.mutations = std::move(bound_mutations);
 	result.insertion = std::move(bound_insertion);
-	GqlOptimize(result);
+	if (!matchless) {
+		GqlOptimize(result);
+	}
 	return result;
 }
 
