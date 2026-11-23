@@ -31,5 +31,6 @@ TableFunction GqlInsertIdsFunction();
 TableFunction GqlMatchInsertIdsFunction();
 TableFunction GqlMergeTargetFunction();
 TableFunction GqlMergeIdFunction();
+TableFunction GqlEdgeEndpointCheckFunction();
 
 } // namespace duckdb

@@ -1,0 +1,84 @@
+# name: test/sql/gql_typed_endpoints.test
+# description: ISO GQL typed graphs reject edges whose endpoints are not the node types their edge type names
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH g {
+    (Person :Person {id INT64 NOT NULL}),
+    (Employee :Person&Employee {id INT64 NOT NULL}),
+    (City :City {name STRING}),
+    (Person)-[:LIVES_IN]->(City),
+    (City)<-[:WORKS_IN]-(Employee),
+    (Person)~[:NEAR]~(City)
+}
+
+statement ok
+SESSION SET GRAPH g
+
+statement ok
+INSERT (:Person {id: 1})-[:LIVES_IN]->(:City {name: 'Oslo'})
+
+# A LEFT-declared edge type still runs from its source node type to its target.
+statement ok
+INSERT (:Employee&Person {id: 2})-[:WORKS_IN]->(:City {name: 'Rome'})
+
+statement error
+INSERT (:City {name: 'x'})-[:LIVES_IN]->(:Person {id: 3})
+----
+<REGEX>:.*GQL edge of type 'lives_in' joins nodes of types its graph type does not allow.*
+
+statement error
+INSERT (:City {name: 'x'})<-[:WORKS_IN]-(:Person {id: 3})
+----
+<REGEX>:.*GQL edge of type 'works_in' joins nodes.*
+
+statement error
+MATCH (p:Person), (c:City) WHERE p.id = 1 AND c.name = 'Oslo' INSERT (c)-[:LIVES_IN]->(p)
+----
+<REGEX>:.*GQL edge of type 'lives_in' joins nodes.*
+
+# A rejected command writes nothing.
+query I
+MATCH (n) RETURN count(*) AS c
+----
+4
+
+query I
+MATCH ()-[e]->() RETURN count(*) AS c
+----
+2
+
+# An undirected edge type allows its node types in either order.
+statement ok
+MATCH (p:Person), (c:City) WHERE p.id = 1 AND c.name = 'Oslo' INSERT (p)-[:NEAR]->(c), (c)-[:NEAR]->(p)
+
+statement error
+MATCH (a:City), (b:City) WHERE a.name = 'Oslo' AND b.name = 'Rome' INSERT (a)-[:NEAR]->(b)
+----
+<REGEX>:.*GQL edge of type 'near' joins nodes.*
+
+# Changing a node's labels changes its node type, which its edges must still allow.
+statement error
+MATCH (e:Employee) REMOVE e:Employee
+----
+<REGEX>:.*GQL edge of type 'works_in' joins nodes.*
+
+query I
+MATCH (e:Employee) RETURN e.id
+----
+2
+
+statement ok
+INSERT (:Employee&Person {id: 4})
+
+statement ok
+MATCH (e:Employee) WHERE e.id = 4 REMOVE e:Employee
+
+query I
+MATCH (p:Person) WHERE NOT p:Employee RETURN p.id ORDER BY p.id
+----
+1
+4
+

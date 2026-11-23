@@ -189,6 +189,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(GqlMatchInsertIdsFunction());
 	loader.RegisterFunction(GqlMergeTargetFunction());
 	loader.RegisterFunction(GqlMergeIdFunction());
+	loader.RegisterFunction(GqlEdgeEndpointCheckFunction());
 	loader.RegisterFunction(GqlMutationControlFunction());
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	config.AddExtensionOption("gql_optimizer", "Graph access planner: cost-based search (default) or legacy",

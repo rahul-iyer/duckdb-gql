@@ -591,11 +591,12 @@ static vector<string> TypedNodeLabels(const GraphSchemaElement &element) {
 	return {element.type_name};
 }
 
-static string TypedNodeCondition(const GraphSchemaElement &element) {
+static string TypedNodeCondition(const GraphSchemaElement &element,
+                                 const string &label_column = GqlQuoteIdentifier("__gql_label")) {
 	auto labels = TypedNodeLabels(element);
-	string result = "len(" + GqlQuoteIdentifier("__gql_label") + ") = " + to_string(labels.size());
+	string result = "len(" + label_column + ") = " + to_string(labels.size());
 	for (const auto &label : labels) {
-		result += " AND list_contains(" + GqlQuoteIdentifier("__gql_label") + ", " + GqlQuoteLiteral(label) + ")";
+		result += " AND list_contains(" + label_column + ", " + GqlQuoteLiteral(label) + ")";
 	}
 	return "(" + result + ")";
 }
@@ -1406,6 +1407,45 @@ static vector<GraphSchemaElement> LoadGraphTypeElements(Connection &connection, 
 		throw InvalidInputException("Graph type '%s' does not exist", graph_type_name);
 	}
 	return LoadSchemaElements(connection, true, graph_type_id);
+}
+
+bool GqlTypedEdgeEndpointCondition(ClientContext &context, uint64_t graph_id, const string &edge_type,
+                                   const string &source_labels, const string &target_labels, string &condition) {
+	Connection connection(*context.db);
+	auto typed =
+	    GqlQuery(connection, "SELECT is_typed FROM gql_internal.graph_schemas WHERE graph_id = " + to_string(graph_id));
+	if (typed->RowCount() == 0 || !typed->GetValue(0, 0).GetValue<bool>()) {
+		return false;
+	}
+	auto elements = LoadSchemaElements(connection, false, graph_id);
+	unordered_map<string, const GraphSchemaElement *> nodes;
+	for (const auto &element : elements) {
+		if (element.kind == "NODE") {
+			nodes.emplace(element.local_alias, &element);
+		}
+	}
+	vector<string> rules;
+	for (const auto &element : elements) {
+		if (element.kind != "EDGE") {
+			continue;
+		}
+		auto source = nodes.find(element.source_alias);
+		auto target = nodes.find(element.target_alias);
+		if (source == nodes.end() || target == nodes.end()) {
+			throw InternalException("Typed graph edge '%s' references an unknown node alias", element.type_name);
+		}
+		auto endpoints = TypedNodeCondition(*source->second, source_labels) + " AND " +
+		                 TypedNodeCondition(*target->second, target_labels);
+		// An undirected edge type allows its endpoints in either order.
+		if (element.direction == "ANY") {
+			endpoints = "(" + endpoints + ") OR (" + TypedNodeCondition(*source->second, target_labels) + " AND " +
+			            TypedNodeCondition(*target->second, source_labels) + ")";
+		}
+		rules.push_back("(" + edge_type + " = " + GqlQuoteLiteral(TypedEdgeLabel(element)) + " AND (" + endpoints +
+		                "))");
+	}
+	condition = rules.empty() ? "false" : StringUtil::Join(rules, " OR ");
+	return true;
 }
 
 //! Removes a graph, its storage, and all of its metadata. The caller owns the transaction.

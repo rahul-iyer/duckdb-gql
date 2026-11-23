@@ -44,6 +44,10 @@ string GqlResolveSchemaPath(const string &base, const string &reference);
 string GqlStatementSchema(ClientContext &context, const string &at_schema, bool has_at_schema);
 //! The catalog name of an object in a schema: bare in the home schema, else "/schema/path/name".
 string GqlCatalogObjectName(const string &schema, const string &name);
+//! Sets condition to SQL that holds when an edge's endpoints have the node types its edge type names, given SQL
+//! for the edge's type and its endpoints' label lists. Returns false for an open graph, whose edges may join any nodes.
+bool GqlTypedEdgeEndpointCondition(ClientContext &context, uint64_t graph_id, const string &edge_type,
+                                   const string &source_labels, const string &target_labels, string &condition);
 
 struct GqlClientState;
 

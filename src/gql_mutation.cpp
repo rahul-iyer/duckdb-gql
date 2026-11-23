@@ -508,6 +508,47 @@ static unique_ptr<SQLStatement> UpdateGraphVersionAlways() {
 	return std::move(update);
 }
 
+static Value ColumnNames(const vector<string> &columns) {
+	vector<Value> values;
+	for (const auto &column : columns) {
+		values.emplace_back(column);
+	}
+	return Value::LIST(LogicalType::VARCHAR, std::move(values));
+}
+
+//! Fails the command when an edge it inserted, or an edge at a node whose labels it changed, joins nodes of types
+//! the typed graph's edge type does not name. The table holds no rows and is dropped with the snapshot.
+static void CheckEdgeEndpoints(vector<unique_ptr<SQLStatement>> &statements, const string &snapshot_name,
+                               const vector<string> &edge_columns, const vector<string> &node_columns) {
+	if (edge_columns.empty() && node_columns.empty()) {
+		return;
+	}
+	auto check_name = snapshot_name + "_endpoints";
+	auto create = make_uniq<CreateStatement>();
+	auto info = make_uniq<CreateTableInfo>(QualifiedName(TEMP_CATALOG, DEFAULT_SCHEMA, Identifier(check_name)));
+	info->temporary = true;
+	auto select = make_uniq<SelectNode>();
+	select->from_table = FunctionTable("gql_edge_endpoint_check",
+	                                   {Value(snapshot_name), ColumnNames(edge_columns), ColumnNames(node_columns)},
+	                                   "gql_edge_endpoint_check");
+	vector<unique_ptr<ParsedExpression>> message;
+	message.push_back(Constant(Value("GQL edge of type '")));
+	message.push_back(Column("gql_edge_endpoint_check", "edge_type"));
+	message.push_back(Constant(Value("' joins nodes of types its graph type does not allow")));
+	vector<unique_ptr<ParsedExpression>> arguments;
+	arguments.push_back(make_uniq<FunctionExpression>("concat", std::move(message)));
+	select->select_list.push_back(make_uniq<FunctionExpression>("error", std::move(arguments)));
+	auto limit = make_uniq<LimitModifier>();
+	limit->limit = Constant(Value::UBIGINT(1));
+	select->modifiers.push_back(std::move(limit));
+	auto query = make_uniq<SelectStatement>();
+	query->node = std::move(select);
+	info->query = std::move(query);
+	create->info = std::move(info);
+	statements.push_back(std::move(create));
+	statements.push_back(DropSnapshot(check_name));
+}
+
 static const string &MappedProperty(const GqlElementTableBinding &table, const string &property) {
 	for (const auto &entry : table.property_columns) {
 		if (StringUtil::CIEquals(entry.first, property)) {
@@ -936,6 +977,68 @@ TableFunction GqlMergeIdFunction() {
 	return function;
 }
 
+static string QualifiedTableName(const GqlElementTableBinding &table) {
+	return GqlQuoteIdentifier(table.catalog_name) + "." + GqlQuoteIdentifier(table.schema_name) + "." +
+	       GqlQuoteIdentifier(table.table_name);
+}
+
+static vector<string> ReadColumnNames(const Value &value) {
+	vector<string> result;
+	for (const auto &entry : ListValue::GetChildren(value)) {
+		result.push_back(entry.GetValue<string>());
+	}
+	return result;
+}
+
+//! The edges of a typed graph that a mutation inserted or attached to relabeled nodes, and whose endpoints do not
+//! have the node types their edge type names. Arguments name a snapshot and its edge and node ID columns.
+static unique_ptr<TableRef> EdgeEndpointCheckBindReplace(ClientContext &context, TableFunctionBindInput &input) {
+	if (input.inputs.size() != 3 || input.inputs[0].IsNull() || input.inputs[1].IsNull() || input.inputs[2].IsNull()) {
+		throw BinderException("GQL edge endpoint check requires a snapshot and its edge and node columns");
+	}
+	auto graph = LoadSelectedGraph(context);
+	auto snapshot = "temp.main." + GqlQuoteIdentifier(input.inputs[0].GetValue<string>());
+	auto edge_key = "e." + GqlQuoteIdentifier(graph.edge.key_column);
+	auto edge_source = "e." + GqlQuoteIdentifier(graph.edge_source_column);
+	auto edge_target = "e." + GqlQuoteIdentifier(graph.edge_target_column);
+	vector<string> touched;
+	for (const auto &column : ReadColumnNames(input.inputs[1])) {
+		touched.push_back(edge_key + " IN (SELECT " + GqlQuoteIdentifier(column) + " FROM " + snapshot + ")");
+	}
+	for (const auto &column : ReadColumnNames(input.inputs[2])) {
+		auto ids = " IN (SELECT " + GqlQuoteIdentifier(column) + " FROM " + snapshot + ")";
+		touched.push_back(edge_source + ids);
+		touched.push_back(edge_target + ids);
+	}
+	string allowed;
+	string sql;
+	if (touched.empty() ||
+	    !GqlTypedEdgeEndpointCondition(context, graph.graph_id, "e." + GqlQuoteIdentifier(graph.edge.label_column),
+	                                   "s." + GqlQuoteIdentifier(graph.vertex.label_column),
+	                                   "t." + GqlQuoteIdentifier(graph.vertex.label_column), allowed)) {
+		sql = "SELECT NULL::VARCHAR AS edge_type WHERE false";
+	} else {
+		auto vertex_key = GqlQuoteIdentifier(graph.vertex.key_column);
+		sql = "SELECT e." + GqlQuoteIdentifier(graph.edge.label_column) + " AS edge_type FROM " +
+		      QualifiedTableName(graph.edge) + " e JOIN " + QualifiedTableName(graph.vertex) + " s ON s." + vertex_key +
+		      " = " + edge_source + " JOIN " + QualifiedTableName(graph.vertex) + " t ON t." + vertex_key + " = " +
+		      edge_target + " WHERE (" + StringUtil::Join(touched, " OR ") + ") AND NOT (" + allowed + ")";
+	}
+	auto parser = Parser::GetBuiltinParser();
+	parser.ParseQuery(sql);
+	auto statement = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
+	return make_uniq<SubqueryRef>(std::move(statement));
+}
+
+TableFunction GqlEdgeEndpointCheckFunction() {
+	TableFunction function(
+	    "gql_edge_endpoint_check",
+	    {LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR)},
+	    nullptr, nullptr);
+	function.bind_replace = EdgeEndpointCheckBindReplace;
+	return function;
+}
+
 static Value MergeLiteralValue(const GqlLiteral &literal) {
 	switch (literal.type) {
 	case GqlLiteralType::BOOLEAN:
@@ -1115,9 +1218,12 @@ vector<unique_ptr<SQLStatement>> GqlLowerInsert(const GqlInsertStatement &input)
 	for (idx_t index = 0; index < insert.vertices.size(); index++) {
 		statements.push_back(LowerInsertVertex(snapshot_name, index, insert.vertices[index]));
 	}
+	vector<string> edge_columns;
 	for (idx_t index = 0; index < insert.edges.size(); index++) {
 		statements.push_back(LowerInsertEdge(snapshot_name, index, insert.edges[index]));
+		edge_columns.push_back("edge_id_" + to_string(index));
 	}
+	CheckEdgeEndpoints(statements, snapshot_name, edge_columns, {});
 	statements.push_back(UpdateGraphVersionAlways());
 	statements.push_back(DropSnapshot(snapshot_name));
 	if (!insert.return_projections.empty()) {
@@ -1255,9 +1361,12 @@ vector<unique_ptr<SQLStatement>> GqlLowerMatchInsert(const vector<GqlLogicalPlan
 			statements.push_back(LowerMatchInsertVertex(ids_snapshot, vertex));
 		}
 	}
+	vector<string> edge_columns;
 	for (const auto &edge : insert.edges) {
 		statements.push_back(LowerMatchInsertEdge(ids_snapshot, insert, edge));
+		edge_columns.push_back("edge_id_" + to_string(edge.allocation_index));
 	}
+	CheckEdgeEndpoints(statements, ids_snapshot, edge_columns, {});
 	statements.push_back(UpdateGraphVersion(ids_snapshot));
 	statements.push_back(DropSnapshot(ids_snapshot));
 	statements.push_back(DropSnapshot(match_snapshot));
@@ -1395,6 +1504,15 @@ vector<unique_ptr<SQLStatement>> GqlLowerMutation(const vector<GqlLogicalPlan> &
 			}
 		}
 	}
+	vector<string> relabeled_nodes;
+	for (idx_t mutation_index = 0; mutation_index < plans[0].mutations.size(); mutation_index++) {
+		const auto &mutation = plans[0].mutations[mutation_index];
+		if ((mutation.type == GqlMutationType::SET_LABEL || mutation.type == GqlMutationType::REMOVE_LABEL) &&
+		    mutation.binding_type.id == GqlTypeId::NODE) {
+			relabeled_nodes.push_back(TargetColumn(mutation_index));
+		}
+	}
+	CheckEdgeEndpoints(statements, snapshot_name, {}, relabeled_nodes);
 	if (changes_graph) {
 		statements.push_back(UpdateGraphVersion(snapshot_name, plans[0].mutations.size()));
 	}
@@ -1403,7 +1521,6 @@ vector<unique_ptr<SQLStatement>> GqlLowerMutation(const vector<GqlLogicalPlan> &
 	statements.push_back(ResultStatement());
 	return statements;
 }
-
 
 //===--------------------------------------------------------------------===//
 // Writes to referenced graphs
@@ -1517,8 +1634,7 @@ static string ReferencedKeyProperty(const GqlReferencedSource &source) {
 			return entry.first;
 		}
 	}
-	throw BinderException("GQL writes require the key column of %s to be mapped as a property",
-	                      ReferencedName(source));
+	throw BinderException("GQL writes require the key column of %s to be mapped as a property", ReferencedName(source));
 }
 
 static const string &ReferencedPropertyColumn(const GqlReferencedSource &source, const string &property) {
@@ -1684,8 +1800,7 @@ static string ReferencedKeys(ReferencedWriter &writer, const string &matches, co
                              const GqlReferencedSource &source, const string &suffix, const string &value_column = "") {
 	auto keys = writer.Temporary(suffix);
 	writer.Add("CREATE TEMP TABLE " + keys + " AS SELECT DISTINCT gql_identity.gql_key, gql_identity.gql_rowid" +
-	           (value_column.empty() ? string()
-	                                 : ", gql_match." + GqlQuoteIdentifier(value_column) + " AS gql_value") +
+	           (value_column.empty() ? string() : ", gql_match." + GqlQuoteIdentifier(value_column) + " AS gql_value") +
 	           " FROM " + matches + " AS gql_match JOIN " + source.identity_sql + " AS gql_identity ON gql_match." +
 	           GqlQuoteIdentifier(id_column) + " = gql_identity.__gql_id");
 	return keys;
@@ -1743,8 +1858,7 @@ vector<unique_ptr<SQLStatement>> GqlLowerReferencedMutation(const GqlTableGraphB
 		const auto &sources = mutation.binding_type.id == GqlTypeId::EDGE ? writer.edges : writer.vertices;
 		for (idx_t table = 0; table < sources.size(); table++) {
 			keys[index].push_back(ReferencedKeys(
-			    writer, matches, TargetColumn(index), sources[table],
-			    "m" + to_string(index) + "_t" + to_string(table),
+			    writer, matches, TargetColumn(index), sources[table], "m" + to_string(index) + "_t" + to_string(table),
 			    mutation.type == GqlMutationType::SET_PROPERTY ? ValueColumn(index) : string()));
 		}
 	}
@@ -1874,8 +1988,8 @@ vector<unique_ptr<SQLStatement>> GqlLowerReferencedMatchInsert(const GqlTableGra
 		}
 	}
 	auto rows = writer.Temporary("rows");
-	writer.Add("CREATE TEMP TABLE " + rows + " AS " + select + " FROM temp.main." +
-	           GqlQuoteIdentifier(snapshot_name) + " AS gql_match" + joins);
+	writer.Add("CREATE TEMP TABLE " + rows + " AS " + select + " FROM temp.main." + GqlQuoteIdentifier(snapshot_name) +
+	           " AS gql_match" + joins);
 	auto rows_from = rows + " AS gql_rows";
 	vector<string> inserts;
 	auto add_insert = [&](const GqlReferencedSource &source, vector<string> columns, vector<string> values,
@@ -1900,11 +2014,11 @@ vector<unique_ptr<SQLStatement>> GqlLowerReferencedMatchInsert(const GqlTableGra
 			writer.Reject(rows_from + (where.empty() ? " WHERE " : filter + " AND ") + key + " IS NULL",
 			              "GQL INSERT into " + ReferencedName(source) + " requires property '" +
 			                  ReferencedKeyProperty(source) + "'");
-			writer.Reject(
-			    "(SELECT " + key + " AS gql_key FROM " + rows_from + filter + ") AS gql_new WHERE gql_new.gql_key IN " +
-			        "(SELECT " + key_column + " FROM " + ReferencedTable(source) + ") OR (SELECT count(*) FROM " +
-			        rows_from + filter + (where.empty() ? " WHERE " : " AND ") + key + " = gql_new.gql_key) > 1",
-			    "GQL INSERT key already exists in " + ReferencedName(source));
+			writer.Reject("(SELECT " + key + " AS gql_key FROM " + rows_from + filter +
+			                  ") AS gql_new WHERE gql_new.gql_key IN " + "(SELECT " + key_column + " FROM " +
+			                  ReferencedTable(source) + ") OR (SELECT count(*) FROM " + rows_from + filter +
+			                  (where.empty() ? " WHERE " : " AND ") + key + " = gql_new.gql_key) > 1",
+			              "GQL INSERT key already exists in " + ReferencedName(source));
 		}
 		inserts.push_back("INSERT INTO " + ReferencedTable(source) + " (" + StringUtil::Join(columns, ", ") +
 		                  ") SELECT " + StringUtil::Join(values, ", ") + " FROM " + rows_from + filter);
@@ -1951,7 +2065,8 @@ vector<unique_ptr<SQLStatement>> GqlLowerReferencedMatchInsert(const GqlTableGra
 			add_insert(table, {GqlQuoteIdentifier(table.source_column), GqlQuoteIdentifier(table.target_column)},
 			           {source_key->second, target_key->second}, edge.properties, where);
 		}
-		writer.Reject(rows_from + (covered.empty() ? string() : " WHERE NOT (" + StringUtil::Join(covered, " OR ") + ")"),
+		writer.Reject(rows_from +
+		                  (covered.empty() ? string() : " WHERE NOT (" + StringUtil::Join(covered, " OR ") + ")"),
 		              "No edge table of the referenced graph has type " + type + " between these nodes");
 	}
 	for (const auto &sql : inserts) {
