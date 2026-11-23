@@ -765,6 +765,8 @@ unique_ptr<SQLStatement> GqlLowerSelect(vector<GqlLogicalPlan> plans) {
 		project.limit = 0;
 		project.has_offset = false;
 		project.offset = 0;
+		// ORDER BY may read hidden projections above the union, so every alternative returns them.
+		project.visible_projection_count = project.projections.size();
 		if (has_aggregate) {
 			vector<GqlBoundProjection> inputs;
 			vector<Value> input_programs;
@@ -866,7 +868,7 @@ unique_ptr<SQLStatement> GqlLowerSelect(vector<GqlLogicalPlan> plans) {
 		}
 		root->modifiers.push_back(std::move(result_limit));
 	}
-	if (has_aggregate && visible_count < original_projections.size()) {
+	if (visible_count < original_projections.size()) {
 		auto result_statement = make_uniq<SelectStatement>();
 		result_statement->node = std::move(root);
 		auto source = make_uniq<SubqueryRef>(std::move(result_statement), "__gql_aggregate_result");

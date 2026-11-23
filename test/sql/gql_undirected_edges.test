@@ -171,3 +171,15 @@ MATCH (x)-[e]-(y) RETURN x.id, y.id ORDER BY x.id
 ----
 1	2
 2	1
+
+# ORDER BY may read a column the query does not return, across the alternatives -[ ]- binds.
+query I
+MATCH (x)-[e]-(y) RETURN x.id ORDER BY y.id
+----
+2
+1
+
+query I
+MATCH (x)-[e]-(y) RETURN DISTINCT x.id ORDER BY x.id DESC LIMIT 1
+----
+2
