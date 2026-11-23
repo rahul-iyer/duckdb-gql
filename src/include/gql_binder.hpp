@@ -31,6 +31,8 @@ private:
 	shared_ptr<GqlBoundExpression> BindExpression(const GqlExpression &expression);
 	//! Binds IS DIRECTED, IS SOURCE OF, IS DESTINATION OF, ALL_DIFFERENT, and SAME, or returns null.
 	shared_ptr<GqlBoundExpression> BindElementPredicate(const GqlExpression &expression);
+	//! Binds value IS TYPED type.
+	shared_ptr<GqlBoundExpression> BindTypePredicate(const GqlExpression &expression);
 	const GqlExpression &ResolveValueExpression(const GqlExpression &expression) const;
 	void ValidateLetExpression(const GqlExpression &expression);
 	GqlBinding &Resolve(const GqlIdentifier &identifier);

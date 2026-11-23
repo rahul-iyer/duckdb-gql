@@ -24,6 +24,11 @@ public:
 
 private:
 	vector<string> parameter_names;
+	//! The bodies of EXISTS predicates transformed but not yet added to their query as inline calls.
+	vector<shared_ptr<GqlStatement>> pending_exists;
+	idx_t exists_count = 0;
+	//! Whether an EXISTS predicate appeared where it cannot become an inline call.
+	bool misplaced_exists = false;
 	std::any visitCreateGraphStatement(GQLParser::CreateGraphStatementContext *context) override;
 	std::any visitDropGraphStatement(GQLParser::DropGraphStatementContext *context) override;
 	std::any visitSessionSetGraphClause(GQLParser::SessionSetGraphClauseContext *context) override;
@@ -91,6 +96,8 @@ private:
 	bool TransformLiteral(GQLParser::ValueExpressionContext &context, GqlLiteral &result);
 
 	void Unsupported(antlr4::ParserRuleContext &context, const string &feature);
+	//! Transforms EXISTS { ... } into a test of a hidden count that an inline call adds to the query.
+	bool TransformExists(GQLParser::ExistsPredicateContext &context, shared_ptr<GqlExpression> &result);
 	static bool IsRegularIdentifier(const string &value);
 	static string UnquoteString(const string &text);
 	static GqlIdentifier TransformIdentifier(antlr4::ParserRuleContext &context);

@@ -1,6 +1,7 @@
 #include "gql_binder.hpp"
 
 #include "gql_algorithms.hpp"
+#include "gql_catalog.hpp"
 #include "gql_optimizer.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -601,6 +602,10 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			result->result_type = {GqlTypeId::STRING, result->arguments[0]->result_type.nullable};
 			return result;
 		}
+		if (name == "typeof") {
+			result->result_type = {GqlTypeId::STRING, false};
+			return result;
+		}
 		if (name == "char_length" || name == "length") {
 			if (result->arguments[0]->result_type.id != GqlTypeId::STRING &&
 			    result->arguments[0]->result_type.id != GqlTypeId::PROPERTY_VALUE) {
@@ -764,8 +769,72 @@ static shared_ptr<GqlExpression> ElementPredicateBinary(GqlBinaryOperator operat
 	return result;
 }
 
+//! The DuckDB type names a scalar of a GQL type has, and for small integer types the range of its values.
+struct GqlScalarTypeTest {
+	vector<string> type_names;
+	//! A prefix or suffix of the DuckDB type name instead, as DECIMAL(p,s) or INTEGER[].
+	string prefix;
+	string suffix;
+	bool has_range = false;
+	int64_t minimum = 0;
+	int64_t maximum = 0;
+};
+
+static bool ScalarTypeTest(const string &type, GqlScalarTypeTest &test) {
+	static const vector<string> INTEGERS {"TINYINT",  "SMALLINT",  "INTEGER",  "BIGINT",  "HUGEINT",
+	                                      "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT"};
+	static const unordered_map<string, pair<int64_t, int64_t>> RANGES {
+	    {"TINYINT", {-128, 127}},
+	    {"SMALLINT", {-32768, 32767}},
+	    {"INTEGER", {-2147483648LL, 2147483647}},
+	    {"UTINYINT", {0, 255}},
+	    {"USMALLINT", {0, 65535}},
+	    {"UINTEGER", {0, 4294967295LL}},
+	    {"UBIGINT", {0, NumericLimits<int64_t>::Maximum()}},
+	    {"UHUGEINT", {0, NumericLimits<int64_t>::Maximum()}}};
+	if (type == "LIST" || type == "ARRAY") {
+		test.suffix = "[]";
+		return true;
+	}
+	if (type == "RECORD") {
+		test.prefix = "STRUCT";
+		return true;
+	}
+	if (type == "DURATION") {
+		test.type_names = {"INTERVAL"};
+		return true;
+	}
+	string duck_type;
+	try {
+		duck_type = GqlTypedPropertyDuckType(type);
+	} catch (std::exception &) {
+		return false;
+	}
+	if (StringUtil::StartsWith(duck_type, "DECIMAL")) {
+		test.prefix = "DECIMAL";
+	} else if (duck_type == "FLOAT" || duck_type == "DOUBLE") {
+		// Approximate numeric types match any approximate numeric value.
+		test.type_names = {"FLOAT", "DOUBLE"};
+	} else if (std::find(INTEGERS.begin(), INTEGERS.end(), duck_type) != INTEGERS.end()) {
+		// An exact numeric value is of an integer type when the type holds it.
+		test.type_names = INTEGERS;
+		auto range = RANGES.find(duck_type);
+		if (range != RANGES.end()) {
+			test.has_range = true;
+			test.minimum = range->second.first;
+			test.maximum = range->second.second;
+		}
+	} else {
+		test.type_names = {duck_type};
+	}
+	return true;
+}
+
 shared_ptr<GqlBoundExpression> GqlBinder::BindElementPredicate(const GqlExpression &expression) {
 	auto name = StringUtil::Lower(expression.function_name);
+	if (name == "__gql_is_typed") {
+		return BindTypePredicate(expression);
+	}
 	if (name != "__gql_is_directed" && name != "__gql_is_source" && name != "__gql_is_destination" &&
 	    name != "__gql_all_different" && name != "__gql_same") {
 		return nullptr;
@@ -902,6 +971,104 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindElementPredicate(const GqlExpressi
 		}
 	}
 	return BindExpression(*unknown_if_null(std::move(result)));
+}
+
+shared_ptr<GqlBoundExpression> GqlBinder::BindTypePredicate(const GqlExpression &expression) {
+	const auto &operand = expression.arguments[0];
+	const auto type = expression.arguments[1]->literal.value;
+	const bool not_null = expression.arguments[2]->literal.value == "true";
+	auto value = BindExpression(*operand);
+	const auto kind = value->result_type.id;
+	const bool element = kind == GqlTypeId::NODE || kind == GqlTypeId::EDGE || kind == GqlTypeId::PATH;
+	auto literal = [&](bool truth) {
+		auto result = ElementPredicateNode(GqlExpressionType::LITERAL, expression.source);
+		result->literal = {GqlLiteralType::BOOLEAN, truth ? "true" : "false"};
+		return result;
+	};
+	auto text = [&](const string &value_text) {
+		auto result = ElementPredicateNode(GqlExpressionType::LITERAL, expression.source);
+		result->literal = {GqlLiteralType::STRING, value_text};
+		return result;
+	};
+	auto call = [&](const string &function, vector<shared_ptr<GqlExpression>> arguments) {
+		auto result = ElementPredicateNode(GqlExpressionType::FUNCTION, expression.source);
+		result->function_name = function;
+		result->arguments = std::move(arguments);
+		return result;
+	};
+	auto integer = [&](int64_t number) {
+		auto result = ElementPredicateNode(GqlExpressionType::LITERAL, expression.source);
+		result->literal = {GqlLiteralType::INTEGER, std::to_string(number)};
+		if (number < 0) {
+			result->literal.value = std::to_string(-number);
+			auto negative = ElementPredicateNode(GqlExpressionType::UNARY, expression.source);
+			negative->unary_operator = GqlUnaryOperator::MINUS;
+			negative->left = std::move(result);
+			return negative;
+		}
+		return result;
+	};
+	shared_ptr<GqlExpression> matches;
+	if (type == "ANY" || type == "ANYVALUE") {
+		matches = literal(true);
+	} else if (type == "NODE" || type == "ANYNODE" || type == "VERTEX" || type == "ANYVERTEX") {
+		matches = literal(kind == GqlTypeId::NODE);
+	} else if (type == "EDGE" || type == "ANYEDGE" || type == "RELATIONSHIP" || type == "ANYRELATIONSHIP") {
+		matches = literal(kind == GqlTypeId::EDGE);
+	} else if (type == "PATH") {
+		matches = literal(kind == GqlTypeId::PATH);
+	} else {
+		GqlScalarTypeTest test;
+		if (!ScalarTypeTest(type, test)) {
+			throw NotImplementedException("GQL IS TYPED with value type %s", type);
+		}
+		if (element) {
+			matches = literal(false);
+		} else if (type == "PROPERTYVALUE" || type == "ANYPROPERTYVALUE") {
+			matches = literal(true);
+		} else {
+			auto type_name = call("typeof", {operand});
+			if (!test.prefix.empty()) {
+				matches = ElementPredicateBinary(
+				    GqlBinaryOperator::EQUAL,
+				    call("left", {type_name, integer(static_cast<int64_t>(test.prefix.size()))}), text(test.prefix));
+			} else if (!test.suffix.empty()) {
+				matches = ElementPredicateBinary(
+				    GqlBinaryOperator::EQUAL,
+				    call("right", {type_name, integer(static_cast<int64_t>(test.suffix.size()))}), text(test.suffix));
+			} else {
+				for (const auto &name : test.type_names) {
+					auto equal = ElementPredicateBinary(GqlBinaryOperator::EQUAL, type_name, text(name));
+					matches = matches
+					              ? ElementPredicateBinary(GqlBinaryOperator::OR, std::move(matches), std::move(equal))
+					              : std::move(equal);
+				}
+			}
+			// The range is read only for integer values, so other values are never compared with numbers.
+			if (test.has_range &&
+			    (kind == GqlTypeId::INTEGER || kind == GqlTypeId::PROPERTY_VALUE || kind == GqlTypeId::UNKNOWN)) {
+				auto in_range = ElementPredicateBinary(
+				    GqlBinaryOperator::AND,
+				    ElementPredicateBinary(GqlBinaryOperator::GREATER_THAN_OR_EQUAL, operand, integer(test.minimum)),
+				    ElementPredicateBinary(GqlBinaryOperator::LESS_THAN_OR_EQUAL, operand, integer(test.maximum)));
+				matches = call("__gql_case", {std::move(matches), std::move(in_range), literal(false)});
+			}
+		}
+	}
+	// The null value belongs to every type unless it is NOT NULL.
+	shared_ptr<GqlExpression> is_null;
+	if (kind == GqlTypeId::PATH) {
+		is_null = literal(false);
+	} else {
+		is_null = ElementPredicateNode(GqlExpressionType::IS_NULL, expression.source);
+		if (element) {
+			is_null->left = ElementPredicateNode(GqlExpressionType::ELEMENT_ID, expression.source);
+			is_null->left->left = operand;
+		} else {
+			is_null->left = operand;
+		}
+	}
+	return BindExpression(*call("__gql_case", {std::move(is_null), literal(!not_null), std::move(matches)}));
 }
 
 string GqlBinder::ProjectionName(const GqlProjection &projection, const GqlBoundExpression &expression) const {
@@ -2092,11 +2259,19 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	} else {
 		if (statement.return_all) {
 			unordered_set<string> visible_names;
+			// Hidden variables pass on to the query after an inline call but are not the user's to see.
+			auto visible = [&](const string &name) {
+				return statement.return_hidden || !StringUtil::StartsWith(name, "__gql_");
+			};
 			for (const auto &entry : let_bindings) {
-				visible_names.insert(entry.first);
+				if (visible(entry.first)) {
+					visible_names.insert(entry.first);
+				}
 			}
 			for (const auto &entry : for_variables) {
-				visible_names.insert(entry.first);
+				if (visible(entry.first)) {
+					visible_names.insert(entry.first);
+				}
 			}
 			auto scope_index = current_scope;
 			while (scope_index != DConstants::INVALID_INDEX) {
@@ -2104,7 +2279,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 					throw InternalException("GQL binder scope parent is invalid");
 				}
 				for (const auto &entry : scopes[scope_index].bindings) {
-					if (!StringUtil::StartsWith(entry.first, "__gql_")) {
+					if (visible(entry.first)) {
 						visible_names.insert(entry.first);
 					}
 				}

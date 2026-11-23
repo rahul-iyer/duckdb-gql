@@ -1,5 +1,7 @@
 #include "gql_transformer.hpp"
 
+#include "GQLLexer.h"
+
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 
@@ -75,14 +77,15 @@ static bool TransformNonNegativeInteger(GQLParser::NonNegativeIntegerSpecificati
 }
 
 //! Collects contexts of one type under tree, in source order. An inline procedure call's
-//! body is a statement of its own, so the search does not enter one below tree.
+//! body is a statement of its own, so the search does not enter one below tree. Neither is an EXISTS body.
 template <class TARGET>
 static void CollectContexts(antlr4::tree::ParseTree *tree, vector<TARGET *> &result) {
 	if (auto context = dynamic_cast<TARGET *>(tree)) {
 		result.push_back(context);
 	}
 	for (auto child : tree->children) {
-		if (!dynamic_cast<GQLParser::InlineProcedureCallContext *>(child)) {
+		if (!dynamic_cast<GQLParser::InlineProcedureCallContext *>(child) &&
+		    !dynamic_cast<GQLParser::ExistsPredicateContext *>(child)) {
 			CollectContexts(child, result);
 		}
 	}
@@ -222,6 +225,7 @@ static shared_ptr<GqlStatement> SplitInlineCalls(shared_ptr<GqlMatchStatement> q
 		prefix->previous_yield = query->previous_yield;
 		prefix->input_call = query->input_call;
 		prefix->return_all = true;
+		prefix->return_hidden = true;
 		GqlQueryClause return_clause;
 		return_clause.type = GqlQueryClauseType::RETURN;
 		return_clause.source = query->clauses[call].source;
@@ -237,6 +241,7 @@ static shared_ptr<GqlStatement> SplitInlineCalls(shared_ptr<GqlMatchStatement> q
 	suffix->order_by = query->order_by;
 	suffix->group_by_variables = query->group_by_variables;
 	suffix->return_all = query->return_all;
+	suffix->return_hidden = query->return_hidden;
 	suffix->distinct = query->distinct;
 	suffix->has_offset = query->has_offset;
 	suffix->has_limit = query->has_limit;
@@ -252,6 +257,10 @@ static shared_ptr<GqlStatement> SplitInlineCalls(shared_ptr<GqlMatchStatement> q
 
 shared_ptr<GqlStatement> GqlTransformer::Transform(GQLParser::GqlProgramContext &root) {
 	auto result = TransformStatement(root);
+	if (misplaced_exists && result && result->type != GqlStatementType::UNSUPPORTED) {
+		Unsupported(root, "EXISTS outside WHERE, FILTER, and RETURN");
+		return statement;
+	}
 	if (!result || result->type == GqlStatementType::UNSUPPORTED) {
 		return result;
 	}
@@ -1557,6 +1566,18 @@ bool GqlTransformer::TransformComposite(GQLParser::CompositeQueryExpressionConte
 }
 
 bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
+	// The EXISTS predicates of this query become its inline calls; a query nested in it keeps its own.
+	struct ExistsScope {
+		GqlTransformer &transformer;
+		vector<shared_ptr<GqlStatement>> outer;
+		~ExistsScope() {
+			if (!transformer.pending_exists.empty()) {
+				transformer.misplaced_exists = true;
+			}
+			transformer.pending_exists = std::move(outer);
+		}
+	} exists_scope {*this, std::move(pending_exists)};
+	pending_exists.clear();
 	vector<GQLParser::MatchStatementContext *> match_statements;
 	vector<GQLParser::LetStatementContext *> let_statements;
 	vector<GQLParser::FilterStatementContext *> filter_statements;
@@ -1621,6 +1642,21 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 	}
 
 	auto match = make_shared_ptr<GqlMatchStatement>(SourceRange(root));
+	// Each EXISTS body runs as an inline call just before the clause that tests its count.
+	auto add_exists_calls = [&](idx_t first, const GqlSourceRange &source) {
+		for (idx_t index = first; index < pending_exists.size(); index++) {
+			GqlInlineCall call;
+			call.body = pending_exists[index];
+			call.source = source;
+			GqlQueryClause clause;
+			clause.type = GqlQueryClauseType::INLINE_CALL;
+			clause.source = source;
+			clause.inline_call_index = match->inline_calls.size();
+			match->inline_calls.push_back(std::move(call));
+			match->clauses.push_back(std::move(clause));
+		}
+		pending_exists.resize(first);
+	};
 	auto append_match = [&](GQLParser::SimpleMatchStatementContext &simple_match, bool optional, idx_t optional_stage,
 	                        GqlQueryClause &clause) {
 		auto binding_table = simple_match.graphPatternBindingTable();
@@ -1813,11 +1849,28 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 
 		if (auto where = graph_pattern->graphPatternWhereClause()) {
 			shared_ptr<GqlExpression> predicate;
+			auto first_exists = pending_exists.size();
 			if (!TransformSearchCondition(*where->searchCondition(), predicate)) {
 				return false;
 			}
-			clause.predicate_indices.push_back(match->predicates.size());
+			if (pending_exists.size() == first_exists) {
+				clause.predicate_indices.push_back(match->predicates.size());
+				match->predicates.push_back(std::move(predicate));
+				return true;
+			}
+			// The counts EXISTS tests exist only after the match, so the condition becomes a FILTER after it.
+			if (optional) {
+				Unsupported(*where, "EXISTS in an OPTIONAL MATCH WHERE clause");
+				return false;
+			}
+			auto source = SourceRange(*where);
+			add_exists_calls(first_exists, source);
+			GqlQueryClause filter;
+			filter.type = GqlQueryClauseType::FILTER;
+			filter.source = source;
+			filter.predicate_index = match->predicates.size();
 			match->predicates.push_back(std::move(predicate));
+			match->clauses.push_back(std::move(filter));
 		}
 		return true;
 	};
@@ -1859,9 +1912,11 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 			condition = filter->whereClause()->searchCondition();
 		}
 		shared_ptr<GqlExpression> predicate;
+		auto first_exists = pending_exists.size();
 		if (!condition || !TransformSearchCondition(*condition, predicate)) {
 			return fail();
 		}
+		add_exists_calls(first_exists, SourceRange(*filter));
 		GqlQueryClause clause;
 		clause.type = GqlQueryClauseType::FILTER;
 		clause.source = SourceRange(*filter);
@@ -2196,6 +2251,7 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 	if (body->setQuantifier()) {
 		match->distinct = body->setQuantifier()->DISTINCT() != nullptr;
 	}
+	auto first_return_exists = pending_exists.size();
 	if (body->ASTERISK()) {
 		match->return_all = true;
 	} else {
@@ -2214,6 +2270,7 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 	if (!match->return_all && match->projections.empty()) {
 		return fail();
 	}
+	add_exists_calls(first_return_exists, SourceRange(*return_statements[0]));
 	if (auto group_by = body->groupByClause()) {
 		auto elements = group_by->groupingElementList();
 		if (!elements) {
@@ -2723,6 +2780,37 @@ bool GqlTransformer::TransformExpression(GQLParser::ValueExpressionContext &cont
 		return transform_binary(*children[0], *children[1],
 		                        disjunction->OR() ? GqlBinaryOperator::OR : GqlBinaryOperator::XOR);
 	}
+	if (auto normalized = dynamic_cast<GQLParser::NormalizedPredicateExprAltContext *>(&context)) {
+		// A string is normalized when normalizing it leaves it unchanged; only NFC, the default, is available.
+		auto part = normalized->normalizedPredicatePart2();
+		if (part->normalForm() && !part->normalForm()->NFC()) {
+			Unsupported(*part->normalForm(), "normal forms other than NFC");
+			return false;
+		}
+		shared_ptr<GqlExpression> operand;
+		if (!TransformExpression(*normalized->valueExpression(), operand)) {
+			return false;
+		}
+		auto normal = make_shared_ptr<GqlExpression>();
+		normal->type = GqlExpressionType::FUNCTION;
+		normal->function_name = "nfc_normalize";
+		normal->source = expression->source;
+		normal->arguments.push_back(operand);
+		expression->type = GqlExpressionType::BINARY;
+		expression->binary_operator = GqlBinaryOperator::EQUAL;
+		expression->left = std::move(normal);
+		expression->right = std::move(operand);
+		if (!part->NOT()) {
+			result = std::move(expression);
+			return true;
+		}
+		result = make_shared_ptr<GqlExpression>();
+		result->type = GqlExpressionType::UNARY;
+		result->unary_operator = GqlUnaryOperator::NOT;
+		result->source = expression->source;
+		result->left = std::move(expression);
+		return true;
+	}
 	if (auto predicate_expression = dynamic_cast<GQLParser::PredicateExprAltContext *>(&context)) {
 		auto predicate = predicate_expression->predicate();
 		if (!predicate) {
@@ -2806,6 +2894,44 @@ bool GqlTransformer::TransformExpression(GQLParser::ValueExpressionContext &cont
 			expression->negated = true;
 			expression->left = std::move(property);
 			result = std::move(expression);
+			return true;
+		}
+		if (auto exists = predicate->existsPredicate()) {
+			return TransformExists(*exists, result);
+		}
+		if (auto value_type = predicate->valueTypePredicate()) {
+			auto part = value_type->valueTypePredicatePart2();
+			shared_ptr<GqlExpression> operand;
+			if (!part || !part->valueType() ||
+			    !TransformExpressionPrimary(*value_type->valueExpressionPrimary(), operand)) {
+				return false;
+			}
+			// The type's tokens without spaces, as in INT64NOTNULL; the binder reads the type from it.
+			auto type = StringUtil::Upper(part->valueType()->getText());
+			bool not_null = StringUtil::EndsWith(type, "NOTNULL");
+			if (not_null) {
+				type = type.substr(0, type.size() - 7);
+			}
+			expression->type = GqlExpressionType::FUNCTION;
+			expression->function_name = "__gql_is_typed";
+			expression->arguments.push_back(std::move(operand));
+			for (auto literal : {GqlLiteral {GqlLiteralType::STRING, type},
+			                     GqlLiteral {GqlLiteralType::BOOLEAN, not_null ? "true" : "false"}}) {
+				auto argument = make_shared_ptr<GqlExpression>();
+				argument->type = GqlExpressionType::LITERAL;
+				argument->literal = std::move(literal);
+				argument->source = expression->source;
+				expression->arguments.push_back(std::move(argument));
+			}
+			if (!part->NOT()) {
+				result = std::move(expression);
+				return true;
+			}
+			result = make_shared_ptr<GqlExpression>();
+			result->type = GqlExpressionType::UNARY;
+			result->unary_operator = GqlUnaryOperator::NOT;
+			result->source = expression->source;
+			result->left = std::move(expression);
 			return true;
 		}
 		if (auto labeled = predicate->labeledPredicate()) {
@@ -3518,6 +3644,68 @@ bool GqlTransformer::TransformChainedLabels(antlr4::ParserRuleContext &first_lab
 			return false;
 		}
 	}
+	return true;
+}
+
+bool GqlTransformer::TransformExists(GQLParser::ExistsPredicateContext &context, shared_ptr<GqlExpression> &result) {
+	auto text = [&](antlr4::ParserRuleContext &part) {
+		auto begin = part.getStart()->getStartIndex();
+		auto end = part.getStop()->getStopIndex();
+		return query.substr(begin, end - begin + 1);
+	};
+	// The body counts its matches for each row of the query; the predicate holds when there are any.
+	string body_text;
+	if (auto pattern = context.graphPattern()) {
+		body_text = "MATCH " + text(*pattern);
+	} else if (auto block = context.matchStatementBlock()) {
+		body_text = text(*block);
+	} else {
+		Unsupported(context, "EXISTS with a nested query specification");
+		return false;
+	}
+	auto name = "__gql_exists_" + std::to_string(exists_count++);
+	body_text += " RETURN count(*) AS " + name;
+	antlr4::ANTLRInputStream input(body_text);
+	GQLLexer lexer(&input);
+	antlr4::CommonTokenStream tokens(&lexer);
+	GQLParser parser(&tokens);
+	lexer.removeErrorListeners();
+	parser.removeErrorListeners();
+	auto tree = parser.gqlProgram();
+	if (lexer.getNumberOfSyntaxErrors() > 0 || parser.getNumberOfSyntaxErrors() > 0) {
+		Unsupported(context, "EXISTS body");
+		return false;
+	}
+	GqlTransformer body_transformer(body_text);
+	body_transformer.exists_count = exists_count;
+	auto body = body_transformer.Transform(*tree);
+	exists_count = body_transformer.exists_count;
+	for (const auto &parameter : body_transformer.ParameterNames()) {
+		if (std::find(parameter_names.begin(), parameter_names.end(), parameter) == parameter_names.end()) {
+			parameter_names.push_back(parameter);
+		}
+	}
+	if (!body || body->type != GqlStatementType::MATCH) {
+		Unsupported(context, body && body->type == GqlStatementType::UNSUPPORTED
+		                         ? "EXISTS body: " + body->Cast<GqlUnsupportedStatement>().feature
+		                         : "EXISTS body");
+		return false;
+	}
+	pending_exists.push_back(std::move(body));
+	auto count = make_shared_ptr<GqlExpression>();
+	count->type = GqlExpressionType::VARIABLE_REFERENCE;
+	count->variable.value = name;
+	count->source = SourceRange(context);
+	auto zero = make_shared_ptr<GqlExpression>();
+	zero->type = GqlExpressionType::LITERAL;
+	zero->literal = {GqlLiteralType::INTEGER, "0"};
+	zero->source = count->source;
+	result = make_shared_ptr<GqlExpression>();
+	result->type = GqlExpressionType::BINARY;
+	result->binary_operator = GqlBinaryOperator::GREATER_THAN;
+	result->source = count->source;
+	result->left = std::move(count);
+	result->right = std::move(zero);
 	return true;
 }
 

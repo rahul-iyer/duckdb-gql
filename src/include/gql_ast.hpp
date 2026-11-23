@@ -650,6 +650,8 @@ public:
 	shared_ptr<GqlInlineCall> input_call;
 	bool has_mutation = false;
 	bool return_all = false;
+	//! RETURN * also returns hidden __gql_ variables, as the query before an inline call does.
+	bool return_hidden = false;
 	bool distinct = false;
 	bool has_offset = false;
 	bool has_limit = false;
