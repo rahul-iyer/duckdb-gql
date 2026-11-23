@@ -172,7 +172,7 @@ struct GqlProcedureCall {
 // a physical alternative does not duplicate or invalidate its query shape.
 // This is the compatibility seam for migrating the remaining flat fields below
 // into dedicated clause payload arenas.
-enum class GqlQueryClauseType : uint8_t { MATCH, LET, FILTER, CALL, RETURN, FOR };
+enum class GqlQueryClauseType : uint8_t { MATCH, LET, FILTER, CALL, RETURN, FOR, INLINE_CALL };
 
 struct GqlQueryClause {
 	GqlQueryClauseType type = GqlQueryClauseType::MATCH;
@@ -198,6 +198,21 @@ struct GqlQueryClause {
 
 	// FOR payload: one entry in GqlMatchStatement::for_items.
 	idx_t for_index = DConstants::INVALID_INDEX;
+
+	// INLINE_CALL payload: one entry in GqlMatchStatement::inline_calls.
+	idx_t inline_call_index = DConstants::INVALID_INDEX;
+};
+
+class GqlStatement;
+
+//! [OPTIONAL] CALL [(variables)] { procedure }: the procedure runs for each incoming row.
+struct GqlInlineCall {
+	shared_ptr<GqlStatement> body;
+	bool optional = false;
+	//! Without a variable scope clause every incoming variable is visible in the body.
+	bool has_scope = false;
+	vector<GqlIdentifier> scope;
+	GqlSourceRange source;
 };
 
 //! FOR variable IN list [WITH ORDINALITY | WITH OFFSET position]: one row per list element.
@@ -571,9 +586,13 @@ public:
 	vector<GqlIdentifier> group_by_variables;
 	vector<GqlMutation> mutations;
 	shared_ptr<GqlInsertStatement> insertion;
+	vector<GqlInlineCall> inline_calls;
 	//! NEXT: the query whose result rows this statement reads, and the YIELD naming its columns.
 	shared_ptr<GqlStatement> previous;
 	vector<GqlYieldItem> previous_yield;
+	//! An inline call this statement reads after `previous`: each previous row joined with the
+	//! call's rows for it. Transforming splits a pipeline at its inline calls into such stages.
+	shared_ptr<GqlInlineCall> input_call;
 	bool has_mutation = false;
 	bool return_all = false;
 	bool distinct = false;

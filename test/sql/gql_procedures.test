@@ -1,0 +1,163 @@
+# name: test/sql/gql_procedures.test
+# description: ISO GQL inline procedure calls, nested query specifications, and VALUE definitions
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH g {
+    (Person :Person {id INT64 NOT NULL, name STRING, age INT64}),
+    (Person)-[:KNOWS {since INT64}]->(Person)
+}
+
+statement ok
+SESSION SET GRAPH g
+
+statement ok
+INSERT (:Person {id: 1, name: 'Ada', age: 30})-[:KNOWS {since: 5}]->(:Person {id: 2, name: 'Bob', age: 40})
+
+statement ok
+INSERT (:Person {id: 3, name: 'Cy', age: 50})
+
+# An inline call runs its body for each incoming row and joins the body's rows to it.
+query TI
+MATCH (p:Person) CALL { MATCH (q:Person) RETURN count(*) AS c } RETURN p.name, c ORDER BY p.name
+----
+Ada	3
+Bob	3
+Cy	3
+
+query TT
+MATCH (p:Person) CALL (p) { MATCH (p)-[:KNOWS]->(q) RETURN q.name AS friend } RETURN p.name, friend
+----
+Ada	Bob
+
+# OPTIONAL CALL keeps rows for which the body yields nothing.
+query TT
+MATCH (p:Person) OPTIONAL CALL (p) { MATCH (p)-[:KNOWS]->(q) RETURN q.name AS friend }
+RETURN p.name, friend ORDER BY p.name
+----
+Ada	Bob
+Bob	NULL
+Cy	NULL
+
+# Aggregates in the body are computed per incoming row.
+query TI
+MATCH (p:Person) CALL (p) { MATCH (p)-[:KNOWS]->(q) RETURN count(*) AS n } RETURN p.name, n ORDER BY p.name
+----
+Ada	1
+Bob	0
+Cy	0
+
+query TI
+MATCH (p:Person) CALL (p) { MATCH (q:Person) WHERE q.age > p.age RETURN count(*) AS older }
+RETURN p.name, older ORDER BY p.name
+----
+Ada	2
+Bob	1
+Cy	0
+
+# Without a variable scope clause every incoming variable is visible; () imports none.
+query TT
+MATCH (p:Person) CALL { MATCH (p)-[:KNOWS]->(q) RETURN q.name AS friend } RETURN p.name, friend
+----
+Ada	Bob
+
+query TI
+MATCH (p:Person) CALL () { RETURN 1 AS one } RETURN p.name, one ORDER BY p.name
+----
+Ada	1
+Bob	1
+Cy	1
+
+# With () the body's p is its own variable, unrelated to the incoming p.
+query TI
+MATCH (p:Person) CALL () { MATCH (p)-[:KNOWS]->(q) WHERE p.id = 1 RETURN q.name AS friend }
+RETURN friend, p.age ORDER BY p.age
+----
+Bob	30
+Bob	40
+Bob	50
+
+statement error
+MATCH (p:Person) CALL (missing) { RETURN 1 AS one } RETURN one
+----
+<REGEX>:.*GQL inline procedure call imports 'missing', which is not defined.*
+
+statement error
+MATCH (p:Person) CALL { MATCH (q:Person) RETURN q.name AS p } RETURN p
+----
+<REGEX>:.*GQL inline procedure call returns 'p', which is already defined.*
+
+# Calls may lead a query, chain, and be followed by more clauses.
+query T
+CALL { MATCH (q:Person) RETURN q.name AS n } RETURN n ORDER BY n
+----
+Ada
+Bob
+Cy
+
+query T
+OPTIONAL CALL { MATCH (q:Person) WHERE q.id = 9 RETURN q.name AS n } RETURN n
+----
+NULL
+
+query TI
+MATCH (p:Person) CALL (p) { FOR x IN [p.age, p.age + 1] RETURN x } FILTER x > 40 RETURN p.name, x ORDER BY x
+----
+Bob	41
+Cy	50
+Cy	51
+
+query TTT
+MATCH (p:Person) CALL (p) { MATCH (p)-[:KNOWS]->(q) RETURN q }
+CALL (q) { MATCH (r:Person) WHERE r.id = q.id + 1 RETURN r.name AS rn }
+RETURN p.name, q.name, rn
+----
+Ada	Bob	Cy
+
+query TI
+MATCH (p:Person) CALL (p) { MATCH (p)-[k:KNOWS]->(q) RETURN q, k } MATCH (q) RETURN q.name, k.since
+----
+Bob	5
+
+statement error
+MATCH (p:Person) CALL (p) { MATCH (q:Person) WHERE q.id = p.id + 1 RETURN q.name AS n UNION ALL RETURN 'x' AS n }
+RETURN n
+----
+<REGEX>:.*inline procedure body that imports variables must be one linear query.*
+
+# Incoming nodes and edges keep their properties, and a pattern can match them again.
+query TI
+MATCH (p:Person) RETURN p NEXT RETURN p.name, element_id(p) AS i ORDER BY i
+----
+Ada	1
+Bob	2
+Cy	3
+
+query TIT
+MATCH (p:Person) WHERE p.id = 1 RETURN p NEXT MATCH (p)-[k:KNOWS]->(q) RETURN p.name, k.since, q.name
+----
+Ada	5	Bob
+
+query TTI
+MATCH ()-[k:KNOWS]->() RETURN k NEXT MATCH (a)-[k]->(b) RETURN a.name, b.name, k.since
+----
+Ada	Bob	5
+
+# Nested query specifications and VALUE definitions.
+query T rowsort
+{ MATCH (p:Person) WHERE p.id = 1 RETURN p.name } UNION { RETURN 'x' AS name }
+----
+Ada
+x
+
+query TI
+VALUE x = 1 VALUE y = x + 1 MATCH (p:Person) WHERE p.id = x RETURN p.name, y
+----
+Ada	2
+
+statement error
+VALUE x :: INT64 = 1 RETURN x
+----
+<REGEX>:.*GQL feature not implemented.*

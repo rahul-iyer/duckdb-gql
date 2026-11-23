@@ -16,6 +16,10 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/tableref/emptytableref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
@@ -297,7 +301,14 @@ static bool StartsWithGqlCommand(const string &query) {
 	       StartsWithGqlSelect(query) ||
 	       // Linear queries need not begin with MATCH; none of these words begins a SQL statement.
 	       StartsWithGqlKeywords(query, {"RETURN"}) || StartsWithGqlKeywords(query, {"FOR"}) ||
-	       StartsWithGqlKeywords(query, {"LET"}) || StartsWithGqlKeywords(query, {"CREATE", "PROPERTY", "GRAPH"}) ||
+	       StartsWithGqlKeywords(query, {"LET"}) || StartsWithGqlKeywords(query, {"VALUE"}) ||
+	       // An inline procedure call; SQL CALL always names a function.
+	       StartsWithGqlKeywordsAndCharacter(query, {"CALL"}, '{') ||
+	       StartsWithGqlKeywordsAndCharacter(query, {"CALL"}, '(') ||
+	       StartsWithGqlKeywords(query, {"OPTIONAL", "CALL"}) ||
+	       // A nested query specification; no SQL statement begins with a brace.
+	       (SkipGqlTrivia(query) < query.size() && query[SkipGqlTrivia(query)] == '{') ||
+	       StartsWithGqlKeywords(query, {"CREATE", "PROPERTY", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"DROP", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"DROP", "PROPERTY", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"SESSION", "SET", "GRAPH"}) ||
@@ -2616,10 +2627,129 @@ static unique_ptr<SQLStatement> LowerQueryStatement(const GqlStatement &statemen
 	return GqlLowerSelect(std::move(plans));
 }
 
+static unique_ptr<SelectStatement> AsSelectStatement(unique_ptr<QueryNode> node) {
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(node);
+	return statement;
+}
+
+//! The rows a statement after an inline call reads: each previous row joined with the rows
+//! the call's body yields for it. The body sees the imported variables through one
+//! correlated row, so DuckDB runs it as a lateral join.
+static unique_ptr<SQLStatement> LowerInlineCallInput(const GqlMatchStatement &match, ParserOptions &options,
+                                                     vector<pair<string, GqlType>> &columns) {
+	const auto &call = *match.input_call;
+	vector<pair<string, GqlType>> outer_columns;
+	unique_ptr<SQLStatement> outer;
+	if (match.previous) {
+		outer = LowerQueryStatement(*match.previous, options, outer_columns);
+	}
+	vector<idx_t> imported;
+	if (call.has_scope) {
+		for (const auto &name : call.scope) {
+			idx_t column = 0;
+			while (column < outer_columns.size() && outer_columns[column].first != name.value) {
+				column++;
+			}
+			if (column == outer_columns.size()) {
+				throw BinderException("GQL inline procedure call imports '%s', which is not defined", name.value);
+			}
+			imported.push_back(column);
+		}
+	} else {
+		for (idx_t column = 0; column < outer_columns.size(); column++) {
+			imported.push_back(column);
+		}
+	}
+
+	vector<pair<string, GqlType>> body_columns;
+	unique_ptr<SQLStatement> body;
+	if (imported.empty()) {
+		body = LowerQueryStatement(*call.body, options, body_columns);
+	} else {
+		if (call.body->type != GqlStatementType::MATCH) {
+			throw NotImplementedException("GQL inline procedure body that imports variables must be one linear query");
+		}
+		auto &body_match = call.body->Cast<GqlMatchStatement>();
+		if (body_match.previous || body_match.input_call) {
+			throw NotImplementedException("GQL inline procedure body with NEXT or inline calls that imports variables");
+		}
+		vector<pair<string, GqlType>> imported_columns;
+		auto row = make_uniq<SelectNode>();
+		row->from_table = make_uniq<EmptyTableRef>();
+		for (auto column : imported) {
+			imported_columns.push_back(outer_columns[column]);
+			row->select_list.push_back(make_uniq<ColumnRefExpression>(Identifier("__gql_outer_" + to_string(column)),
+			                                                          Identifier("__gql_call_outer")));
+		}
+		shared_ptr<SQLStatement> correlated_row = AsSelectStatement(std::move(row));
+		GqlBinder binder;
+		binder.SetInputColumns(std::move(imported_columns));
+		auto plans = binder.BindAlternatives(body_match);
+		for (auto &plan : plans) {
+			plan.for_lowering->previous = correlated_row;
+		}
+		body_columns = GqlBinder::ResultColumns(plans[0]);
+		body = GqlLowerSelect(std::move(plans));
+	}
+	if (!outer && !call.optional) {
+		columns = std::move(body_columns);
+		return body;
+	}
+	// OPTIONAL CALL keeps its one incoming row even when the body yields none.
+	const bool unit_outer = !outer;
+	if (unit_outer) {
+		auto row = make_uniq<SelectNode>();
+		row->from_table = make_uniq<EmptyTableRef>();
+		row->select_list.push_back(ConstantExpression::FromValue(Value::INTEGER(1)));
+		outer = AsSelectStatement(std::move(row));
+	}
+
+	columns = outer_columns;
+	for (const auto &column : body_columns) {
+		for (const auto &existing : outer_columns) {
+			if (existing.first == column.first) {
+				throw BinderException("GQL inline procedure call returns '%s', which is already defined", column.first);
+			}
+		}
+		columns.push_back(column);
+	}
+	auto outer_rows = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(outer)),
+	                                         Identifier("__gql_call_outer"));
+	for (idx_t column = 0; column < outer_columns.size(); column++) {
+		outer_rows->column_name_alias.emplace_back("__gql_outer_" + to_string(column));
+	}
+	if (unit_outer) {
+		outer_rows->column_name_alias.emplace_back("__gql_outer_row");
+	}
+	auto body_rows = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(body)),
+	                                        Identifier("__gql_call_body"));
+	for (idx_t column = 0; column < body_columns.size(); column++) {
+		body_rows->column_name_alias.emplace_back("__gql_body_" + to_string(column));
+	}
+	auto join = make_uniq<JoinRef>(JoinRefType::REGULAR);
+	join->type = call.optional ? JoinType::LEFT : JoinType::INNER;
+	join->left = std::move(outer_rows);
+	join->right = std::move(body_rows);
+	join->condition = ConstantExpression::FromValue(Value::BOOLEAN(true));
+	auto joined = make_uniq<SelectNode>();
+	if (unit_outer) {
+		joined->select_list.push_back(make_uniq<StarExpression>(Identifier("__gql_call_body")));
+	} else {
+		joined->select_list.push_back(make_uniq<StarExpression>());
+	}
+	joined->from_table = std::move(join);
+	return AsSelectStatement(std::move(joined));
+}
+
 static vector<GqlLogicalPlan> BindQueryPlans(const GqlMatchStatement &match, ParserOptions &options) {
 	GqlBinder binder;
 	shared_ptr<SQLStatement> previous;
-	if (match.previous) {
+	if (match.input_call) {
+		vector<pair<string, GqlType>> columns;
+		previous = LowerInlineCallInput(match, options, columns);
+		binder.SetInputColumns(std::move(columns));
+	} else if (match.previous) {
 		vector<pair<string, GqlType>> columns;
 		previous = LowerQueryStatement(*match.previous, options, columns);
 		binder.SetInputColumns(std::move(columns));

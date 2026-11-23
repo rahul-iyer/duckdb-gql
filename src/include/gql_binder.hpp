@@ -45,6 +45,8 @@ private:
 	};
 	unordered_map<string, ForVariable> for_variables;
 	vector<pair<string, GqlType>> input_columns;
+	//! Element identity predicates for patterns that match incoming nodes or edges again.
+	vector<shared_ptr<GqlBoundExpression>> external_joins;
 };
 
 } // namespace duckdb

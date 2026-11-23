@@ -67,6 +67,28 @@ static bool ExpressionsEqual(const GqlBoundExpression &left, const GqlBoundExpre
 	return true;
 }
 
+//! Reads a field of a node or edge value that came from FOR or from the statement before NEXT.
+static shared_ptr<GqlBoundExpression> ExternalElementField(shared_ptr<GqlBoundExpression> element, const string &field,
+                                                           GqlType type) {
+	auto name = make_shared_ptr<GqlBoundExpression>();
+	name->expression_type = GqlExpressionType::LITERAL;
+	name->literal = {GqlLiteralType::STRING, field};
+	name->result_type = {GqlTypeId::STRING, false};
+	auto result = make_shared_ptr<GqlBoundExpression>();
+	result->expression_type = GqlExpressionType::FUNCTION;
+	result->function_name = "struct_extract";
+	result->result_type = type;
+	result->source = element->source;
+	result->arguments.push_back(std::move(element));
+	result->arguments.push_back(std::move(name));
+	return result;
+}
+
+static shared_ptr<GqlBoundExpression> ExternalElementId(shared_ptr<GqlBoundExpression> element) {
+	auto field = element->result_type.id == GqlTypeId::NODE ? "vertex_id" : "edge_id";
+	return ExternalElementField(std::move(element), field, {GqlTypeId::ELEMENT_ID, true});
+}
+
 //! FOR references use slots from here on, so they never equal a graph binding index.
 static constexpr idx_t GQL_FOR_SLOT_BASE = idx_t(1) << 40;
 //! Columns of the result a NEXT statement reads use FOR slots from here on.
@@ -268,9 +290,37 @@ idx_t GqlBinder::DefineBinding(GqlBinding binding) {
 		throw InternalException("GQL binder has no active scope");
 	}
 	auto binding_index = bindings.size();
-	if (for_variables.find(binding.name) != for_variables.end()) {
-		throw BinderException("GQL variable '%s' is already defined by FOR or by the statement before NEXT",
-		                      binding.name);
+	auto incoming = for_variables.find(binding.name);
+	if (incoming != for_variables.end()) {
+		// A pattern may match an incoming node or edge again: the graph element must be that one.
+		const bool element = binding.binding_source == GqlBinding::Source::GRAPH &&
+		                     (binding.type.id == GqlTypeId::NODE || binding.type.id == GqlTypeId::EDGE) &&
+		                     incoming->second.type.id == binding.type.id;
+		if (!element) {
+			throw BinderException("GQL variable '%s' is already defined by FOR or by the statement before NEXT",
+			                      binding.name);
+		}
+		auto external = make_shared_ptr<GqlBoundExpression>();
+		external->expression_type = GqlExpressionType::VARIABLE_REFERENCE;
+		external->binding_source = GqlBinding::Source::FOR;
+		external->binding_index = GQL_FOR_SLOT_BASE + incoming->second.slot;
+		external->result_type = incoming->second.type;
+		auto graph_element = make_shared_ptr<GqlBoundExpression>();
+		graph_element->expression_type = GqlExpressionType::VARIABLE_REFERENCE;
+		graph_element->binding_index = binding.index;
+		graph_element->result_type = binding.type;
+		auto graph_id = make_shared_ptr<GqlBoundExpression>();
+		graph_id->expression_type = GqlExpressionType::ELEMENT_ID;
+		graph_id->binding_index = binding.index;
+		graph_id->result_type = {GqlTypeId::ELEMENT_ID, false};
+		graph_id->left = std::move(graph_element);
+		auto join = make_shared_ptr<GqlBoundExpression>();
+		join->expression_type = GqlExpressionType::BINARY;
+		join->binary_operator = GqlBinaryOperator::EQUAL;
+		join->result_type = {GqlTypeId::BOOLEAN, true};
+		join->left = std::move(graph_id);
+		join->right = ExternalElementId(std::move(external));
+		external_joins.push_back(std::move(join));
 	}
 	if (!scopes[current_scope].bindings.emplace(binding.name, binding_index).second) {
 		throw BinderException("GQL binding variable '%s' is already defined", binding.name);
@@ -367,8 +417,10 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 	case GqlExpressionType::RECORD_CONSTRUCTOR:
 		throw BinderException("GQL record constructors are currently supported only as DELETE targets");
 	case GqlExpressionType::VARIABLE_REFERENCE: {
+		// A pattern that rebinds an incoming element shadows it with the joined graph element.
 		auto for_variable = for_variables.find(expression.variable.value);
-		if (for_variable != for_variables.end()) {
+		if (for_variable != for_variables.end() &&
+		    FindBindingIndex(expression.variable.value) == DConstants::INVALID_INDEX) {
 			result->binding_source = GqlBinding::Source::FOR;
 			result->binding_index = GQL_FOR_SLOT_BASE + for_variable->second.slot;
 			result->result_type = for_variable->second.type;
@@ -424,6 +476,9 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 		if (result->left->result_type.id != GqlTypeId::NODE && result->left->result_type.id != GqlTypeId::EDGE) {
 			throw BinderException("GQL property receiver must be a node or edge");
 		}
+		if (result->left->binding_source == GqlBinding::Source::FOR) {
+			return ExternalElementField(result->left, expression.property.value, {GqlTypeId::PROPERTY_VALUE, true});
+		}
 		result->binding_index = result->left->binding_index;
 		result->result_type = {GqlTypeId::PROPERTY_VALUE, true};
 		return result;
@@ -434,6 +489,9 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 		result->left = BindExpression(*expression.left);
 		if (result->left->result_type.id != GqlTypeId::NODE && result->left->result_type.id != GqlTypeId::EDGE) {
 			throw BinderException("GQL element_id argument must be a node or edge");
+		}
+		if (result->left->binding_source == GqlBinding::Source::FOR) {
+			return ExternalElementId(result->left);
 		}
 		result->binding_index = result->left->binding_index;
 		result->result_type = {GqlTypeId::ELEMENT_ID, result->left->result_type.nullable};
@@ -691,10 +749,13 @@ string GqlBinder::ProjectionName(const GqlProjection &projection, const GqlBound
 	if (!projection.alias.IsEmpty()) {
 		return projection.alias.value;
 	}
-	if (projection.expression && projection.expression->type == GqlExpressionType::VARIABLE_REFERENCE &&
-	    (for_variables.find(projection.expression->variable.value) != for_variables.end() ||
-	     let_bindings.find(projection.expression->variable.value) != let_bindings.end())) {
+	// A variable names its own column.
+	if (projection.expression && projection.expression->type == GqlExpressionType::VARIABLE_REFERENCE) {
 		return projection.expression->variable.value;
+	}
+	if (projection.expression && projection.expression->type == GqlExpressionType::PROPERTY_REFERENCE &&
+	    projection.expression->left && projection.expression->left->type == GqlExpressionType::VARIABLE_REFERENCE) {
+		return projection.expression->left->variable.value + "." + projection.expression->property.value;
 	}
 	const GqlBinding *binding = nullptr;
 	for (const auto &candidate : bindings) {
@@ -775,6 +836,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	path_bindings.clear();
 	let_bindings.clear();
 	for_variables.clear();
+	external_joins.clear();
 	vector<shared_ptr<GqlBoundExpression>> for_lists;
 	vector<shared_ptr<GqlBoundExpression>> for_filters;
 	if (statement.previous && input_columns.empty()) {
@@ -974,6 +1036,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 				PushScope();
 			}
 			saw_match_clause = true;
+			auto joins_begin = external_joins.size();
 			auto match_stage = make_shared_ptr<GqlLogicalMatch>();
 			for (idx_t pattern_index = clause.pattern_begin;
 			     pattern_index < clause.pattern_begin + clause.pattern_count; pattern_index++) {
@@ -1001,6 +1064,9 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 				auto filter = make_shared_ptr<GqlLogicalFilter>(std::move(predicate));
 				filter->child = std::move(stage);
 				stage = std::move(filter);
+			}
+			for (idx_t join = joins_begin; join < external_joins.size(); join++) {
+				defer_input_predicate(external_joins[join], clause.optional);
 			}
 			if (clause.optional) {
 				auto apply = make_shared_ptr<GqlLogicalLeftApply>(clause.optional_stage);
