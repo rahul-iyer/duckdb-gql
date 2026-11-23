@@ -1198,8 +1198,13 @@ shared_ptr<GqlInsertStatement> GqlTransformer::TransformInsert(GQLParser::Insert
 				edge.source_vertex = vertex_offset + index + 1;
 				edge.target_vertex = vertex_offset + index;
 				filler = pointing_left->insertElementPatternFiller();
+			} else if (auto undirected = edge_patterns[index]->insertEdgeUndirected()) {
+				edge.source_vertex = vertex_offset + index;
+				edge.target_vertex = vertex_offset + index + 1;
+				edge.undirected = true;
+				filler = undirected->insertElementPatternFiller();
 			} else {
-				Unsupported(context, "undirected edge INSERT patterns");
+				Unsupported(context, "INSERT edge pattern");
 				return nullptr;
 			}
 			if (!TransformInsertElement(filler, edge, allow_expressions)) {
@@ -1707,6 +1712,18 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 						} else if (auto any = full->fullEdgeAnyDirection()) {
 							filler = any->elementPatternFiller();
 							ast_element.edge_direction = GqlEdgeDirection::ANY;
+						} else if (auto undirected = full->fullEdgeUndirected()) {
+							filler = undirected->elementPatternFiller();
+							ast_element.edge_direction = GqlEdgeDirection::UNDIRECTED;
+						} else if (auto left_or_undirected = full->fullEdgeLeftOrUndirected()) {
+							filler = left_or_undirected->elementPatternFiller();
+							ast_element.edge_direction = GqlEdgeDirection::LEFT_OR_UNDIRECTED;
+						} else if (auto undirected_or_right = full->fullEdgeUndirectedOrRight()) {
+							filler = undirected_or_right->elementPatternFiller();
+							ast_element.edge_direction = GqlEdgeDirection::UNDIRECTED_OR_RIGHT;
+						} else if (auto left_or_right = full->fullEdgeLeftOrRight()) {
+							filler = left_or_right->elementPatternFiller();
+							ast_element.edge_direction = GqlEdgeDirection::LEFT_OR_RIGHT;
 						} else {
 							return false;
 						}
@@ -1715,8 +1732,16 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 							ast_element.edge_direction = GqlEdgeDirection::RIGHT;
 						} else if (abbreviated->LEFT_ARROW()) {
 							ast_element.edge_direction = GqlEdgeDirection::LEFT;
-						} else if (abbreviated->MINUS_SIGN() || abbreviated->LEFT_MINUS_RIGHT()) {
+						} else if (abbreviated->MINUS_SIGN()) {
 							ast_element.edge_direction = GqlEdgeDirection::ANY;
+						} else if (abbreviated->LEFT_MINUS_RIGHT()) {
+							ast_element.edge_direction = GqlEdgeDirection::LEFT_OR_RIGHT;
+						} else if (abbreviated->TILDE()) {
+							ast_element.edge_direction = GqlEdgeDirection::UNDIRECTED;
+						} else if (abbreviated->LEFT_ARROW_TILDE()) {
+							ast_element.edge_direction = GqlEdgeDirection::LEFT_OR_UNDIRECTED;
+						} else if (abbreviated->TILDE_RIGHT_ARROW()) {
+							ast_element.edge_direction = GqlEdgeDirection::UNDIRECTED_OR_RIGHT;
 						} else {
 							return false;
 						}

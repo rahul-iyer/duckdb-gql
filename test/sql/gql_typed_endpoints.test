@@ -52,10 +52,10 @@ MATCH ()-[e]->() RETURN count(*) AS c
 
 # An undirected edge type allows its node types in either order.
 statement ok
-MATCH (p:Person), (c:City) WHERE p.id = 1 AND c.name = 'Oslo' INSERT (p)-[:NEAR]->(c), (c)-[:NEAR]->(p)
+MATCH (p:Person), (c:City) WHERE p.id = 1 AND c.name = 'Oslo' INSERT (p)~[:NEAR]~(c), (c)~[:NEAR]~(p)
 
 statement error
-MATCH (a:City), (b:City) WHERE a.name = 'Oslo' AND b.name = 'Rome' INSERT (a)-[:NEAR]->(b)
+MATCH (a:City), (b:City) WHERE a.name = 'Oslo' AND b.name = 'Rome' INSERT (a)~[:NEAR]~(b)
 ----
 <REGEX>:.*GQL edge of type 'near' joins nodes.*
 

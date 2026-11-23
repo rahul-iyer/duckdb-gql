@@ -1409,6 +1409,28 @@ static vector<GraphSchemaElement> LoadGraphTypeElements(Connection &connection, 
 	return LoadSchemaElements(connection, true, graph_type_id);
 }
 
+static case_insensitive_map_t<bool> LoadEdgeTypeDirections(ClientContext &context, const string &graph_name) {
+	case_insensitive_map_t<bool> result;
+	if (!GqlGraphExists(context, graph_name)) {
+		return result;
+	}
+	Connection connection(*context.db);
+	bool typed;
+	for (const auto &element : LoadGraphElementTypes(connection, graph_name, typed)) {
+		if (element.kind == "EDGE") {
+			result[TypedEdgeLabel(element)] = element.direction == "ANY";
+		}
+	}
+	return result;
+}
+
+case_insensitive_map_t<bool> GqlEdgeTypeDirections(ClientContext &context, const string &graph_name) {
+	if (graph_name.empty()) {
+		return {};
+	}
+	return GqlCachedEdgeTypeDirections(context, graph_name, LoadEdgeTypeDirections);
+}
+
 bool GqlTypedEdgeEndpointCondition(ClientContext &context, uint64_t graph_id, const string &edge_type,
                                    const string &source_labels, const string &target_labels, string &condition) {
 	Connection connection(*context.db);

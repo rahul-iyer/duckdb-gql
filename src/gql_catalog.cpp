@@ -1002,9 +1002,16 @@ struct GqlTableGraphCache : ObjectCacheEntry {
 		GqlTableGraphBinding binding;
 	};
 
+	struct EdgeTypesEntry {
+		uint64_t generation = 0;
+		weak_ptr<AttachedDatabase> database;
+		case_insensitive_map_t<bool> undirected;
+	};
+
 	mutex lock;
 	uint64_t generation = 0;
 	unordered_map<string, Entry> entries;
+	unordered_map<string, EdgeTypesEntry> edge_types;
 };
 
 static shared_ptr<GqlTableGraphCache> GetTableGraphCache(ClientContext &context) {
@@ -1033,7 +1040,33 @@ void GqlInvalidateTableGraphCache(ClientContext &context) {
 	lock_guard<mutex> guard(cache->lock);
 	cache->generation++;
 	cache->entries.clear();
+	cache->edge_types.clear();
 }
+
+case_insensitive_map_t<bool>
+GqlCachedEdgeTypeDirections(ClientContext &context, const string &graph_name,
+                            const std::function<case_insensitive_map_t<bool>(ClientContext &, const string &)> &load) {
+	auto cache = GetTableGraphCache(context);
+	auto database = MetadataDatabase(context);
+	uint64_t generation;
+	{
+		lock_guard<mutex> guard(cache->lock);
+		auto entry = cache->edge_types.find(graph_name);
+		if (entry != cache->edge_types.end() && entry->second.generation == cache->generation && database &&
+		    entry->second.database.lock() == database) {
+			return entry->second.undirected;
+		}
+		// Captured before reading: a commit racing the load then expires this entry.
+		generation = cache->generation;
+	}
+	auto result = load(context, graph_name);
+	lock_guard<mutex> guard(cache->lock);
+	if (generation == cache->generation) {
+		cache->edge_types[graph_name] = {generation, database, result};
+	}
+	return result;
+}
+
 
 uint64_t GqlDatabaseWriteGeneration(ClientContext &context) {
 	auto cache = GetTableGraphCache(context);

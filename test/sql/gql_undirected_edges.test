@@ -1,0 +1,173 @@
+# name: test/sql/gql_undirected_edges.test
+# description: ISO GQL undirected edges: an edge type is directed or undirected, and edge patterns match by direction
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH g {
+    (Person :Person {id INT64 NOT NULL}),
+    (Person)-[:KNOWS {since INT64}]->(Person),
+    (Person)~[:NEAR {meters INT64}]~(Person)
+}
+
+statement ok
+SESSION SET GRAPH g
+
+# 1 -KNOWS-> 2, 2 ~NEAR~ 3, 4 ~NEAR~ 3.
+statement ok
+INSERT (a:Person {id: 1}), (b:Person {id: 2}), (c:Person {id: 3}), (d:Person {id: 4})
+INSERT (a)-[:KNOWS {since: 5}]->(b) INSERT (b)~[:NEAR {meters: 10}]~(c) INSERT (d)~[:NEAR {meters: 20}]~(c)
+
+# Each edge type fixes how its edges are inserted.
+statement error
+INSERT (:Person {id: 8})-[:NEAR]->(:Person {id: 9})
+----
+<REGEX>:.*GQL edge type 'near' is undirected; insert its edges with ~\[ \]~.*
+
+statement error
+INSERT (:Person {id: 8})~[:KNOWS]~(:Person {id: 9})
+----
+<REGEX>:.*GQL INSERT of an undirected edge requires an undirected edge type; 'knows' is not one.*
+
+statement error
+MATCH (a:Person), (b:Person) WHERE a.id = 1 AND b.id = 4 INSERT (a)-[:NEAR]->(b)
+----
+<REGEX>:.*GQL edge type 'near' is undirected.*
+
+query I
+MATCH (p:Person) RETURN count(*) AS c
+----
+4
+
+# An undirected edge matches ~[ ]~ in both orientations, and never a directed pattern.
+query II
+MATCH (x)~[e]~(y) RETURN x.id, y.id ORDER BY x.id, y.id
+----
+2	3
+3	2
+3	4
+4	3
+
+query II
+MATCH (x)~(y) WHERE x.id = 3 RETURN x.id, y.id ORDER BY y.id
+----
+3	2
+3	4
+
+query II
+MATCH (x)-[e]->(y) RETURN x.id, y.id
+----
+1	2
+
+query II
+MATCH (x)<-[e]-(y) RETURN x.id, y.id
+----
+2	1
+
+query I
+MATCH ()-[e:NEAR]->() RETURN count(*) AS c
+----
+0
+
+query I
+MATCH ()~[e:KNOWS]~() RETURN count(*) AS c
+----
+0
+
+# -[ ]- matches every edge in both orientations; <-[ ]-> only directed edges.
+query II
+MATCH (x)-[e]-(y) RETURN x.id, y.id ORDER BY x.id, y.id
+----
+1	2
+2	1
+2	3
+3	2
+3	4
+4	3
+
+query II
+MATCH (x)<-[e]->(y) RETURN x.id, y.id ORDER BY x.id, y.id
+----
+1	2
+2	1
+
+# <~[ ]~ is pointing left or undirected; ~[ ]~> is undirected or pointing right.
+query II
+MATCH (x)<~[e]~(y) WHERE x.id <= 2 RETURN x.id, y.id ORDER BY x.id, y.id
+----
+2	1
+2	3
+
+query II
+MATCH (x)~[e]~>(y) WHERE x.id <= 2 RETURN x.id, y.id ORDER BY x.id, y.id
+----
+1	2
+2	3
+
+# Edge variables, properties, and mutation work through undirected patterns.
+query III
+MATCH (x)~[e:NEAR]~(y) WHERE x.id = 3 RETURN y.id, e.meters, element_id(e) > 0 ORDER BY y.id
+----
+2	10	true
+4	20	true
+
+statement ok
+MATCH (x)~[e:NEAR]~(y) WHERE x.id = 4 SET e.meters = 25
+
+query I
+MATCH (x)~[e:NEAR]~(y) WHERE x.id = 3 AND y.id = 4 RETURN e.meters
+----
+25
+
+# Each repetition of a bounded quantified edge may run either way.
+query I
+MATCH (a:Person)~[:NEAR]~{1,2}(b) WHERE a.id = 2 RETURN b.id ORDER BY b.id
+----
+3
+4
+
+query I
+MATCH (a:Person)-[]-{2}(b) WHERE a.id = 1 RETURN b.id
+----
+3
+
+query I
+MATCH (a:Person)-[]->{1,2}(b) WHERE a.id = 1 RETURN b.id
+----
+2
+
+statement error
+MATCH (a:Person)~[:NEAR]~+(b) RETURN b.id
+----
+<REGEX>:.*GQL quantified edge pattern whose repetitions may run in different directions.*
+
+statement ok
+MATCH (x)~[e:NEAR]~(y) WHERE x.id = 4 DELETE e
+
+query II
+MATCH (x)~[e]~(y) RETURN x.id, y.id ORDER BY x.id
+----
+2	3
+3	2
+
+# A graph whose edge types are all directed has no undirected edges.
+statement ok
+CREATE GRAPH directed { (Person :Person {id INT64 NOT NULL}), (Person)-[:KNOWS]->(Person) }
+
+statement ok
+SESSION SET GRAPH directed
+
+statement ok
+INSERT (:Person {id: 1})-[:KNOWS]->(:Person {id: 2})
+
+query I
+MATCH ()~[e]~() RETURN count(*) AS c
+----
+0
+
+query II
+MATCH (x)-[e]-(y) RETURN x.id, y.id ORDER BY x.id
+----
+1	2
+2	1

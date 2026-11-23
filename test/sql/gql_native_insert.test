@@ -298,7 +298,7 @@ INSERT (:Person {external_id: 'duplicate', age: 1, age: 2})
 statement error
 INSERT (:Person)~[:KNOWS]~(:Person)
 ----
-<REGEX>:.*undirected edge INSERT patterns.*
+<REGEX>:.*GQL INSERT of an undirected edge requires an undirected edge type; 'knows' is not one.*
 
 # Disconnected paths share one command, with anonymous nodes allocated separately.
 statement ok

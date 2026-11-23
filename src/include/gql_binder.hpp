@@ -4,12 +4,21 @@
 
 namespace duckdb {
 
+//! The edge types of the graph a query reads. In a typed graph each edge label names one edge type, which is
+//! directed or undirected; a graph without a type has only directed edges.
+struct GqlEdgeTypes {
+	//! Whether each edge label's type is undirected, by label.
+	case_insensitive_map_t<bool> undirected;
+};
+
 class GqlBinder {
 public:
 	GqlLogicalPlan Bind(const GqlMatchStatement &statement);
 	vector<GqlLogicalPlan> BindAlternatives(const GqlMatchStatement &statement);
 	//! The result columns of the query a NEXT statement reads, in order.
 	void SetInputColumns(vector<pair<string, GqlType>> columns);
+	//! The edge types that decide which edges directed and undirected edge patterns match.
+	void SetEdgeTypes(GqlEdgeTypes types);
 	//! The visible result columns of a bound query.
 	static vector<pair<string, GqlType>> ResultColumns(const GqlLogicalPlan &plan);
 
@@ -31,6 +40,7 @@ private:
 	string ProjectionName(const GqlProjection &projection, const GqlBoundExpression &expression) const;
 
 	vector<GqlBinding> bindings;
+	GqlEdgeTypes edge_types;
 	vector<BindingScope> scopes;
 	idx_t current_scope = DConstants::INVALID_INDEX;
 	unordered_map<idx_t, vector<GqlBoundPatternElement>> path_bindings;

@@ -2676,6 +2676,15 @@ static unique_ptr<SelectStatement> AsSelectStatement(unique_ptr<QueryNode> node)
 	return statement;
 }
 
+//! The edge types of the graph a statement reads, which decide what directed and undirected edge patterns match.
+static GqlEdgeTypes ReadEdgeTypes(ParserOptions &options) {
+	GqlEdgeTypes result;
+	if (options.context) {
+		result.undirected = GqlEdgeTypeDirections(*options.context, GqlGetSelectedGraph(*options.context));
+	}
+	return result;
+}
+
 //! The rows a statement after an inline call reads: each previous row joined with the rows
 //! the call's body yields for it. The body sees the imported variables through one
 //! correlated row, so DuckDB runs it as a lateral join.
@@ -2727,6 +2736,7 @@ static unique_ptr<SQLStatement> LowerInlineCallInput(const GqlMatchStatement &ma
 		}
 		shared_ptr<SQLStatement> correlated_row = AsSelectStatement(std::move(row));
 		GqlBinder binder;
+		binder.SetEdgeTypes(ReadEdgeTypes(options));
 		binder.SetInputColumns(std::move(imported_columns));
 		auto plans = binder.BindAlternatives(body_match);
 		for (auto &plan : plans) {
@@ -2787,6 +2797,7 @@ static unique_ptr<SQLStatement> LowerInlineCallInput(const GqlMatchStatement &ma
 
 static vector<GqlLogicalPlan> BindQueryPlans(const GqlMatchStatement &match, ParserOptions &options) {
 	GqlBinder binder;
+	binder.SetEdgeTypes(ReadEdgeTypes(options));
 	shared_ptr<SQLStatement> previous;
 	if (match.input_call) {
 		vector<pair<string, GqlType>> columns;

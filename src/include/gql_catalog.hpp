@@ -2,6 +2,8 @@
 
 #include "duckdb/function/table_function.hpp"
 
+#include <functional>
+
 namespace duckdb {
 
 class ClientContext;
@@ -110,6 +112,10 @@ bool GqlTryGetCachedGraphVersion(ClientContext &context, const string &graph_nam
 
 //! Expires cached graph metadata and plans. Call when a write is planned and after it commits.
 void GqlInvalidateTableGraphCache(ClientContext &context);
+//! A graph's edge type directions, loaded once and kept until the next write expires cached metadata.
+case_insensitive_map_t<bool>
+GqlCachedEdgeTypeDirections(ClientContext &context, const string &graph_name,
+                            const std::function<case_insensitive_map_t<bool>(ClientContext &, const string &)> &load);
 //! Advances whenever cached metadata or plans may have been outdated by a write.
 uint64_t GqlDatabaseWriteGeneration(ClientContext &context);
 

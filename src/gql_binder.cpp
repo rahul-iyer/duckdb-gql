@@ -798,35 +798,186 @@ vector<pair<string, GqlType>> GqlBinder::ResultColumns(const GqlLogicalPlan &pla
 	return result;
 }
 
+void GqlBinder::SetEdgeTypes(GqlEdgeTypes types) {
+	edge_types = std::move(types);
+}
+
+//! A label no edge has, for an edge pattern that can match no edge.
+static constexpr const char *GQL_NO_EDGE_TYPE = "__gql_no_edge_type";
+
 vector<GqlLogicalPlan> GqlBinder::BindAlternatives(const GqlMatchStatement &statement) {
-	vector<pair<idx_t, idx_t>> any_direction_elements;
-	idx_t alternative_count = 1;
-	for (idx_t pattern_index = 0; pattern_index < statement.patterns.size(); pattern_index++) {
-		const auto &pattern = statement.patterns[pattern_index];
-		for (idx_t element_index = 0; element_index < pattern.elements.size(); element_index++) {
-			const auto &element = pattern.elements[element_index];
-			if (element.type == GqlPatternElementType::EDGE && element.edge_direction == GqlEdgeDirection::ANY) {
-				if (alternative_count > GQL_MAX_FINITE_PATH_ALTERNATIVES / 2) {
-					throw BinderException("GQL any-direction patterns produce more than "
-					                      "64 native alternatives");
-				}
-				alternative_count *= 2;
-				any_direction_elements.emplace_back(pattern_index, element_index);
+	// Each edge pattern becomes one or more fixed-direction edge patterns, one per alternative. A pattern
+	// that admits only directed or only undirected edges keeps the labels of those edge types.
+	struct Variant {
+		GqlEdgeDirection direction;
+		bool replace_labels = false;
+		string label;
+	};
+	enum class EdgeKind { ALL, DIRECTED, UNDIRECTED };
+	bool has_undirected = false;
+	for (const auto &entry : edge_types.undirected) {
+		has_undirected = has_undirected || entry.second;
+	}
+	auto restrict = [&](const GqlPatternElement &element, GqlEdgeDirection direction, EdgeKind kind,
+	                    vector<Variant> &variants) {
+		if (kind == EdgeKind::ALL || (kind == EdgeKind::DIRECTED && !has_undirected)) {
+			variants.push_back({direction});
+			return;
+		}
+		if (!element.labels.empty()) {
+			// An edge has one type, so a label decides whether the pattern can match it.
+			bool undirected = false;
+			for (const auto &label : element.labels) {
+				auto entry = edge_types.undirected.find(label.value);
+				undirected = undirected || (entry != edge_types.undirected.end() && entry->second);
 			}
+			if (undirected == (kind == EdgeKind::UNDIRECTED)) {
+				variants.push_back({direction});
+			}
+			return;
+		}
+		for (const auto &entry : edge_types.undirected) {
+			if (entry.second == (kind == EdgeKind::UNDIRECTED)) {
+				variants.push_back({direction, true, entry.first});
+			}
+		}
+	};
+	auto edge_variants_of = [&](const GqlPatternElement &element) {
+		vector<Variant> variants;
+		const auto right = GqlEdgeDirection::RIGHT;
+		const auto left = GqlEdgeDirection::LEFT;
+		switch (element.edge_direction) {
+		case GqlEdgeDirection::RIGHT:
+			restrict(element, right, EdgeKind::DIRECTED, variants);
+			break;
+		case GqlEdgeDirection::LEFT:
+			restrict(element, left, EdgeKind::DIRECTED, variants);
+			break;
+		case GqlEdgeDirection::ANY:
+			restrict(element, right, EdgeKind::ALL, variants);
+			restrict(element, left, EdgeKind::ALL, variants);
+			break;
+		// An undirected edge is stored from one endpoint to the other and matches in both orientations.
+		case GqlEdgeDirection::UNDIRECTED:
+			restrict(element, right, EdgeKind::UNDIRECTED, variants);
+			restrict(element, left, EdgeKind::UNDIRECTED, variants);
+			break;
+		case GqlEdgeDirection::LEFT_OR_UNDIRECTED:
+			restrict(element, left, EdgeKind::ALL, variants);
+			restrict(element, right, EdgeKind::UNDIRECTED, variants);
+			break;
+		case GqlEdgeDirection::UNDIRECTED_OR_RIGHT:
+			restrict(element, right, EdgeKind::ALL, variants);
+			restrict(element, left, EdgeKind::UNDIRECTED, variants);
+			break;
+		case GqlEdgeDirection::LEFT_OR_RIGHT:
+			restrict(element, right, EdgeKind::DIRECTED, variants);
+			restrict(element, left, EdgeKind::DIRECTED, variants);
+			break;
+		}
+		if (variants.empty()) {
+			variants.push_back({GqlEdgeDirection::RIGHT, true, GQL_NO_EDGE_TYPE});
+		}
+		return variants;
+	};
+
+	// A quantified edge runs in one direction over one edge type. When each repetition may choose another,
+	// the repetitions become fixed edges, one statement per path length.
+	vector<GqlMatchStatement> statements {statement};
+	vector<GqlMatchStatement> unrolled;
+	while (!statements.empty()) {
+		auto candidate = std::move(statements.back());
+		statements.pop_back();
+		bool found = false;
+		for (idx_t pattern_index = 0; pattern_index < candidate.patterns.size() && !found; pattern_index++) {
+			auto &elements = candidate.patterns[pattern_index].elements;
+			for (idx_t element_index = 0; element_index < elements.size(); element_index++) {
+				const auto element = elements[element_index];
+				if (element.type != GqlPatternElementType::EDGE || !element.quantified ||
+				    edge_variants_of(element).size() < 2) {
+					continue;
+				}
+				if (element.unbounded || element.shortest || !element.variable.IsEmpty() ||
+				    element.minimum_repetitions == 0) {
+					throw NotImplementedException(
+					    "GQL quantified edge pattern whose repetitions may run in different directions or over "
+					    "different edge types, unless it is bounded, repeats at least once, and is not a path search");
+				}
+				for (idx_t length = element.minimum_repetitions; length <= element.maximum_repetitions; length++) {
+					if (statements.size() + unrolled.size() >= GQL_MAX_FINITE_PATH_ALTERNATIVES) {
+						throw BinderException("GQL any-direction patterns produce more than 64 native alternatives");
+					}
+					GqlMatchStatement branch(candidate);
+					auto &branch_elements = branch.patterns[pattern_index].elements;
+					vector<GqlPatternElement> hops;
+					for (idx_t hop = 0; hop < length; hop++) {
+						if (hop > 0) {
+							GqlPatternElement vertex;
+							vertex.type = GqlPatternElementType::VERTEX;
+							vertex.source = element.source;
+							hops.push_back(std::move(vertex));
+						}
+						auto edge = element;
+						edge.quantified = false;
+						edge.minimum_repetitions = 1;
+						edge.maximum_repetitions = 1;
+						hops.push_back(std::move(edge));
+					}
+					branch_elements.erase(branch_elements.begin() + element_index);
+					branch_elements.insert(branch_elements.begin() + element_index, hops.begin(), hops.end());
+					statements.push_back(std::move(branch));
+				}
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			unrolled.push_back(std::move(candidate));
 		}
 	}
 
 	vector<GqlLogicalPlan> result;
-	result.reserve(alternative_count);
-	for (idx_t alternative = 0; alternative < alternative_count; alternative++) {
-		GqlMatchStatement branch(statement);
-		auto selection = alternative;
-		for (const auto &location : any_direction_elements) {
-			auto &element = branch.patterns[location.first].elements[location.second];
-			element.edge_direction = selection % 2 == 0 ? GqlEdgeDirection::RIGHT : GqlEdgeDirection::LEFT;
-			selection /= 2;
+	for (auto &unrolled_statement : unrolled) {
+		vector<pair<idx_t, idx_t>> edge_locations;
+		vector<vector<Variant>> edge_variants;
+		idx_t alternative_count = 1;
+		for (idx_t pattern_index = 0; pattern_index < unrolled_statement.patterns.size(); pattern_index++) {
+			const auto &pattern = unrolled_statement.patterns[pattern_index];
+			for (idx_t element_index = 0; element_index < pattern.elements.size(); element_index++) {
+				const auto &element = pattern.elements[element_index];
+				if (element.type != GqlPatternElementType::EDGE) {
+					continue;
+				}
+				auto variants = edge_variants_of(element);
+				if (variants.size() == 1 && !variants[0].replace_labels &&
+				    variants[0].direction == element.edge_direction) {
+					continue;
+				}
+				if ((result.size() + alternative_count * variants.size()) > GQL_MAX_FINITE_PATH_ALTERNATIVES) {
+					throw BinderException("GQL any-direction patterns produce more than 64 native alternatives");
+				}
+				alternative_count *= variants.size();
+				edge_locations.emplace_back(pattern_index, element_index);
+				edge_variants.push_back(std::move(variants));
+			}
 		}
-		result.push_back(Bind(branch));
+		for (idx_t alternative = 0; alternative < alternative_count; alternative++) {
+			GqlMatchStatement branch(unrolled_statement);
+			auto selection = alternative;
+			for (idx_t index = 0; index < edge_locations.size(); index++) {
+				auto &element = branch.patterns[edge_locations[index].first].elements[edge_locations[index].second];
+				const auto &variant = edge_variants[index][selection % edge_variants[index].size()];
+				selection /= edge_variants[index].size();
+				element.edge_direction = variant.direction;
+				if (variant.replace_labels) {
+					GqlIdentifier label;
+					label.value = variant.label;
+					label.source = element.source;
+					element.labels = {std::move(label)};
+				}
+			}
+			result.push_back(Bind(branch));
+		}
 	}
 	return result;
 }
@@ -1459,6 +1610,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 				bound_edge.allocation_index = edge_index;
 				bound_edge.source_vertex = edge.source_vertex;
 				bound_edge.target_vertex = edge.target_vertex;
+				bound_edge.undirected = edge.undirected;
 				bound_edge.source = edge.source;
 				for (const auto &label : edge.labels) {
 					bound_edge.labels.push_back(label.value);

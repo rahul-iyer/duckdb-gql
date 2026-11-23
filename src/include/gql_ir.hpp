@@ -132,6 +132,7 @@ struct GqlBoundInsertVertex {
 
 struct GqlBoundInsertEdge {
 	idx_t allocation_index = DConstants::INVALID_INDEX;
+	bool undirected = false;
 	idx_t source_vertex = DConstants::INVALID_INDEX;
 	idx_t target_vertex = DConstants::INVALID_INDEX;
 	vector<string> labels;

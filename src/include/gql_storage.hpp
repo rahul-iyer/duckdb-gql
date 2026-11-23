@@ -46,6 +46,8 @@ string GqlStatementSchema(ClientContext &context, const string &at_schema, bool 
 string GqlCatalogObjectName(const string &schema, const string &name);
 //! Sets condition to SQL that holds when an edge's endpoints have the node types its edge type names, given SQL
 //! for the edge's type and its endpoints' label lists. Returns false for an open graph, whose edges may join any nodes.
+//! Whether each edge label of a typed graph names an undirected edge type; empty for a graph without a type.
+case_insensitive_map_t<bool> GqlEdgeTypeDirections(ClientContext &context, const string &graph_name);
 bool GqlTypedEdgeEndpointCondition(ClientContext &context, uint64_t graph_id, const string &edge_type,
                                    const string &source_labels, const string &target_labels, string &condition);
 

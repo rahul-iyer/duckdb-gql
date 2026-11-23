@@ -57,10 +57,22 @@ struct GqlInsertElement {
 struct GqlInsertEdge : GqlInsertElement {
 	idx_t source_vertex = 0;
 	idx_t target_vertex = 0;
+	//! Written ~[ ]~; stored from its left node to its right node.
+	bool undirected = false;
 };
 
 enum class GqlPatternElementType : uint8_t { VERTEX, EDGE };
-enum class GqlEdgeDirection : uint8_t { RIGHT, LEFT, ANY };
+//! The edges an edge pattern matches. ANY (-[ ]-) matches every edge in either orientation; UNDIRECTED (~[ ]~)
+//! matches only edges of undirected types; LEFT_OR_RIGHT (<-[ ]->) matches only directed edges.
+enum class GqlEdgeDirection : uint8_t {
+	RIGHT,
+	LEFT,
+	ANY,
+	UNDIRECTED,
+	LEFT_OR_UNDIRECTED,
+	UNDIRECTED_OR_RIGHT,
+	LEFT_OR_RIGHT
+};
 
 struct GqlPatternElement {
 	GqlPatternElementType type = GqlPatternElementType::VERTEX;

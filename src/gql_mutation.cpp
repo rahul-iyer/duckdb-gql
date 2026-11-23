@@ -519,7 +519,9 @@ static Value ColumnNames(const vector<string> &columns) {
 //! Fails the command when an edge it inserted, or an edge at a node whose labels it changed, joins nodes of types
 //! the typed graph's edge type does not name. The table holds no rows and is dropped with the snapshot.
 static void CheckEdgeEndpoints(vector<unique_ptr<SQLStatement>> &statements, const string &snapshot_name,
-                               const vector<string> &edge_columns, const vector<string> &node_columns) {
+                               const vector<string> &edge_columns, const vector<string> &node_columns,
+                               const vector<string> &undirected_labels = {},
+                               const vector<string> &directed_labels = {}) {
 	if (edge_columns.empty() && node_columns.empty()) {
 		return;
 	}
@@ -529,7 +531,8 @@ static void CheckEdgeEndpoints(vector<unique_ptr<SQLStatement>> &statements, con
 	info->temporary = true;
 	auto select = make_uniq<SelectNode>();
 	select->from_table = FunctionTable("gql_edge_endpoint_check",
-	                                   {Value(snapshot_name), ColumnNames(edge_columns), ColumnNames(node_columns)},
+	                                   {Value(snapshot_name), ColumnNames(edge_columns), ColumnNames(node_columns),
+	                                    ColumnNames(undirected_labels), ColumnNames(directed_labels)},
 	                                   "gql_edge_endpoint_check");
 	vector<unique_ptr<ParsedExpression>> message;
 	message.push_back(Constant(Value("GQL edge of type '")));
@@ -993,10 +996,31 @@ static vector<string> ReadColumnNames(const Value &value) {
 //! The edges of a typed graph that a mutation inserted or attached to relabeled nodes, and whose endpoints do not
 //! have the node types their edge type names. Arguments name a snapshot and its edge and node ID columns.
 static unique_ptr<TableRef> EdgeEndpointCheckBindReplace(ClientContext &context, TableFunctionBindInput &input) {
-	if (input.inputs.size() != 3 || input.inputs[0].IsNull() || input.inputs[1].IsNull() || input.inputs[2].IsNull()) {
-		throw BinderException("GQL edge endpoint check requires a snapshot and its edge and node columns");
+	if (input.inputs.size() != 5) {
+		throw BinderException("GQL edge endpoint check requires a snapshot, its edge and node columns, and the "
+		                      "labels of inserted undirected and directed edges");
+	}
+	for (const auto &value : input.inputs) {
+		if (value.IsNull()) {
+			throw BinderException("GQL edge endpoint check arguments must not be NULL");
+		}
 	}
 	auto graph = LoadSelectedGraph(context);
+	// An edge type is directed or undirected, and so is every edge of it.
+	auto directions = GqlEdgeTypeDirections(context, GqlGetSelectedGraph(context));
+	for (const auto &label : ReadColumnNames(input.inputs[3])) {
+		auto entry = directions.find(label);
+		if (entry == directions.end() || !entry->second) {
+			throw BinderException("GQL INSERT of an undirected edge requires an undirected edge type; '%s' is not one",
+			                      label);
+		}
+	}
+	for (const auto &label : ReadColumnNames(input.inputs[4])) {
+		auto entry = directions.find(label);
+		if (entry != directions.end() && entry->second) {
+			throw BinderException("GQL edge type '%s' is undirected; insert its edges with ~[ ]~", label);
+		}
+	}
 	auto snapshot = "temp.main." + GqlQuoteIdentifier(input.inputs[0].GetValue<string>());
 	auto edge_key = "e." + GqlQuoteIdentifier(graph.edge.key_column);
 	auto edge_source = "e." + GqlQuoteIdentifier(graph.edge_source_column);
@@ -1031,10 +1055,11 @@ static unique_ptr<TableRef> EdgeEndpointCheckBindReplace(ClientContext &context,
 }
 
 TableFunction GqlEdgeEndpointCheckFunction() {
-	TableFunction function(
-	    "gql_edge_endpoint_check",
-	    {LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR)},
-	    nullptr, nullptr);
+	TableFunction function("gql_edge_endpoint_check",
+	                       {LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR),
+	                        LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR),
+	                        LogicalType::LIST(LogicalType::VARCHAR)},
+	                       nullptr, nullptr);
 	function.bind_replace = EdgeEndpointCheckBindReplace;
 	return function;
 }
@@ -1219,11 +1244,16 @@ vector<unique_ptr<SQLStatement>> GqlLowerInsert(const GqlInsertStatement &input)
 		statements.push_back(LowerInsertVertex(snapshot_name, index, insert.vertices[index]));
 	}
 	vector<string> edge_columns;
+	vector<string> edge_labels[2];
 	for (idx_t index = 0; index < insert.edges.size(); index++) {
-		statements.push_back(LowerInsertEdge(snapshot_name, index, insert.edges[index]));
+		const auto &edge = insert.edges[index];
+		statements.push_back(LowerInsertEdge(snapshot_name, index, edge));
 		edge_columns.push_back("edge_id_" + to_string(index));
+		for (const auto &label : edge.labels) {
+			edge_labels[edge.undirected ? 0 : 1].push_back(label.value);
+		}
 	}
-	CheckEdgeEndpoints(statements, snapshot_name, edge_columns, {});
+	CheckEdgeEndpoints(statements, snapshot_name, edge_columns, {}, edge_labels[0], edge_labels[1]);
 	statements.push_back(UpdateGraphVersionAlways());
 	statements.push_back(DropSnapshot(snapshot_name));
 	if (!insert.return_projections.empty()) {
@@ -1362,11 +1392,15 @@ vector<unique_ptr<SQLStatement>> GqlLowerMatchInsert(const vector<GqlLogicalPlan
 		}
 	}
 	vector<string> edge_columns;
+	vector<string> edge_labels[2];
 	for (const auto &edge : insert.edges) {
 		statements.push_back(LowerMatchInsertEdge(ids_snapshot, insert, edge));
 		edge_columns.push_back("edge_id_" + to_string(edge.allocation_index));
+		for (const auto &label : edge.labels) {
+			edge_labels[edge.undirected ? 0 : 1].push_back(label);
+		}
 	}
-	CheckEdgeEndpoints(statements, ids_snapshot, edge_columns, {});
+	CheckEdgeEndpoints(statements, ids_snapshot, edge_columns, {}, edge_labels[0], edge_labels[1]);
 	statements.push_back(UpdateGraphVersion(ids_snapshot));
 	statements.push_back(DropSnapshot(ids_snapshot));
 	statements.push_back(DropSnapshot(match_snapshot));
