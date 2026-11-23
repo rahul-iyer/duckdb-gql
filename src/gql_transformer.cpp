@@ -996,13 +996,62 @@ std::any GqlTransformer::visitSessionResetCommand(GQLParser::SessionResetCommand
 	} else if (arguments && arguments->SCHEMA()) {
 		statement =
 		    make_shared_ptr<GqlSessionResetStatement>(GqlStatementType::SESSION_RESET_SCHEMA, SourceRange(*context));
-	} else if (!arguments || arguments->CHARACTERISTICS()) {
+	} else if (arguments && arguments->TIME()) {
+		statement =
+		    make_shared_ptr<GqlSessionResetStatement>(GqlStatementType::SESSION_RESET_TIME_ZONE, SourceRange(*context));
+	} else if (arguments && arguments->PARAMETERS()) {
+		statement = make_shared_ptr<GqlSessionResetParametersStatement>(SourceRange(*context), string());
+	} else if (arguments && arguments->sessionParameterSpecification()) {
+		statement = make_shared_ptr<GqlSessionResetParametersStatement>(
+		    SourceRange(*context), arguments->sessionParameterSpecification()->getText().substr(1));
+	} else {
 		// With no arguments, SESSION RESET resets every session characteristic.
 		statement = make_shared_ptr<GqlSessionResetStatement>(GqlStatementType::SESSION_RESET_CHARACTERISTICS,
 		                                                      SourceRange(*context));
-	} else {
-		Unsupported(*context, "SESSION RESET of parameters or time zone");
 	}
+	return {};
+}
+
+std::any GqlTransformer::visitSessionCloseCommand(GQLParser::SessionCloseCommandContext *context) {
+	// A session cannot end its own connection, so closing it resets its characteristics.
+	statement = make_shared_ptr<GqlSessionResetStatement>(GqlStatementType::SESSION_RESET_CHARACTERISTICS,
+	                                                      SourceRange(*context));
+	return {};
+}
+
+std::any GqlTransformer::visitSessionSetTimeZoneClause(GQLParser::SessionSetTimeZoneClauseContext *context) {
+	auto value = context->setTimeZoneValue();
+	if (!value || !value->timeZoneString()) {
+		Unsupported(*context, "time zone value");
+		return {};
+	}
+	statement = make_shared_ptr<GqlSessionSetTimeZoneStatement>(SourceRange(*context),
+	                                                            UnquoteString(value->timeZoneString()->getText()));
+	return {};
+}
+
+std::any
+GqlTransformer::visitSessionSetValueParameterClause(GQLParser::SessionSetValueParameterClauseContext *context) {
+	auto name = context->sessionSetParameterName();
+	auto initializer = context->optTypedValueInitializer();
+	if (!name || !name->sessionParameterSpecification() || !initializer || !initializer->valueInitializer()) {
+		Unsupported(*context, "session parameter form");
+		return {};
+	}
+	shared_ptr<GqlExpression> expression;
+	if (!TransformExpression(*initializer->valueInitializer()->valueExpression(), expression)) {
+		if (!statement) {
+			Unsupported(*context, "session parameter value");
+		}
+		return {};
+	}
+	auto set_value = make_shared_ptr<GqlSessionSetValueStatement>(
+	    SourceRange(*context), name->sessionParameterSpecification()->getText().substr(1), std::move(expression));
+	set_value->if_not_exists = name->IF() != nullptr;
+	if (auto type = initializer->valueType()) {
+		set_value->value_type = type->getText();
+	}
+	statement = std::move(set_value);
 	return {};
 }
 

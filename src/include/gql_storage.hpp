@@ -27,6 +27,10 @@ TableFunction GqlDropGraphTypeFunction();
 TableFunction GqlSchemasFunction();
 TableFunction GqlGraphTypesFunction();
 TableFunction GqlFocusGraphFunction();
+TableFunction GqlSetSessionValueFunction();
+TableFunction GqlResetSessionParametersFunction();
+//! The session parameters set with SESSION SET VALUE, by name.
+unordered_map<string, Value> GqlGetSessionParameters(ClientContext &context);
 
 //! The session's graph, or the graph a USE clause focuses the running statement on.
 string GqlGetSelectedGraph(ClientContext &context);

@@ -34,6 +34,9 @@ private:
 	std::any visitCreateSchemaStatement(GQLParser::CreateSchemaStatementContext *context) override;
 	std::any visitDropSchemaStatement(GQLParser::DropSchemaStatementContext *context) override;
 	std::any visitSessionSetSchemaClause(GQLParser::SessionSetSchemaClauseContext *context) override;
+	std::any visitSessionSetTimeZoneClause(GQLParser::SessionSetTimeZoneClauseContext *context) override;
+	std::any visitSessionSetValueParameterClause(GQLParser::SessionSetValueParameterClauseContext *context) override;
+	std::any visitSessionCloseCommand(GQLParser::SessionCloseCommandContext *context) override;
 
 	shared_ptr<GqlStatement> TransformStatement(GQLParser::GqlProgramContext &root);
 	static bool TransformSchemaText(const string &text, string &result);

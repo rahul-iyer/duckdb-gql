@@ -43,6 +43,8 @@ struct GqlClientState : ClientContextState {
 	string graph_name;
 	//! The session's current schema; the home schema is the root.
 	string schema_name = "/";
+	//! Session parameters set with SESSION SET VALUE, by name as written.
+	unordered_map<string, Value> parameters;
 	string running_query;
 	//! A USE focus holds while the statements lowered from its query run: as one query when
 	//! DuckDB runs the expansion together, or as several queries sharing its text otherwise.
@@ -64,6 +66,10 @@ string GqlGetSelectedGraph(ClientContext &context) {
 		return state->focus_graph;
 	}
 	return state->graph_name;
+}
+
+unordered_map<string, Value> GqlGetSessionParameters(ClientContext &context) {
+	return GetClientState(context)->parameters;
 }
 
 string GqlGetSessionSchema(ClientContext &context) {
@@ -1935,7 +1941,76 @@ static void ResetSession(ClientContext &context, TableFunctionInput &input, Data
 	auto gql_state = GetClientState(context);
 	gql_state->schema_name = "/";
 	gql_state->graph_name.clear();
+	gql_state->parameters.clear();
 	EmitCommandResult(output, state, "/");
+}
+
+struct SessionValueBindData : TableFunctionData {
+	SessionValueBindData(string name_p, Value value_p, bool conditional_p)
+	    : name(std::move(name_p)), value(std::move(value_p)), conditional(conditional_p) {
+	}
+
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<SessionValueBindData>(name, value, conditional);
+	}
+
+	bool Equals(const FunctionData &other_p) const override {
+		auto other = dynamic_cast<const SessionValueBindData *>(&other_p);
+		return other && name == other->name && Value::NotDistinctFrom(value, other->value) &&
+		       conditional == other->conditional;
+	}
+
+	string name;
+	Value value;
+	bool conditional;
+};
+
+static unique_ptr<FunctionData> SessionValueBind(ClientContext &, TableFunctionBindInput &input,
+                                                 vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs.size() != 3 || input.inputs[0].IsNull() || input.inputs[2].IsNull()) {
+		throw BinderException("A session parameter name and value are required");
+	}
+	names = {"success", "parameter_name"};
+	return_types = {LogicalType::BOOLEAN, LogicalType::VARCHAR};
+	return make_uniq<SessionValueBindData>(input.inputs[0].GetValue<string>(), input.inputs[1],
+	                                       input.inputs[2].GetValue<bool>());
+}
+
+static void SetSessionValue(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	auto &data = input.bind_data->Cast<SessionValueBindData>();
+	auto &parameters = GetClientState(context)->parameters;
+	// IF NOT EXISTS keeps a value already set.
+	if (!data.conditional || parameters.find(data.name) == parameters.end()) {
+		parameters[data.name] = data.value;
+	}
+	EmitCommandResult(output, state, data.name);
+}
+
+static unique_ptr<FunctionData> ResetParametersBind(ClientContext &, TableFunctionBindInput &input,
+                                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
+	names = {"success", "parameter_name"};
+	return_types = {LogicalType::BOOLEAN, LogicalType::VARCHAR};
+	return make_uniq<CommandBindData>(
+	    input.inputs.empty() || input.inputs[0].IsNull() ? string() : input.inputs[0].GetValue<string>(), false);
+}
+
+static void ResetParameters(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	auto &data = input.bind_data->Cast<CommandBindData>();
+	auto &parameters = GetClientState(context)->parameters;
+	if (data.graph_name.empty()) {
+		parameters.clear();
+	} else {
+		parameters.erase(data.graph_name);
+	}
+	EmitCommandResult(output, state, data.graph_name);
 }
 
 struct FocusGraphBindData : TableFunctionData {
@@ -2525,6 +2600,16 @@ static unique_ptr<FunctionData> GraphTypeCommandBind(ClientContext &context, Tab
 TableFunction GqlDropGraphTypeFunction() {
 	return SingleRowCommand("gql_drop_graph_type", {LogicalType::VARCHAR, LogicalType::BOOLEAN}, DropGraphType,
 	                        GraphTypeCommandBind);
+}
+
+TableFunction GqlSetSessionValueFunction() {
+	return SingleRowCommand("gql_set_session_value", {LogicalType::VARCHAR, LogicalType::ANY, LogicalType::BOOLEAN},
+	                        SetSessionValue, SessionValueBind);
+}
+
+TableFunction GqlResetSessionParametersFunction() {
+	return SingleRowCommand("gql_reset_session_parameters", {LogicalType::VARCHAR}, ResetParameters,
+	                        ResetParametersBind);
 }
 
 TableFunction GqlFocusGraphFunction() {

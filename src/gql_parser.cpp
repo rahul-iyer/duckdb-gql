@@ -6,6 +6,7 @@
 #include "antlr4-runtime.h"
 
 #include <algorithm>
+#include <cmath>
 #include <regex>
 
 #ifdef INVALID_INDEX
@@ -16,6 +17,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/main/connection.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/tableref/emptytableref.hpp"
@@ -293,7 +295,7 @@ static bool StartsWithGqlCommand(const string &query) {
 	return StartsWithGqlKeywords(query, {"CREATE", "GRAPH"}) || StartsWithGqlSchemaCommand(query) ||
 	       StartsWithGqlKeywords(query, {"CREATE", "OR", "REPLACE", "GRAPH"}) ||
 	       StartsWithGqlKeywords(query, {"CREATE", "OR", "REPLACE", "PROPERTY", "GRAPH"}) ||
-	       StartsWithGqlKeywords(query, {"SESSION", "SET", "SCHEMA"}) ||
+	       StartsWithGqlKeywords(query, {"SESSION", "SET"}) || StartsWithGqlKeywords(query, {"SESSION", "CLOSE"}) ||
 	       StartsWithGqlKeywords(query, {"SESSION", "RESET"}) || StartsWithGqlKeywords(query, {"AT"}) ||
 	       // SQL's USE names only a database; a GQL USE clause precedes the statement it focuses.
 	       (StartsWithGqlKeywords(query, {"USE"}) &&
@@ -2367,6 +2369,32 @@ static void AppendKeyLabelPayload(vector<Value> &parameters, const vector<GqlGra
 	parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(names)));
 }
 
+//! Computes a session parameter's value as the query RETURN <expression> would, cast to its
+//! declared type. The value is fixed when it is set.
+static Value EvaluateSessionValue(ClientContext &context, const GqlSessionSetValueStatement &set_value) {
+	GqlMatchStatement query(set_value.source);
+	GqlProjection projection;
+	projection.expression = set_value.expression;
+	projection.alias.value = "value";
+	query.projections.push_back(std::move(projection));
+	GqlQueryClause return_clause;
+	return_clause.type = GqlQueryClauseType::RETURN;
+	return_clause.source = set_value.source;
+	query.clauses.push_back(std::move(return_clause));
+	GqlBinder binder;
+	auto sql = GqlLowerSelect(binder.BindAlternatives(query))->ToString();
+	if (!set_value.value_type.empty()) {
+		sql = "SELECT CAST(value AS " + GqlTypedPropertyDuckType(StringUtil::Upper(set_value.value_type)) + ") FROM (" +
+		      sql + ") __gql_session_value(value)";
+	}
+	Connection connection(*context.db);
+	auto values = GqlQuery(connection, sql);
+	if (values->RowCount() != 1) {
+		throw InvalidInputException("GQL session parameter value must be a single value");
+	}
+	return values->GetValue(0, 0);
+}
+
 ParserExtensionPlanResult GqlPlan(ParserExtensionInfo *, ClientContext &context,
                                   unique_ptr<ParserExtensionParseData> parse_data) {
 	auto gql_ptr = dynamic_cast<GqlParseData *>(parse_data.get());
@@ -2497,6 +2525,21 @@ ParserExtensionPlanResult GqlPlan(ParserExtensionInfo *, ClientContext &context,
 	case GqlStatementType::SESSION_RESET_CHARACTERISTICS:
 		result.function = GqlResetSessionFunction();
 		return result;
+	case GqlStatementType::SESSION_SET_VALUE: {
+		auto &set_value = statement.Cast<GqlSessionSetValueStatement>();
+		result.function = GqlSetSessionValueFunction();
+		result.parameters.emplace_back(set_value.name);
+		result.parameters.push_back(EvaluateSessionValue(context, set_value));
+		result.parameters.emplace_back(set_value.if_not_exists);
+		return result;
+	}
+	case GqlStatementType::SESSION_RESET_PARAMETERS:
+		result.function = GqlResetSessionParametersFunction();
+		result.parameters.emplace_back(statement.Cast<GqlSessionResetParametersStatement>().name);
+		return result;
+	case GqlStatementType::SESSION_SET_TIME_ZONE:
+	case GqlStatementType::SESSION_RESET_TIME_ZONE:
+		throw InternalException("GQL session time zones require DuckDB parser-override lowering");
 	case GqlStatementType::ANALYZE_GRAPH:
 		result.function = GqlAnalyzeGraphFunction();
 		result.parameters.emplace_back(statement.Cast<GqlAnalyzeGraphStatement>().graph_name.value);
@@ -2805,6 +2848,113 @@ static unique_ptr<SQLStatement> LowerCompositeQuery(const GqlCompositeQueryState
 	return std::move(statement);
 }
 
+//! Writes a session parameter's value as a GQL literal.
+static string SessionValueLiteral(const Value &value) {
+	if (value.IsNull()) {
+		return "NULL";
+	}
+	switch (value.type().id()) {
+	case LogicalTypeId::BOOLEAN:
+		return value.GetValue<bool>() ? "TRUE" : "FALSE";
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::DECIMAL:
+		return value.ToString();
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE: {
+		auto number = value.GetValue<double>();
+		if (std::isnan(number) || std::isinf(number)) {
+			break;
+		}
+		// An approximate numeric literal has an exponent; 7.0 alone would be exact.
+		auto text = value.ToString();
+		if (text.find_first_of("eE") == string::npos) {
+			text += "E0";
+		}
+		return text;
+	}
+	case LogicalTypeId::VARCHAR:
+		return "'" + StringUtil::Replace(value.GetValue<string>(), "'", "''") + "'";
+	case LogicalTypeId::LIST: {
+		vector<string> elements;
+		for (const auto &element : ListValue::GetChildren(value)) {
+			elements.push_back(SessionValueLiteral(element));
+		}
+		return "[" + StringUtil::Join(elements, ", ") + "]";
+	}
+	default:
+		break;
+	}
+	throw NotImplementedException("GQL session parameter values of type %s are not supported", value.type().ToString());
+}
+
+//! Replaces each $name that names a session parameter with its value. A SESSION command's
+//! own parameter, the first one it names, is the target and keeps its name.
+static string SubstituteSessionParameters(const string &query, const unordered_map<string, Value> &parameters) {
+	if (parameters.empty() || query.find('$') == string::npos) {
+		return query;
+	}
+	bool skip_target = StartsWithGqlKeywords(query, {"SESSION"});
+	string result;
+	char quote = '\0';
+	for (idx_t index = 0; index < query.size(); index++) {
+		auto character = query[index];
+		auto next = index + 1 < query.size() ? query[index + 1] : '\0';
+		if (quote) {
+			result += character;
+			if (character == quote) {
+				quote = '\0';
+			}
+			continue;
+		}
+		if (character == '\'' || character == '"' || character == '`') {
+			quote = character;
+			result += character;
+			continue;
+		}
+		if (character == '-' && next == '-') {
+			auto end = query.find('\n', index);
+			end = end == string::npos ? query.size() : end;
+			result += query.substr(index, end - index);
+			index = end - 1;
+			continue;
+		}
+		if (character == '/' && next == '*') {
+			auto end = query.find("*/", index + 2);
+			end = end == string::npos ? query.size() : end + 2;
+			result += query.substr(index, end - index);
+			index = end - 1;
+			continue;
+		}
+		if (character != '$' || next == '$') {
+			result += character;
+			continue;
+		}
+		auto end = index + 1;
+		while (end < query.size() && (std::isalnum(static_cast<unsigned char>(query[end])) || query[end] == '_')) {
+			end++;
+		}
+		auto name = query.substr(index + 1, end - index - 1);
+		auto entry = parameters.find(name);
+		if (name.empty() || skip_target || entry == parameters.end()) {
+			skip_target = skip_target && name.empty();
+			result += query.substr(index, end - index);
+		} else {
+			result += "(" + SessionValueLiteral(entry->second) + ")";
+		}
+		index = end - 1;
+	}
+	return result;
+}
+
 ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &query, ParserOptions &options) {
 	auto queries = SplitGqlOverrideQueries(query);
 	if (queries.size() > 1) {
@@ -2873,7 +3023,9 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 	if (!StartsWithGqlCommand(query)) {
 		return ParserOverrideResult();
 	}
-	auto parsed = GqlParse(nullptr, query);
+	auto parsed = GqlParse(nullptr, options.context
+	                                    ? SubstituteSessionParameters(query, GqlGetSessionParameters(*options.context))
+	                                    : query);
 	if (parsed.type == ParserExtensionResultType::DISPLAY_EXTENSION_ERROR) {
 		throw ParserException::SyntaxError(query, parsed.error, parsed.error_location);
 	}
@@ -2963,6 +3115,31 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 				statement->stmt_location = QueryLocation(0, query.size());
 			}
 			return focus(std::move(parser.statements));
+		}
+		// The session time zone is DuckDB's TimeZone setting.
+		auto type = gql_ptr->statement->type;
+		// Resetting every characteristic leaves the time zone alone when there is no TimeZone setting.
+		Value time_zone;
+		const bool has_time_zone =
+		    options.context && options.context->TryGetCurrentSetting(Identifier("TimeZone"), time_zone);
+		if (type == GqlStatementType::SESSION_SET_TIME_ZONE || type == GqlStatementType::SESSION_RESET_TIME_ZONE ||
+		    (type == GqlStatementType::SESSION_RESET_CHARACTERISTICS && has_time_zone)) {
+			Parser parser(options);
+			parser.ParseQuery(
+			    type == GqlStatementType::SESSION_SET_TIME_ZONE
+			        ? "SET TimeZone = " +
+			              GqlQuoteLiteral(gql_ptr->statement->Cast<GqlSessionSetTimeZoneStatement>().time_zone)
+			        : "RESET TimeZone");
+			vector<unique_ptr<SQLStatement>> statements;
+			statements.push_back(std::move(parser.statements[0]));
+			if (type == GqlStatementType::SESSION_RESET_CHARACTERISTICS) {
+				statements.push_back(make_uniq<ExtensionStatement>(GqlParserExtension(), std::move(parsed.parse_data)));
+			}
+			for (auto &statement : statements) {
+				statement->query = query;
+				statement->stmt_location = QueryLocation(0, query.size());
+			}
+			return ParserOverrideResult(std::move(statements));
 		}
 		if (gql_ptr->statement->type == GqlStatementType::COMPOSITE_QUERY) {
 			auto statement = LowerCompositeQuery(gql_ptr->statement->Cast<GqlCompositeQueryStatement>(), options);

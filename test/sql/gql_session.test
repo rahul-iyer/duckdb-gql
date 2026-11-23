@@ -1,0 +1,176 @@
+# name: test/sql/gql_session.test
+# description: ISO GQL session parameters, time zone, reset, and close
+# group: [gql]
+
+require duckgql
+
+require icu
+
+# SESSION SET VALUE fixes a value that later statements read as $name.
+query IT
+SESSION SET VALUE $x = 1 + 2
+----
+true	x
+
+query I
+RETURN $x AS x
+----
+3
+
+statement ok
+SESSION SET VALUE $name = 'O''Brien'
+
+query TI
+RETURN $name AS n, $x * 2 AS y
+----
+O'Brien	6
+
+# IF NOT EXISTS keeps a value already set.
+statement ok
+SESSION SET VALUE IF NOT EXISTS $x = 99
+
+query I
+RETURN $x AS x
+----
+3
+
+# A declared type casts the value.
+statement ok
+SESSION SET VALUE $d :: FLOAT64 = 7
+
+query RR
+RETURN $d AS d, $d + 1 AS e
+----
+7.0	8.0
+
+statement ok
+SESSION SET VALUE $l = [1, 2, 3]
+
+query I
+FOR v IN $l RETURN sum(v) AS s
+----
+6
+
+# Values may read other session parameters when they are set.
+statement ok
+SESSION SET VALUE $y = $x + 1
+
+query I
+RETURN $y AS y
+----
+4
+
+# Session parameters apply in graph queries too.
+statement ok
+CREATE GRAPH g { (Person :Person {id INT64 NOT NULL, name STRING}) }
+
+statement ok
+SESSION SET GRAPH g
+
+statement ok
+INSERT (:Person {id: 3, name: 'Cy'})
+
+query T
+MATCH (p:Person) WHERE p.id = $x RETURN p.name
+----
+Cy
+
+# SQL text is never rewritten.
+query T
+SELECT '$x' AS sql_text
+----
+$x
+
+# SESSION RESET removes one parameter or all of them.
+statement ok
+SESSION RESET $x
+
+statement error
+RETURN $x AS x
+----
+<REGEX>:.*Values were not provided for the following parameters: x.*
+
+query I
+RETURN $y AS y
+----
+4
+
+statement ok
+SESSION RESET PARAMETERS
+
+statement error
+RETURN $y AS y
+----
+<REGEX>:.*Values were not provided for the following parameters: y.*
+
+statement ok
+SESSION SET VALUE $z = 1
+
+statement ok
+SESSION RESET ALL PARAMETERS
+
+statement error
+RETURN $z AS z
+----
+<REGEX>:.*Values were not provided.*
+
+# The session time zone is DuckDB's TimeZone setting.
+statement ok
+SESSION SET TIME ZONE 'UTC'
+
+query T
+SELECT current_setting('TimeZone')
+----
+UTC
+
+statement ok
+SESSION SET TIME ZONE 'Asia/Tokyo'
+
+query T
+SELECT current_setting('TimeZone')
+----
+Asia/Tokyo
+
+statement ok
+SESSION RESET TIME ZONE
+
+query I
+SELECT current_setting('TimeZone') <> 'Asia/Tokyo'
+----
+true
+
+# SESSION CLOSE and SESSION RESET reset every characteristic: schema, graph, time zone, and parameters.
+statement ok
+SESSION SET VALUE $z = 5
+
+statement ok
+SESSION SET TIME ZONE 'Asia/Tokyo'
+
+statement ok
+SESSION CLOSE
+
+query I
+SELECT current_setting('TimeZone') <> 'Asia/Tokyo'
+----
+true
+
+statement error
+RETURN $z AS z
+----
+<REGEX>:.*Values were not provided.*
+
+statement error
+MATCH (p) RETURN p
+----
+<REGEX>:.*No graph selected.*
+
+statement ok
+SESSION SET VALUE $z = 5
+
+statement ok
+SESSION RESET
+
+statement error
+RETURN $z AS z
+----
+<REGEX>:.*Values were not provided.*

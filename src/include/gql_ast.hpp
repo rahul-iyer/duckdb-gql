@@ -267,6 +267,10 @@ enum class GqlStatementType : uint8_t {
 	SESSION_SET_SCHEMA,
 	SESSION_RESET_SCHEMA,
 	SESSION_RESET_CHARACTERISTICS,
+	SESSION_SET_VALUE,
+	SESSION_RESET_PARAMETERS,
+	SESSION_SET_TIME_ZONE,
+	SESSION_RESET_TIME_ZONE,
 	COMPOSITE_QUERY,
 	INSERT,
 	MERGE,
@@ -454,6 +458,41 @@ public:
 	bool if_exists;
 };
 
+//! SESSION SET VALUE [IF NOT EXISTS] $name [[::] type] = expression
+class GqlSessionSetValueStatement final : public GqlStatement {
+public:
+	GqlSessionSetValueStatement(GqlSourceRange source_p, string name_p, shared_ptr<GqlExpression> expression_p)
+	    : GqlStatement(GqlStatementType::SESSION_SET_VALUE, std::move(source_p)), name(std::move(name_p)),
+	      expression(std::move(expression_p)) {
+	}
+
+	string name;
+	shared_ptr<GqlExpression> expression;
+	//! The declared value type as written, or empty.
+	string value_type;
+	bool if_not_exists = false;
+};
+
+//! SESSION RESET [ALL] PARAMETERS, or SESSION RESET [PARAMETER] $name when name is set.
+class GqlSessionResetParametersStatement final : public GqlStatement {
+public:
+	GqlSessionResetParametersStatement(GqlSourceRange source_p, string name_p)
+	    : GqlStatement(GqlStatementType::SESSION_RESET_PARAMETERS, std::move(source_p)), name(std::move(name_p)) {
+	}
+
+	string name;
+};
+
+class GqlSessionSetTimeZoneStatement final : public GqlStatement {
+public:
+	GqlSessionSetTimeZoneStatement(GqlSourceRange source_p, string time_zone_p)
+	    : GqlStatement(GqlStatementType::SESSION_SET_TIME_ZONE, std::move(source_p)),
+	      time_zone(std::move(time_zone_p)) {
+	}
+
+	string time_zone;
+};
+
 class GqlSessionSetSchemaStatement final : public GqlStatement {
 public:
 	GqlSessionSetSchemaStatement(GqlSourceRange source_p, string schema_p)
@@ -463,7 +502,8 @@ public:
 	string schema;
 };
 
-//! SESSION RESET SCHEMA, or SESSION RESET [ALL] CHARACTERISTICS when type is SESSION_RESET_CHARACTERISTICS.
+//! SESSION RESET SCHEMA, SESSION RESET TIME ZONE, or SESSION RESET [ALL] CHARACTERISTICS and
+//! SESSION CLOSE when type is SESSION_RESET_CHARACTERISTICS.
 class GqlSessionResetStatement final : public GqlStatement {
 public:
 	GqlSessionResetStatement(GqlStatementType type_p, GqlSourceRange source_p)
