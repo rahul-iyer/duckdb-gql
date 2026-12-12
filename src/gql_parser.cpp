@@ -30,6 +30,7 @@
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/simplified_token.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
+#include "cypher_transformer.hpp"
 #include "gql_binder.hpp"
 #include "gql_catalog.hpp"
 #include "gql_import.hpp"
@@ -287,6 +288,37 @@ static bool StartsWithGqlSchemaCommand(const string &query) {
 }
 
 // A GQL SELECT reads FROM a graph's MATCH. SQL is tried first for any other SELECT.
+static bool StartsWithCypherPrefix(const string &query, string &inner_query) {
+	idx_t offset = 0;
+	if (!StartsWithGqlKeywords(query, {"CYPHER"}, &offset)) {
+		return false;
+	}
+	offset = SkipGqlTrivia(query, offset);
+	if (offset >= query.size()) {
+		return false;
+	}
+	inner_query = query.substr(offset);
+	return true;
+}
+
+static bool IsCypherDialect(const ParserOptions &options) {
+	if (!options.context) {
+		return false;
+	}
+	Value setting;
+	if (!options.context->TryGetCurrentSetting(Identifier("gql_dialect"), setting) || setting.IsNull()) {
+		return false;
+	}
+	return StringUtil::CIEquals(setting.GetValue<string>(), "cypher");
+}
+
+static bool StartsWithCypherCommand(const string &query) {
+	return StartsWithGqlKeywords(query, {"MATCH"}) || StartsWithGqlKeywords(query, {"OPTIONAL", "MATCH"}) ||
+	       StartsWithGqlKeywords(query, {"UNWIND"}) || StartsWithGqlKeywords(query, {"RETURN"}) ||
+	       StartsWithGqlKeywords(query, {"WITH"}) || StartsWithGqlKeywordsAndCharacter(query, {"CREATE"}, '(') ||
+	       StartsWithMergePattern(query);
+}
+
 static bool StartsWithGqlSelect(const string &query) {
 	return StartsWithGqlKeywords(query, {"SELECT"}) && ContainsUnquotedKeyword(query, "MATCH");
 }
@@ -2218,9 +2250,12 @@ static bool TryParseGqlExplain(const string &query, ParserOptions &options, GqlE
 	}
 
 	auto inner_query = query.substr(inner_offset);
+	string cypher_inner;
+	auto is_cypher_explain = StartsWithCypherPrefix(inner_query, cypher_inner) ||
+	                         (IsCypherDialect(options) && StartsWithCypherCommand(inner_query));
 	auto is_match =
 	    StartsWithGqlKeywords(inner_query, {"MATCH"}) || StartsWithGqlKeywords(inner_query, {"OPTIONAL", "MATCH"});
-	if (!is_match && !StartsWithAlgorithmCall(inner_query)) {
+	if (!is_match && !is_cypher_explain && !StartsWithAlgorithmCall(inner_query)) {
 		if (StartsWithGqlCommand(inner_query)) {
 			throw NotImplementedException("DuckGQL EXPLAIN currently supports MATCH and CALL algo.* queries");
 		}
@@ -3005,16 +3040,17 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 		}
 	}
 
-	// These prefixes also name valid SQL commands on a table called "graph".
-	// Preserve native SQL dispatch before claiming the raw query as GQL.
+	// These prefixes also name valid SQL commands on a table called "graph", or SQL WITH CTEs.
+	// Preserve native SQL dispatch before claiming the raw query as GQL/Cypher.
+	const bool cypher_dialect = IsCypherDialect(options);
 	if (StartsWithGqlKeywords(query, {"ANALYZE", "GRAPH"}) || StartsWithGqlKeywords(query, {"COPY", "GRAPH"}) ||
-	    StartsWithGqlSelect(query)) {
+	    StartsWithGqlSelect(query) || (cypher_dialect && StartsWithGqlKeywords(query, {"WITH"}))) {
 		try {
 			auto parser = Parser::GetBuiltinParser();
 			parser.ParseQuery(query);
 			return ParserOverrideResult();
 		} catch (const ParserException &) {
-			// A graph lifecycle command has an additional graph name or FROM clause.
+			// A graph lifecycle command or Cypher WITH query failed SQL parsing; continue to graph parser.
 		}
 	}
 
@@ -3052,14 +3088,18 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 		}
 		return ParserOverrideResult(std::move(parser.statements));
 	}
-	if (!StartsWithGqlCommand(query)) {
+	string cypher_query;
+	const bool explicit_cypher = StartsWithCypherPrefix(query, cypher_query);
+	const bool use_cypher = explicit_cypher || (cypher_dialect && StartsWithCypherCommand(query));
+	if (!use_cypher && !StartsWithGqlCommand(query)) {
 		return ParserOverrideResult();
 	}
-	auto parsed = GqlParse(nullptr, options.context
-	                                    ? SubstituteSessionParameters(query, GqlGetSessionParameters(*options.context))
-	                                    : query);
+	const string &parse_input = explicit_cypher ? cypher_query : query;
+	auto substituted = options.context ? SubstituteSessionParameters(parse_input, GqlGetSessionParameters(*options.context))
+	                                   : parse_input;
+	auto parsed = use_cypher ? CypherParse(substituted) : GqlParse(nullptr, substituted);
 	if (parsed.type == ParserExtensionResultType::DISPLAY_EXTENSION_ERROR) {
-		throw ParserException::SyntaxError(query, parsed.error, parsed.error_location);
+		throw ParserException::SyntaxError(parse_input, parsed.error, parsed.error_location);
 	}
 	if (parsed.type != ParserExtensionResultType::PARSE_SUCCESSFUL) {
 		return ParserOverrideResult();
