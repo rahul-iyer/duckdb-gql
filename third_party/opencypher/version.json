@@ -1,0 +1,8 @@
+{
+  "source": "https://s3.amazonaws.com/artifacts.opencypher.org/M23/Cypher.g4",
+  "release": "openCypher M23",
+  "license": "Apache-2.0",
+  "extensions": [
+    "oC_ShortestPathPattern (shortestPath / allShortestPaths inside MATCH pattern parts)"
+  ]
+}

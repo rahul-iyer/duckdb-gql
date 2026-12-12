@@ -30,6 +30,7 @@ endif()
 include_directories(
     src/include
     src/parser/generated
+    src/parser/cypher_generated
     ${ANTLR4_INCLUDE_DIR}
 )
 
@@ -60,6 +61,10 @@ set(EXTENSION_SOURCES
     src/parser/generated/GQLLexer.cpp
     src/parser/generated/GQLParser.cpp
     src/parser/generated/GQLVisitor.cpp
+    src/parser/cypher_generated/CypherBaseVisitor.cpp
+    src/parser/cypher_generated/CypherLexer.cpp
+    src/parser/cypher_generated/CypherParser.cpp
+    src/parser/cypher_generated/CypherVisitor.cpp
 )
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
