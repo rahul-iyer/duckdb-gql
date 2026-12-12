@@ -1947,6 +1947,107 @@ static unique_ptr<TableRef> RelationalPathExpansionTable(const GqlTableGraphBind
 	return make_uniq<SubqueryRef>(std::move(statement), Identifier(edge_alias));
 }
 
+// Lowers a multi-hop bounded relational path expansion using top-level MATERIALIZED hop CTEs
+// anchored on a materialized seed CTE, avoiding LATERAL (UNION ALL) decorrelation blowups.
+static unique_ptr<TableRef> RelationalPathExpansionFromSeedCte(
+    const GqlTableGraphBinding &graph, const string &seed_cte, const string &seed_col,
+    const GqlBindingAccessPath &path, const string &edge_alias, idx_t cte_tag,
+    vector<pair<string, unique_ptr<CommonTableExpressionInfo>>> &top_ctes) {
+	if (path.unbounded || path.minimum_repetitions == 0 || path.minimum_repetitions > path.maximum_repetitions) {
+		throw InternalException("Invalid bounded relational path expansion");
+	}
+	const bool outgoing = path.expansion_direction == "out";
+	const auto &start_column = outgoing ? graph.edge_source_column : graph.edge_target_column;
+	const auto &end_column = outgoing ? graph.edge_target_column : graph.edge_source_column;
+
+	const string seed_ids_name = "__gql_rp_seed_" + to_string(cte_tag);
+	{
+		auto seed_select = make_uniq<SelectNode>();
+		seed_select->from_table = NamedTable(seed_cte, "__gql_s");
+		seed_select->select_list.push_back(Aliased(Column("__gql_s", seed_col), "__gql_seed"));
+		seed_select->where_clause =
+		    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, Column("__gql_s", seed_col));
+		seed_select->modifiers.push_back(make_uniq<DistinctModifier>());
+		auto cte = make_uniq<CommonTableExpressionInfo>();
+		cte->query_node = std::move(seed_select);
+		cte->materialized = CTEMaterialize::CTE_MATERIALIZE_ALWAYS;
+		top_ctes.emplace_back(seed_ids_name, std::move(cte));
+	}
+
+	vector<string> hop_cte_names;
+	hop_cte_names.reserve(path.maximum_repetitions);
+	for (idx_t hop = 1; hop <= path.maximum_repetitions; hop++) {
+		const string hop_name = "__gql_rp_h" + to_string(hop) + "_" + to_string(cte_tag);
+		auto hop_select = make_uniq<SelectNode>();
+		auto edge_ref = graph.edge.IsPartitionedManaged()
+		                    ? PartitionedElementTable(graph.edge, path.edge_label, false, "__gql_e",
+		                                              {graph.edge.key_column, start_column, end_column})
+		                    : ElementTable(graph.edge, "__gql_e");
+		unique_ptr<TableRef> from;
+		vector<unique_ptr<ParsedExpression>> join_conditions;
+		if (hop == 1) {
+			from = NamedTable(seed_ids_name, "__gql_prev");
+			join_conditions.push_back(Equal(Column("__gql_e", start_column), Column("__gql_prev", "__gql_seed")));
+		} else {
+			from = NamedTable(hop_cte_names.back(), "__gql_prev");
+			join_conditions.push_back(Equal(Column("__gql_e", start_column), Column("__gql_prev", "__gql_end")));
+			for (idx_t prior = 0; prior + 1 < hop; prior++) {
+				join_conditions.push_back(
+				    NotEqual(Column("__gql_e", graph.edge.key_column), Column("__gql_prev", "__gql_e" + to_string(prior))));
+			}
+		}
+		AppendJoin(from, std::move(edge_ref), JoinType::INNER, std::move(join_conditions));
+		hop_select->from_table = std::move(from);
+		if (!graph.edge.IsPartitionedManaged()) {
+			hop_select->where_clause = ElementHasLabel("__gql_e", graph.edge, path.edge_label);
+		}
+		hop_select->select_list.push_back(Aliased(Column("__gql_prev", "__gql_seed"), "__gql_seed"));
+		for (idx_t prior = 0; prior + 1 < hop; prior++) {
+			const string col = "__gql_e" + to_string(prior);
+			hop_select->select_list.push_back(Aliased(Column("__gql_prev", col), col));
+		}
+		hop_select->select_list.push_back(
+		    Aliased(Column("__gql_e", graph.edge.key_column), "__gql_e" + to_string(hop - 1)));
+		hop_select->select_list.push_back(Aliased(Column("__gql_e", end_column), "__gql_end"));
+
+		auto cte = make_uniq<CommonTableExpressionInfo>();
+		cte->query_node = std::move(hop_select);
+		cte->materialized = CTEMaterialize::CTE_MATERIALIZE_ALWAYS;
+		top_ctes.emplace_back(hop_name, std::move(cte));
+		hop_cte_names.push_back(hop_name);
+	}
+
+	vector<unique_ptr<QueryNode>> branches;
+	for (idx_t depth = path.minimum_repetitions; depth <= path.maximum_repetitions; depth++) {
+		const string &hop_name = hop_cte_names[depth - 1];
+		auto select = make_uniq<SelectNode>();
+		select->from_table = NamedTable(hop_name, "__gql_h");
+		select->select_list.push_back(Aliased(Column("__gql_h", "__gql_e" + to_string(depth - 1)), "__gql_edge_id"));
+		select->select_list.push_back(
+		    Aliased(Column("__gql_h", outgoing ? "__gql_seed" : "__gql_end"), "__gql_source_id"));
+		select->select_list.push_back(
+		    Aliased(Column("__gql_h", outgoing ? "__gql_end" : "__gql_seed"), "__gql_target_id"));
+		select->select_list.push_back(Aliased(Constant(Value(path.edge_label)), "__gql_type"));
+		branches.push_back(std::move(select));
+	}
+
+	unique_ptr<QueryNode> root;
+	if (branches.size() == 1) {
+		root = std::move(branches[0]);
+	} else {
+		auto union_node = make_uniq<SetOperationNode>();
+		union_node->setop_type = SetOperationType::UNION;
+		union_node->setop_all = true;
+		for (auto &branch : branches) {
+			union_node->children.push_back(std::move(branch));
+		}
+		root = std::move(union_node);
+	}
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(root);
+	return make_uniq<SubqueryRef>(std::move(statement), Identifier(edge_alias));
+}
+
 static unique_ptr<TableRef> CsrVerticesTable(const string &graph_name, const string &label, const string &alias) {
 	vector<unique_ptr<ParsedExpression>> arguments;
 	arguments.push_back(Constant(Value(graph_name)));
@@ -3059,6 +3160,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 	vector<vector<string>> vertex_fetch_columns(match.binding_types.size());
 	// Whether a vertex's row is read beyond its identity; otherwise the edge suffices.
 	vector<bool> vertex_row_read(match.binding_types.size(), false);
+	// Whether a binding's whole graph element struct (NODE or EDGE) is projected or referenced.
+	vector<bool> binding_whole_value(match.binding_types.size(), false);
 	for (idx_t index = 0; index < match.binding_types.size(); index++) {
 		const auto &table = match.binding_types[index] == GqlPatternElementType::EDGE ? graph.edge : graph.vertex;
 		auto alias = "gql_object_" + to_string(index);
@@ -3116,6 +3219,11 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					}
 				}
 				auto binding = program.binding_indices[node];
+				if (binding < match.binding_types.size() &&
+				    (static_cast<GqlTypeId>(program.result_types[node]) == GqlTypeId::NODE ||
+				     static_cast<GqlTypeId>(program.result_types[node]) == GqlTypeId::EDGE)) {
+					binding_whole_value[binding] = true;
+				}
 				if (binding < match.binding_types.size() &&
 				    match.binding_types[binding] == GqlPatternElementType::VERTEX &&
 				    static_cast<GqlTypeId>(program.result_types[node]) == GqlTypeId::NODE) {
@@ -3312,6 +3420,11 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		};
 		collect(collect, 0);
 	}
+
+	// Top-level materialized CTEs hoisted during pipeline lowering (e.g., non-lateral relational path seeds/hops).
+	vector<pair<string, unique_ptr<CommonTableExpressionInfo>>> top_ctes;
+	unordered_map<idx_t, pair<string, string>> materialized_seed_ctes;
+	idx_t next_cte_tag = 0;
 
 	struct StageState {
 		unique_ptr<TableRef> source;
@@ -4021,10 +4134,16 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				                               identities[path.expansion_vertex_binding].column_name, path,
 				                               identities[binding_index].table_alias);
 			} else if (path.type == GqlBindingAccessPathType::RELATIONAL_PATH_EXPANSION) {
-				source =
-				    RelationalPathExpansionTable(graph, identities[path.expansion_vertex_binding].table_alias,
-				                                 identities[path.expansion_vertex_binding].column_name, path,
-				                                 identities[binding_index].table_alias);
+				auto seed_it = materialized_seed_ctes.find(path.expansion_vertex_binding);
+				if (path.maximum_repetitions > 1 && seed_it != materialized_seed_ctes.end()) {
+					source = RelationalPathExpansionFromSeedCte(graph, seed_it->second.first, seed_it->second.second,
+					                                            path, identities[binding_index].table_alias,
+					                                            next_cte_tag++, top_ctes);
+				} else {
+					source = RelationalPathExpansionTable(graph, identities[path.expansion_vertex_binding].table_alias,
+					                                      identities[path.expansion_vertex_binding].column_name, path,
+					                                      identities[binding_index].table_alias);
+				}
 			} else if (path.type == GqlBindingAccessPathType::REFERENCED_ELEMENT_FETCH) {
 				if (path.fetch_id_binding >= identities.size() || path.fetch_id_column.empty()) {
 					throw InternalException("Invalid GQL referenced element fetch access path");
@@ -4322,6 +4441,96 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		    LowerExpression(match.predicates[node.payload], property_aliases, identities, GqlTypeId::BOOLEAN));
 		return result;
 	};
+	auto stage_index_of_right = [&](auto &self, idx_t node_index) -> idx_t {
+		const auto &node = match.nodes[node_index];
+		if (node.type == GqlLogicalOperatorType::MATCH) {
+			return node.payload;
+		}
+		if (node.type == GqlLogicalOperatorType::FILTER) {
+			return self(self, node.child);
+		}
+		return DConstants::INVALID_INDEX;
+	};
+	auto can_materialize_pipeline = [&](const PipelineState &p, idx_t right_stage_index) -> bool {
+		if (!access_plan.independent_optional_branches.empty() || cycle_pipeline) {
+			return false;
+		}
+		for (idx_t b = 0; b < p.available.size(); b++) {
+			if (!p.available[b]) {
+				continue;
+			}
+			if (binding_whole_value[b]) {
+				return false;
+			}
+			// Guard against later stages adding a label check on an already-available binding
+			// whose label column wasn't collected into property_aliases.
+			for (idx_t s = 0; s < match.match_stages.size(); s++) {
+				if (s < right_stage_index) {
+					continue;
+				}
+				for (const auto &pat : match.match_stages[s].patterns) {
+					for (const auto &el : pat.elements) {
+						if (el.binding_index == b && !el.label.empty()) {
+							return false;
+						}
+					}
+				}
+			}
+		}
+		return true;
+	};
+	auto materialize_pipeline = [&](PipelineState &p) -> string {
+		const idx_t tag = next_cte_tag++;
+		const string cte_name = "__gql_pipe_" + to_string(tag);
+		auto cte_select = make_uniq<SelectNode>();
+		cte_select->from_table = std::move(p.from);
+		cte_select->where_clause = And(std::move(p.filters));
+		p.filters.clear();
+
+		idx_t col_idx = 0;
+		for (idx_t b = 0; b < p.available.size(); b++) {
+			if (!p.available[b]) {
+				continue;
+			}
+			const string old_alias = identities[b].table_alias;
+			unordered_map<string, string> projected_cols;
+			auto project_col = [&](const string &src_col) -> string {
+				auto it = projected_cols.find(src_col);
+				if (it != projected_cols.end()) {
+					return it->second;
+				}
+				string out_col = "__gql_c_" + to_string(b) + "_" + to_string(col_idx++);
+				cte_select->select_list.push_back(Aliased(Column(old_alias, src_col), out_col));
+				projected_cols.emplace(src_col, out_col);
+				return out_col;
+			};
+			const string new_id_col = project_col(identities[b].column_name);
+			string new_len_col =
+			    identities[b].length_column.empty() ? string() : project_col(identities[b].length_column);
+			string new_val_col =
+			    identities[b].values_column.empty() ? string() : project_col(identities[b].values_column);
+			identities[b] = {cte_name, new_id_col, new_len_col, new_val_col};
+			materialized_seed_ctes[b] = {cte_name, new_id_col};
+
+			const string key_prefix = to_string(b) + "\x1f";
+			for (auto &entry : property_aliases) {
+				if (StringUtil::StartsWith(entry.first, key_prefix) && !entry.second.column_name.empty()) {
+					const string new_prop_col = project_col(entry.second.column_name);
+					entry.second.table_alias = cte_name;
+					entry.second.column_name = new_prop_col;
+				}
+			}
+		}
+		if (cte_select->select_list.empty()) {
+			cte_select->select_list.push_back(Aliased(Constant(Value(true)), "__gql_present"));
+		}
+		auto cte = make_uniq<CommonTableExpressionInfo>();
+		cte->query_node = std::move(cte_select);
+		cte->materialized = CTEMaterialize::CTE_MATERIALIZE_ALWAYS;
+		top_ctes.emplace_back(cte_name, std::move(cte));
+		p.from = NamedTable(cte_name, cte_name);
+		return cte_name;
+	};
 	auto build_pipeline = [&](auto &self, idx_t node_index) -> PipelineState {
 		const auto &node = match.nodes[node_index];
 		switch (node.type) {
@@ -4352,6 +4561,22 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		case GqlLogicalOperatorType::INNER_APPLY:
 		case GqlLogicalOperatorType::LEFT_APPLY: {
 			auto result = self(self, node.child);
+			const idx_t right_stage_idx = stage_index_of_right(stage_index_of_right, node.right);
+			if (right_stage_idx != DConstants::INVALID_INDEX && right_stage_idx < access_plan.stages.size()) {
+				bool needs_rel_path_seed = false;
+				for (const auto &bpath : access_plan.stages[right_stage_idx].bindings) {
+					if (bpath.type == GqlBindingAccessPathType::RELATIONAL_PATH_EXPANSION &&
+					    bpath.maximum_repetitions > 1 && bpath.expansion_vertex_binding < result.available.size() &&
+					    result.available[bpath.expansion_vertex_binding] &&
+					    materialized_seed_ctes.find(bpath.expansion_vertex_binding) == materialized_seed_ctes.end()) {
+						needs_rel_path_seed = true;
+						break;
+					}
+				}
+				if (needs_rel_path_seed && can_materialize_pipeline(result, right_stage_idx)) {
+					materialize_pipeline(result);
+				}
+			}
 			auto stage = build_right_stage(build_right_stage, node.right, result.available);
 			if (!stage.source) {
 				if (node.type == GqlLogicalOperatorType::LEFT_APPLY) {
@@ -4520,6 +4745,9 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		AppendJoin(pipeline.from, std::move(set.ids), JoinType::INNER, std::move(conditions));
 	}
 	auto select = make_uniq<SelectNode>();
+	for (auto &entry : top_ctes) {
+		select->cte_map.map[Identifier(entry.first)] = std::move(entry.second);
+	}
 	select->from_table = std::move(pipeline.from);
 	DeferIdentityInequalities(pipeline.filters, *select->from_table, graph);
 	select->where_clause = And(std::move(pipeline.filters));
