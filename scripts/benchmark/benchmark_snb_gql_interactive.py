@@ -25,8 +25,9 @@ from duckdb_profile import normalize_profile
 
 
 OPTIMIZER = "legacy"
-EXPECTED_VERTICES = 29_987_835
-EXPECTED_EDGES = 178_561_949
+# Graph sizes by scale factor: (vertices, edges).
+GRAPH_COUNTS = {"10": (29_987_835, 178_561_949), "1": (3_181_724, 17_436_661)}
+EXPECTED_VERTICES, EXPECTED_EDGES = GRAPH_COUNTS["10"]
 
 PERSON = 1_000_000_000_000_000
 MESSAGE = 2_000_000_000_000_000
@@ -1394,11 +1395,13 @@ def main() -> None:
         help="run only this query name; repeat for multiple queries",
     )
     parser.add_argument("--export-only", action="store_true")
+    parser.add_argument("--scale-factor", choices=sorted(GRAPH_COUNTS), default="10")
     parser.add_argument("--no-queries", action="store_true")
     args = parser.parse_args()
 
-    global OPTIMIZER
+    global OPTIMIZER, EXPECTED_VERTICES, EXPECTED_EDGES
     OPTIMIZER = args.optimizer
+    EXPECTED_VERTICES, EXPECTED_EDGES = GRAPH_COUNTS[args.scale_factor]
     cli = args.duckdb.resolve()
     source_database = args.source_database.resolve()
     vertices = args.vertices.resolve()

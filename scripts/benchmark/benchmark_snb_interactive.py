@@ -345,7 +345,7 @@ CHECKPOINT;
 """
 
 
-EXPECTED_COUNTS = {
+SF10_COUNTS = {
     "person": 65_645,
     "place": 1_460,
     "organisation": 7_955,
@@ -357,6 +357,19 @@ EXPECTED_COUNTS = {
     "likes": 28_789_223,
     "message_tag": 36_339_895,
 }
+SF1_COUNTS = {
+    "person": 9_892,
+    "place": 1_460,
+    "organisation": 7_955,
+    "tagclass": 71,
+    "tag": 16_080,
+    "forum": 90_492,
+    "knows": 361_246,
+    "message": 3_055_774,
+    "likes": 2_190_095,
+    "message_tag": 3_411_651,
+}
+EXPECTED_COUNTS = SF10_COUNTS
 
 
 def inspect_counts(cli: Path, database: Path) -> dict[str, int]:
@@ -423,7 +436,7 @@ def ensure_database(
     counts = inspect_counts(cli, database)
     if counts != EXPECTED_COUNTS:
         raise RuntimeError(
-            f"loaded row counts do not match SF10: expected {EXPECTED_COUNTS}, "
+            f"loaded row counts do not match the scale factor: expected {EXPECTED_COUNTS}, "
             f"found {counts}"
         )
     return {
@@ -684,7 +697,10 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--no-indexes", action="store_true")
     parser.add_argument("--load-only", action="store_true")
+    parser.add_argument("--scale-factor", choices=["1", "10"], default="10")
     args = parser.parse_args()
+    global EXPECTED_COUNTS
+    EXPECTED_COUNTS = SF1_COUNTS if args.scale_factor == "1" else SF10_COUNTS
 
     if args.threads < 1 or args.warmups < 0 or args.runs < 1:
         raise SystemExit("threads/runs must be positive and warmups non-negative")
