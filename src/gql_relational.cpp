@@ -1510,8 +1510,11 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 				desired = GqlTypeId::BYTE_STRING;
 			} else if (name == "lower" || name == "upper" || name == "trim" || name == "ltrim" || name == "rtrim" ||
 			           name == "left" || name == "right" || name == "char_length" || name == "length" ||
-			           name == "nfc_normalize") {
+			           name == "nfc_normalize" || name == "substr") {
 				desired = child == 0 ? GqlTypeId::STRING : GqlTypeId::INTEGER;
+			} else if (name == "starts_with" || name == "ends_with" || name == "contains" || name == "replace" ||
+			           name == "string_split") {
+				desired = GqlTypeId::STRING;
 			}
 			arguments.push_back(LowerExpression(program, cursor, property_aliases, identities, desired));
 		}
