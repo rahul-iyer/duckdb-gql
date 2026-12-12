@@ -2037,7 +2037,8 @@ static unique_ptr<TableRef> ParameterIndexLookupTable(const LogicalType &value_t
 static unique_ptr<TableRef> PropertyIndexTable(const GqlElementTableBinding &table, const string &alias,
                                                const GqlBindingAccessPath &path, idx_t stage_index,
                                                idx_t binding_index, const string &label_spec = string(),
-                                               const vector<string> &required_columns = {}) {
+                                               const vector<string> &required_columns = {},
+                                               bool materialize_fence = true) {
 	auto base_alias = "gql_property_index_base_" + to_string(stage_index) + "_" + to_string(binding_index);
 	auto candidates = make_uniq<SelectNode>();
 	candidates->from_table = table.IsPartitionedManaged()
@@ -2048,6 +2049,9 @@ static unique_ptr<TableRef> PropertyIndexTable(const GqlElementTableBinding &tab
 	    Equal(Column(base_alias, path.property_column), LiteralExpression(path.literal_type, path.literal_value));
 	auto candidate_statement = make_uniq<SelectStatement>();
 	candidate_statement->node = std::move(candidates);
+	if (!materialize_fence) {
+		return make_uniq<SubqueryRef>(std::move(candidate_statement), Identifier(alias));
+	}
 
 	auto cte = make_uniq<CommonTableExpressionInfo>();
 	cte->query_node = std::move(candidate_statement->node);
@@ -3920,9 +3924,30 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						typed_scan[binding_index] = true;
 					}
 				} else {
+					bool feeds_expansion = false;
+					for (const auto &other_stage : access_plan.stages) {
+						for (const auto &other_path : other_stage.bindings) {
+							if (other_path.expansion_vertex_binding == binding_index &&
+							    (other_path.type == GqlBindingAccessPathType::CSR_EXPANSION ||
+							     other_path.type == GqlBindingAccessPathType::CSR_EDGE_PROPERTY_EXPANSION ||
+							     other_path.type == GqlBindingAccessPathType::CSR_PATH_EXPANSION ||
+							     other_path.type == GqlBindingAccessPathType::RELATIONAL_PATH_EXPANSION)) {
+								feeds_expansion = true;
+								break;
+							}
+						}
+						if (feeds_expansion) {
+							break;
+						}
+					}
+					// On unpartitioned graphs, keep the CTE fence so list_contains(__gql_label, ...)
+					// does not merge into the scan and inhibit DuckDB's ART Index Scan. On partitioned
+					// managed graphs without lateral expansion, skip the fence so DuckDB preserves HLL
+					// distinct-count statistics across downstream relational joins while still using ART.
+					const bool materialize_fence = feeds_expansion || !graph.vertex.IsPartitionedManaged();
 					source = PropertyIndexTable(graph.vertex, identities[binding_index].table_alias, path, stage_index,
 					                            binding_index, partition_labels[binding_index],
-					                            binding_required_columns(binding_index, false));
+					                            binding_required_columns(binding_index, false), materialize_fence);
 					if (graph.vertex.IsPartitionedManaged()) {
 						typed_scan[binding_index] = true;
 					}
