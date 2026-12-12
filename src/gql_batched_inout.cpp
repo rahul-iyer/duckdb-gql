@@ -5,9 +5,19 @@
 
 #include "duckdb/execution/operator/projection/physical_tableinout_function.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/planner/column_binding_map.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 
 namespace duckdb {
 
@@ -111,9 +121,161 @@ static void RemoveOptimizerFences(unique_ptr<LogicalOperator> &plan) {
 	}
 }
 
+static bool HasJoinMissingRightStats(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		const auto &join = op.Cast<LogicalComparisonJoin>();
+		if (join.join_type == JoinType::INNER && join.conditions.size() == 1) {
+			const auto &cond = join.conditions[0];
+			if (cond.IsComparison() && cond.GetComparisonType() == ExpressionType::COMPARE_EQUAL &&
+			    !cond.GetRightStats() && TypeIsIntegral(cond.GetRHS().GetReturnType().InternalType())) {
+				return true;
+			}
+		}
+	}
+	for (const auto &child : op.children) {
+		if (HasJoinMissingRightStats(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static unique_ptr<BaseStatistics>
+EvalExprStatsReadOnly(ClientContext &context, Expression &expr,
+                      const column_binding_map_t<unique_ptr<BaseStatistics>> &stats_map) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF: {
+		const auto &colref = expr.Cast<BoundColumnRefExpression>();
+		auto it = stats_map.find(colref.Binding());
+		return it != stats_map.end() && it->second ? it->second->ToUnique() : nullptr;
+	}
+	case ExpressionClass::BOUND_CONSTANT: {
+		const auto &val = expr.Cast<BoundConstantExpression>().GetValue();
+		if (!val.IsNull() && TypeIsIntegral(val.type().InternalType())) {
+			auto stat = NumericStats::CreateEmpty(val.type());
+			NumericStats::SetMin(stat, val);
+			NumericStats::SetMax(stat, val);
+			stat.Set(StatsInfo::CAN_HAVE_VALID_VALUES);
+			return stat.ToUnique();
+		}
+		return nullptr;
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		if (BoundCastExpression::IsCast(func) && !func.GetChildren().empty()) {
+			auto child_stats = EvalExprStatsReadOnly(context, *func.GetChildrenMutable()[0], stats_map);
+			if (child_stats) {
+				return BoundCastExpression::PropagateStatistics(func, *child_stats, &context);
+			}
+			return nullptr;
+		}
+		if (func.Function().HasStatisticsCallback()) {
+			vector<BaseStatistics> child_stats;
+			child_stats.reserve(func.GetChildren().size());
+			for (auto &ch : func.GetChildrenMutable()) {
+				auto st = EvalExprStatsReadOnly(context, *ch, stats_map);
+				if (st) {
+					child_stats.push_back(st->Copy());
+				} else {
+					child_stats.push_back(BaseStatistics::CreateUnknown(ch->GetReturnType()));
+				}
+			}
+			FunctionStatisticsInput input(func, func.BindInfo().get(), child_stats, nullptr);
+			return func.Function().GetStatisticsCallback()(context, input);
+		}
+		return nullptr;
+	}
+	default:
+		return nullptr;
+	}
+}
+
+// DuckDB's StatisticsPropagator::CreateFilterFromJoinStats re-runs FilterPushdown::Rewrite on a join
+// subtree when tightening min/max bounds, which can strip condition right_stats on nested joins.
+// Without static right_stats, a 100%-dense build side (count == max - min + 1) hits an off-by-one
+// check in PerfectHashJoinExecutor::CanDoPerfectHashJoin at finalize time and falls back to generic
+// HashJoin. Restore missing integral min/max join stats in a read-only bottom-up pass.
+static void RestoreMissingJoinStats(ClientContext &context, LogicalOperator &op,
+                                    column_binding_map_t<unique_ptr<BaseStatistics>> &stats_map) {
+	for (auto &child : op.children) {
+		RestoreMissingJoinStats(context, *child, stats_map);
+	}
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_GET: {
+		auto &get = op.Cast<LogicalGet>();
+		if (!get.function.statistics && !get.function.statistics_extended) {
+			break;
+		}
+		const auto &column_ids = get.GetColumnIds();
+		for (idx_t i = 0; i < column_ids.size(); i++) {
+			unique_ptr<BaseStatistics> stats;
+			if (get.function.statistics_extended) {
+				TableFunctionGetStatisticsInput input(get.bind_data.get(), column_ids[i]);
+				stats = get.function.statistics_extended(context, input);
+			} else if (!column_ids[i].IsVirtualColumn()) {
+				stats = get.function.statistics(context, get.bind_data.get(), column_ids[i].GetPrimaryIndex());
+			}
+			if (stats && TypeIsIntegral(stats->GetType().InternalType()) && NumericStats::HasMinMax(*stats)) {
+				stats_map[ColumnBinding(get.table_index, ProjectionIndex(i))] = std::move(stats);
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &proj = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < proj.expressions.size(); i++) {
+			auto stats = EvalExprStatsReadOnly(context, *proj.expressions[i], stats_map);
+			if (stats && TypeIsIntegral(stats->GetType().InternalType()) && NumericStats::HasMinMax(*stats)) {
+				stats_map[ColumnBinding(proj.table_index, ProjectionIndex(i))] = std::move(stats);
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+		auto &aggr = op.Cast<LogicalAggregate>();
+		for (idx_t i = 0; i < aggr.groups.size(); i++) {
+			auto stats = EvalExprStatsReadOnly(context, *aggr.groups[i], stats_map);
+			if (stats && TypeIsIntegral(stats->GetType().InternalType()) && NumericStats::HasMinMax(*stats)) {
+				stats_map[ColumnBinding(aggr.group_index, ProjectionIndex(i))] = std::move(stats);
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+		auto &join = op.Cast<LogicalComparisonJoin>();
+		if (join.join_type == JoinType::INNER && join.conditions.size() == 1) {
+			auto &cond = join.conditions[0];
+			if (cond.IsComparison() && cond.GetComparisonType() == ExpressionType::COMPARE_EQUAL) {
+				if (!cond.GetRightStats() && TypeIsIntegral(cond.GetRHS().GetReturnType().InternalType())) {
+					auto rhs_stats = EvalExprStatsReadOnly(context, cond.GetRHS(), stats_map);
+					if (rhs_stats && TypeIsIntegral(rhs_stats->GetType().InternalType()) &&
+					    NumericStats::HasMinMax(*rhs_stats)) {
+						cond.SetRightStats(std::move(rhs_stats));
+					}
+				}
+				if (!cond.GetLeftStats() && TypeIsIntegral(cond.GetLHS().GetReturnType().InternalType())) {
+					auto lhs_stats = EvalExprStatsReadOnly(context, cond.GetLHS(), stats_map);
+					if (lhs_stats && TypeIsIntegral(lhs_stats->GetType().InternalType()) &&
+					    NumericStats::HasMinMax(*lhs_stats)) {
+						cond.SetLeftStats(std::move(lhs_stats));
+					}
+				}
+			}
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
 void GqlOptimizeMatchPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	if (GqlPlanReuseStatementBindsMatch(input.context)) {
 		RemoveOptimizerFences(plan);
+		if (HasJoinMissingRightStats(*plan)) {
+			column_binding_map_t<unique_ptr<BaseStatistics>> stats_map;
+			RestoreMissingJoinStats(input.context, *plan, stats_map);
+		}
 	}
 	GqlBatchInOutFunctions(input, plan);
 }

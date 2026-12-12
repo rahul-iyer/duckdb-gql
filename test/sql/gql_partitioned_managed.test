@@ -1,0 +1,579 @@
+# name: test/sql/gql_partitioned_managed.test
+# description: Per-label and per-edge-type physical tables for managed graphs
+# group: [gql]
+
+load {TEST_DIR}/gql_partitioned_managed.db
+
+require duckgql
+
+statement ok
+SET gql_managed_storage = 'partitioned'
+
+# Prepare heterogeneous nodes (Person and City have disjoint properties)
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        ('p1', 'Person', 1, 'Ada', 36, NULL, NULL),
+        ('p2', 'Person', 2, 'Grace', 42, NULL, NULL),
+        ('p3', 'Person', 3, 'Alan', 41, NULL, NULL),
+        ('c1', 'City', NULL, NULL, NULL, 'London', 9000000),
+        ('c2', 'City', NULL, NULL, NULL, 'Cambridge', 145000)
+    ) nodes("ext_id:ID", ":LABEL", "person_id:int", "name:string", "age:int", "city_name:string", "population:int")
+) TO '{TEST_DIR}/part_nodes.csv' (FORMAT CSV, HEADER)
+
+# Prepare heterogeneous edges (KNOWS and LIVES_IN have disjoint properties)
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        ('p1', 'p2', 'KNOWS', 2020, NULL),
+        ('p2', 'p3', 'KNOWS', 2021, NULL),
+        ('p1', 'c1', 'LIVES_IN', NULL, true),
+        ('p2', 'c2', 'LIVES_IN', NULL, true),
+        ('p3', 'c2', 'LIVES_IN', NULL, false)
+    ) edges(":START_ID", ":END_ID", ":TYPE", "since:int", "primary_home:boolean")
+) TO '{TEST_DIR}/part_edges.csv' (FORMAT CSV, HEADER)
+
+statement ok
+CREATE GRAPH social_part ANY
+
+query ITII
+COPY GRAPH social_part FROM (
+    VERTICES '{TEST_DIR}/part_nodes.csv',
+    EDGES '{TEST_DIR}/part_edges.csv'
+) FORMAT GRAPH
+----
+true	social_part	5	5
+
+# Verify 2 vertex partition tables and 2 edge partition tables were created
+query TT
+SELECT et.element_kind, et.table_name
+FROM gql_internal.graph_element_tables et
+JOIN gql_internal.graphs g USING (graph_id)
+WHERE g.graph_name = 'social_part'
+ORDER BY et.element_kind, et.table_name
+----
+EDGE	graph_1_e_0
+EDGE	graph_1_e_1
+VERTEX	graph_1_v_0
+VERTEX	graph_1_v_1
+
+# Verify narrow per-label columns (City has no person_id/name/age; Person has no city_name/population; no __gql_label)
+query TT
+SELECT table_name, list(column_name ORDER BY column_index)::VARCHAR
+FROM duckdb_columns()
+WHERE schema_name = 'gql_data' AND table_name LIKE 'graph_1_%'
+GROUP BY table_name
+ORDER BY table_name
+----
+graph_1_e_0	[__gql_edge_id, __gql_source_id, __gql_target_id, since]
+graph_1_e_1	[__gql_edge_id, __gql_source_id, __gql_target_id, primary_home]
+graph_1_v_0	[__gql_id, ext_id, city_name, population]
+graph_1_v_1	[__gql_id, ext_id, person_id, name, age]
+
+statement ok
+SESSION SET GRAPH social_part
+
+# Single-label vertex query
+query TI
+MATCH (c:City)
+RETURN c.city_name, c.population
+ORDER BY c.city_name
+----
+Cambridge	145000
+London	9000000
+
+# Verify EXPLAIN touches only the City table (graph_1_v_0), not Person (graph_1_v_1), and uses no list_contains
+query II
+EXPLAIN MATCH (c:City) RETURN c.city_name
+----
+physical_plan	<REGEX>:.*graph_1_v_0.*
+
+query II
+EXPLAIN MATCH (c:City) RETURN c.city_name
+----
+physical_plan	<!REGEX>:.*graph_1_v_1.*
+
+query II
+EXPLAIN MATCH (c:City) RETURN c.city_name
+----
+physical_plan	<!REGEX>:.*list_contains.*
+
+# Verify per-partition optimizer statistics report exact City row count (2, not 5)
+query ITII
+SELECT stage_id, access_path, estimated_rows, from_statistics
+FROM gql_optimizer_plan()
+----
+0	TABLE_SCAN	2	1
+
+# Cross-label 1-hop pattern
+query TTI
+MATCH (p:Person)-[r:LIVES_IN]->(c:City)
+RETURN p.name, c.city_name, r.primary_home
+ORDER BY p.name
+----
+Ada	London	1
+Alan	Cambridge	0
+Grace	Cambridge	1
+
+# Same-label 1-hop pattern
+query TTI
+MATCH (a:Person)-[k:KNOWS]->(b:Person)
+RETURN a.name, b.name, k.since
+ORDER BY k.since
+----
+Ada	Grace	2020
+Grace	Alan	2021
+
+# Polymorphic unlabeled scans work across all partitions
+query I
+MATCH (n) RETURN count(n)
+----
+5
+
+query I
+MATCH ()-[e]->() RETURN count(e)
+----
+5
+
+# Non-existent label returns 0 rows cleanly
+query I
+MATCH (x:Alien) RETURN count(x)
+----
+0
+
+# Per-partition property index creation and lookup
+query ITTT
+CALL gql_create_property_index('social_part', 'person_id')
+----
+true	social_part	person_id	gql_property_index_1
+
+query TI
+MATCH (p:Person) WHERE p.person_id = 2
+RETURN p.name, p.age
+----
+Grace	42
+
+query IT
+SELECT binding_id, access_path
+FROM gql_optimizer_plan()
+----
+0	PROPERTY_INDEX_LOOKUP
+
+# CSR build and traversal on partitioned managed graph
+statement ok
+CALL gql_build_csr('social_part')
+
+# Verify contiguous dense per-partition IDs (__gql_id == min_id + rowid) and edge IDs
+query II
+SELECT bool_and(__gql_id = min_id + rowid::UBIGINT), max(__gql_id) - min(__gql_id) + 1 = count(*)
+FROM (SELECT __gql_id, rowid, min(__gql_id) OVER () AS min_id FROM gql_data.graph_1_v_0)
+----
+1	1
+
+query II
+SELECT bool_and(__gql_id = min_id + rowid::UBIGINT), max(__gql_id) - min(__gql_id) + 1 = count(*)
+FROM (SELECT __gql_id, rowid, min(__gql_id) OVER () AS min_id FROM gql_data.graph_1_v_1)
+----
+1	1
+
+query II
+SELECT bool_and(__gql_edge_id = min_id + rowid::UBIGINT), max(__gql_edge_id) - min(__gql_edge_id) + 1 = count(*)
+FROM (SELECT __gql_edge_id, rowid, min(__gql_edge_id) OVER () AS min_id FROM gql_data.graph_1_e_0)
+----
+1	1
+
+# Verify CSR expansion + partitioned direct vertex & edge fetch work cleanly
+query TT
+MATCH (a:Person)-[:KNOWS]->{1,2}(b:Person)
+WHERE a.person_id = 1
+RETURN a.name, b.name
+ORDER BY b.name
+----
+Ada	Alan
+Ada	Grace
+
+query TTI
+MATCH (a:Person)-[k:KNOWS]->(b:Person)
+WHERE a.person_id = 1
+RETURN a.name, b.name, k.since
+----
+Ada	Grace	2020
+
+# Verify parameterized ART index lookup (gql_vertex_lookup) + prepared plan reuse on partitioned graph
+statement ok
+PREPARE part_lookup AS
+SELECT name, age
+FROM gql_vertex_lookup({
+    'value': $1::INT,
+    'index': {'person_id': NULL},
+    'columns': {'name': NULL, 'age': NULL},
+    'labels': {'Person': NULL}
+})
+
+query TI
+EXECUTE part_lookup(1)
+----
+Ada	36
+
+query TI
+EXECUTE part_lookup(2)
+----
+Grace	42
+
+query TI
+EXECUTE part_lookup(3)
+----
+Alan	41
+
+statement ok
+DEALLOCATE part_lookup
+
+# Persistence across restart + warm CSR reload from disk + ANALYZE GRAPH
+restart
+
+statement ok
+SESSION SET GRAPH social_part
+
+# CSR is automatically reloaded from disk without calling gql_build_csr again
+query TT
+MATCH (a:Person)-[:KNOWS]->{1,2}(b:Person)
+WHERE a.person_id = 1
+RETURN a.name, b.name
+ORDER BY b.name
+----
+Ada	Alan
+Ada	Grace
+
+# Verify incremental CSR delta picks up new INSERT on partitioned graph without rebuild
+statement ok
+MATCH (a:Person) WHERE a.person_id = 3
+INSERT (a)-[:KNOWS {since: 2022}]->(:Person {ext_id: 'p4', person_id: 4, name: 'Edsger', age: 50})
+
+query TT
+MATCH (a:Person)-[:KNOWS]->{1,3}(b:Person)
+WHERE a.person_id = 1
+RETURN a.name, b.name
+ORDER BY b.name
+----
+Ada	Alan
+Ada	Edsger
+Ada	Grace
+
+query ITI
+ANALYZE GRAPH social_part
+----
+true	social_part	4
+
+query TTI
+MATCH (p:Person)-[r:LIVES_IN]->(c:City)
+WHERE c.city_name = 'Cambridge'
+RETURN p.name, c.city_name, r.primary_home
+ORDER BY p.name
+----
+Alan	Cambridge	0
+Grace	Cambridge	1
+
+# Typed graph creation in partitioned mode creates per-type tables cleanly
+statement ok
+SET gql_managed_storage = 'partitioned'
+
+query IT
+CREATE GRAPH typed_part TYPED {
+    (Author :Author {id INT64 NOT NULL, handle STRING}),
+    (Paper :Paper {doi STRING NOT NULL, pub_year INT32}),
+    (Author)-[:WROTE {position INT32}]->(Paper)
+}
+----
+true	typed_part
+
+query TT
+SELECT table_name, list(column_name ORDER BY column_index)::VARCHAR
+FROM duckdb_columns()
+WHERE schema_name = 'gql_data' AND table_name LIKE 'graph_2_%'
+GROUP BY table_name
+ORDER BY table_name
+----
+graph_2_e_0	[__gql_edge_id, __gql_source_id, __gql_target_id, position]
+graph_2_v_0	[__gql_id, id, handle]
+graph_2_v_1	[__gql_id, doi, pub_year]
+
+# Full mutation coverage on partitioned typed graph: INSERT, INSERT RETURN, MATCH INSERT, SET, REMOVE, DELETE, DETACH DELETE, MERGE
+statement ok
+SESSION SET GRAPH typed_part
+
+query TT
+INSERT (a:Author {id: 1, handle: 'ada'})-[w:WROTE {position: 1}]->(p:Paper {doi: '10.1/a', pub_year: 1843})
+RETURN a, w
+----
+{'vertex_id': 1, '__gql_labels': author, 'handle': ada, 'id': 1}	{'edge_id': 1, '__gql_type': wrote, '__gql_source': 1, '__gql_target': 16385, 'position': 1}
+
+# NOT NULL constraint enforced directly by partition table
+statement error
+INSERT (:Author {handle: 'missing_id'})
+----
+<REGEX>:.*NOT NULL constraint failed.*
+
+# Unknown label rejected cleanly
+statement error
+INSERT (:UnknownLabel {id: 99})
+----
+<REGEX>:.*CHECK constraint failed.*
+
+# Rollback safety inside explicit transaction
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+INSERT (:Author {id: 99, handle: 'temp'})
+
+statement ok
+ROLLBACK
+
+query I
+MATCH (a:Author) WHERE a.id = 99 RETURN count(*)
+----
+0
+
+# MATCH ... INSERT creates a new Paper and WROTE edge from existing Author
+statement ok
+MATCH (a:Author) WHERE a.id = 1
+INSERT (a)-[:WROTE {position: 2}]->(:Paper {doi: '10.1/b', pub_year: 1844})
+
+query TII
+MATCH (a:Author)-[w:WROTE]->(p:Paper)
+RETURN p.doi, p.pub_year, w.position
+ORDER BY w.position
+----
+10.1/a	1843	1
+10.1/b	1844	2
+
+# SET and REMOVE properties on partitioned vertex and edge tables
+statement ok
+MATCH (a:Author)-[w:WROTE]->(p:Paper) WHERE p.doi = '10.1/b'
+SET a.handle = 'ada_lovelace', w.position = 10
+
+query TI
+MATCH (a:Author)-[w:WROTE]->(p:Paper) WHERE p.doi = '10.1/b'
+RETURN a.handle, w.position
+----
+ada_lovelace	10
+
+statement ok
+MATCH (p:Paper) WHERE p.doi = '10.1/b'
+REMOVE p.pub_year
+
+query I
+MATCH (p:Paper) WHERE p.doi = '10.1/b'
+RETURN p.pub_year IS NULL
+----
+1
+
+# MERGE inserts once, then matches idempotently
+statement ok
+MERGE (:Author {id: 2, handle: 'grace'})
+
+statement ok
+MERGE (:Author {id: 2, handle: 'grace'})
+
+query I
+MATCH (a:Author) WHERE a.id = 2 RETURN count(*)
+----
+1
+
+# DELETE node with incident edges fails; DELETE edge + DETACH DELETE succeed
+statement error
+MATCH (a:Author) WHERE a.id = 1
+DELETE a
+----
+<REGEX>:.*incident edges.*
+
+statement ok
+MATCH (a:Author)-[w:WROTE]->(p:Paper) WHERE p.doi = '10.1/a'
+DELETE w
+
+query I
+MATCH (:Author)-[w:WROTE]->(:Paper) RETURN count(*)
+----
+1
+
+statement ok
+MATCH (a:Author) WHERE a.id = 1
+DETACH DELETE a
+
+query I
+MATCH (a:Author) RETURN count(a)
+----
+1
+
+query I
+SELECT count(*) FROM gql_data.graph_2_e_0
+----
+0
+
+# =============================================================================
+# P0 + P1 + P2 + P3: Mutation-safe headroom slabs, zero-rebuild CSR delta
+# across INSERT / SET / indexed SET / DELETE / DETACH DELETE, and compaction
+# =============================================================================
+statement ok
+SESSION SET GRAPH social_part
+
+# Capture CSR build count before live mutations on social_part
+statement ok
+CALL gql_build_csr('social_part')
+
+statement ok
+SET VARIABLE csr_builds_before = (SELECT build_count FROM gql_csr_stats('social_part'))
+
+# P0.1: Verify headroom slab allocation keeps new Person ID strictly disjoint from City partition
+statement ok
+INSERT (:Person {name: 'Zoe', age: 29})
+
+query I
+SELECT (SELECT max(__gql_id) FROM gql_data.graph_1_v_0) < (SELECT min(__gql_id) FROM gql_data.graph_1_v_1)
+----
+true
+
+# Connect Ada -> Zoe with a new KNOWS edge via MATCH INSERT (allocated from KNOWS slab)
+statement ok
+MATCH (a:Person), (z:Person) WHERE a.name = 'Ada' AND z.name = 'Zoe'
+INSERT (a)-[:KNOWS {since: 2026}]->(z)
+
+# CSR delta catches up without rebuilding
+query TI
+MATCH (a:Person)-[k:KNOWS]->(b:Person) WHERE a.name = 'Ada' AND b.name = 'Zoe'
+RETURN b.name, k.since
+----
+Zoe	2026
+
+query I
+SELECT build_count = getvariable('csr_builds_before') FROM gql_csr_stats('social_part')
+----
+true
+
+# P1 + P2: In-place property SET updates value without rebuilding CSR
+statement ok
+MATCH (z:Person) WHERE z.name = 'Zoe'
+SET z.age = 30
+
+query TI
+MATCH (a:Person)-[:KNOWS]->(z:Person) WHERE a.name = 'Ada' AND z.name = 'Zoe'
+RETURN z.name, z.age
+----
+Zoe	30
+
+query I
+SELECT build_count = getvariable('csr_builds_before') FROM gql_csr_stats('social_part')
+----
+true
+
+# P1: Indexed-column SET (triggers DuckDB delete+insert moving physical rowid) stays CSR-live with zero rebuilds
+statement ok
+CALL gql_create_property_index('social_part', 'name')
+
+statement ok
+MATCH (z:Person) WHERE z.name = 'Zoe'
+SET z.name = 'ZoeUpdated'
+
+query TI
+MATCH (a:Person)-[:KNOWS]->(z:Person) WHERE a.name = 'Ada' AND z.name = 'ZoeUpdated'
+RETURN z.name, z.age
+----
+ZoeUpdated	30
+
+query I
+SELECT build_count = getvariable('csr_builds_before') FROM gql_csr_stats('social_part')
+----
+true
+
+# P1: DELETE edge and DETACH DELETE vertex use CSR tombstones with ZERO CSR rebuilds
+statement ok
+MATCH (a:Person)-[k:KNOWS]->(z:Person) WHERE a.name = 'Ada' AND z.name = 'ZoeUpdated'
+DELETE k
+
+query I
+MATCH (a:Person)-[:KNOWS]->(z:Person) WHERE a.name = 'Ada' AND z.name = 'ZoeUpdated'
+RETURN count(*)
+----
+0
+
+query I
+SELECT build_count = getvariable('csr_builds_before') FROM gql_csr_stats('social_part')
+----
+true
+
+statement ok
+MATCH (z:Person) WHERE z.name = 'ZoeUpdated'
+DETACH DELETE z
+
+query I
+MATCH (z:Person) WHERE z.name = 'ZoeUpdated'
+RETURN count(*)
+----
+0
+
+query I
+SELECT build_count = getvariable('csr_builds_before') FROM gql_csr_stats('social_part')
+----
+true
+
+# P0.3: Delete a middle Person vertex (Grace), rebuild CSR (so Person is non-contiguous while City stays contiguous),
+# and verify ElementFetch + MATCH work cleanly across BOTH contiguous and fragmented partitions.
+statement ok
+MATCH (p:Person) WHERE p.name = 'Grace'
+DETACH DELETE p
+
+statement ok
+CALL gql_build_csr('social_part')
+
+query T
+MATCH (p:Person) RETURN p.name ORDER BY p.name
+----
+Ada
+Alan
+Edsger
+
+query TT
+MATCH (p:Person)-[:LIVES_IN]->(c:City)
+RETURN p.name, c.city_name
+ORDER BY p.name, c.city_name
+----
+Ada	London
+Alan	Cambridge
+
+# P3: CALL gql_compact_graph restores contiguous IDs, preserves property indexes, and refreshes CSR
+query TIII
+CALL gql_compact_graph('social_part')
+----
+social_part	5	3	true
+
+# Verify Person partition is contiguous again after compaction
+query I
+SELECT (max(__gql_id) - min(__gql_id) + 1) = count(*) FROM gql_data.graph_1_v_1
+----
+true
+
+# Verify property index survived compaction and queries return identical results
+query I
+SELECT count(*) FROM gql_property_indexes() WHERE graph_name = 'social_part' AND property_name = 'name'
+----
+1
+
+query TT
+MATCH (p:Person)-[:LIVES_IN]->(c:City)
+RETURN p.name, c.city_name
+ORDER BY p.name, c.city_name
+----
+Ada	London
+Alan	Cambridge
+
+# DROP GRAPH cleans up every partition table
+statement ok
+DROP GRAPH social_part
+
+statement ok
+DROP GRAPH typed_part
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'gql_data' AND table_name LIKE 'graph_%'
+----
+0

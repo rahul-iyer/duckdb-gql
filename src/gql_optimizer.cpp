@@ -526,9 +526,19 @@ public:
 	GqlNativeStatistics(ClientContext &context_p, const GqlElementTableBinding &binding) : context(context_p) {
 		if (!binding.relation_sql.empty())
 			return;
-		auto &catalog = Catalog::GetCatalog(context, Identifier(binding.catalog_name));
-		auto entry = catalog.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(binding.schema_name),
-		                              Identifier(binding.table_name), OnEntryNotFound::RETURN_NULL);
+		InitFromTable(binding.catalog_name, binding.schema_name, binding.table_name);
+	}
+
+	GqlNativeStatistics(ClientContext &context_p, const string &catalog_name, const string &schema_name,
+	                    const string &table_name)
+	    : context(context_p) {
+		InitFromTable(catalog_name, schema_name, table_name);
+	}
+
+	void InitFromTable(const string &catalog_name, const string &schema_name, const string &table_name) {
+		auto &catalog = Catalog::GetCatalog(context, Identifier(catalog_name));
+		auto entry = catalog.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(schema_name),
+		                              Identifier(table_name), OnEntryNotFound::RETURN_NULL);
 		if (!entry || !entry->Cast<TableCatalogEntry>().IsDuckTable())
 			return;
 		table = &entry->Cast<TableCatalogEntry>();
@@ -775,7 +785,8 @@ static bool VertexLabelIdRange(ClientContext &context, const shared_ptr<const Gq
                                const GqlTableGraphBinding &graph, const GqlAccessMatchStage &stage, idx_t binding,
                                uint64_t &low, uint64_t &high) {
 	if (!snapshot || !StringUtil::CIEquals(graph.vertex.ownership, "MANAGED") ||
-	    graph.vertex.key_column != "__gql_id" || !GqlCsrHasVertexLabels(*snapshot)) {
+	    graph.vertex.IsPartitionedManaged() || graph.vertex.key_column != "__gql_id" ||
+	    !GqlCsrHasVertexLabels(*snapshot)) {
 		return false;
 	}
 	bool constrained = false;
@@ -844,7 +855,7 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 	const bool can_fetch_vertices =
 	    snapshot && snapshot->HasVertexRowIds() && StringUtil::CIEquals(graph.vertex.ownership, "MANAGED");
 	const bool can_fetch_edges =
-	    snapshot && snapshot->edge_ids_match_rowids && StringUtil::CIEquals(graph.edge.ownership, "MANAGED");
+	    snapshot && snapshot->HasEdgeRowIds() && StringUtil::CIEquals(graph.edge.ownership, "MANAGED");
 
 	vector<bool> edge_expandable(input.binding_types.size(), false);
 	vector<bool> edge_requires_table(input.binding_types.size(), false);
@@ -894,10 +905,97 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 	GqlCostModel cost_model;
 	GqlNativeStatistics vertex_statistics(context, graph.vertex);
 	GqlNativeStatistics edge_statistics(context, graph.edge);
-	const auto vertex_count = snapshot ? snapshot->vertex_ids.size() : vertex_statistics.rows;
-	const auto edge_count = snapshot ? snapshot->edge_count : edge_statistics.rows;
+	vector<GqlNativeStatistics> vertex_partition_stats;
+	vector<GqlNativeStatistics> edge_partition_stats;
+	unordered_map<uint64_t, idx_t> vertex_partition_index;
+	unordered_map<uint64_t, idx_t> edge_partition_index;
+	idx_t partitioned_vertex_total = 0;
+	bool partitioned_vertex_known = graph.vertex.IsPartitionedManaged();
+	for (const auto &partition : graph.vertex.managed_partitions) {
+		vertex_partition_index[partition.element_table_id] = vertex_partition_stats.size();
+		vertex_partition_stats.emplace_back(context, partition.catalog_name, partition.schema_name,
+		                                    partition.table_name);
+		auto r = vertex_partition_stats.back().rows;
+		if (r == DConstants::INVALID_INDEX) {
+			partitioned_vertex_known = false;
+		} else {
+			partitioned_vertex_total += r;
+		}
+	}
+	idx_t partitioned_edge_total = 0;
+	bool partitioned_edge_known = graph.edge.IsPartitionedManaged();
+	for (const auto &partition : graph.edge.managed_partitions) {
+		edge_partition_index[partition.element_table_id] = edge_partition_stats.size();
+		edge_partition_stats.emplace_back(context, partition.catalog_name, partition.schema_name, partition.table_name);
+		auto r = edge_partition_stats.back().rows;
+		if (r == DConstants::INVALID_INDEX) {
+			partitioned_edge_known = false;
+		} else {
+			partitioned_edge_total += r;
+		}
+	}
+	vector<string> binding_label_specs(input.binding_types.size());
+	for (const auto &stage : input.match_stages) {
+		for (const auto &pattern : stage.patterns) {
+			for (const auto &element : pattern.elements) {
+				if (!element.label.empty()) {
+					auto &spec = binding_label_specs[element.binding_index];
+					spec += (spec.empty() ? "" : ";") + element.label;
+				}
+			}
+		}
+	}
+	auto single_vertex_partition = [&](idx_t binding) -> const GqlManagedPartition * {
+		if (!graph.vertex.IsPartitionedManaged()) {
+			return nullptr;
+		}
+		auto matched = graph.vertex.MatchingManagedPartitions(binding_label_specs[binding]);
+		return matched.size() == 1 ? matched[0] : nullptr;
+	};
+	auto single_edge_partition = [&](idx_t binding) -> const GqlManagedPartition * {
+		if (!graph.edge.IsPartitionedManaged()) {
+			return nullptr;
+		}
+		auto matched = graph.edge.MatchingManagedPartitions(binding_label_specs[binding]);
+		return matched.size() == 1 ? matched[0] : nullptr;
+	};
+	auto stats_for_binding = [&](idx_t binding) -> GqlNativeStatistics & {
+		if (input.binding_types[binding] == GqlPatternElementType::VERTEX) {
+			if (auto *p = single_vertex_partition(binding)) {
+				return vertex_partition_stats[vertex_partition_index[p->element_table_id]];
+			}
+			return vertex_statistics;
+		}
+		if (auto *p = single_edge_partition(binding)) {
+			return edge_partition_stats[edge_partition_index[p->element_table_id]];
+		}
+		return edge_statistics;
+	};
+	auto partitioned_rows_for_label = [&](const GqlElementTableBinding &table, const string &label_spec,
+	                                      const vector<GqlNativeStatistics> &pstats,
+	                                      const unordered_map<uint64_t, idx_t> &pindex) -> idx_t {
+		auto matched = table.MatchingManagedPartitions(label_spec);
+		idx_t total = 0;
+		for (const auto *p : matched) {
+			auto r = pstats[pindex.at(p->element_table_id)].rows;
+			if (r == DConstants::INVALID_INDEX) {
+				return DConstants::INVALID_INDEX;
+			}
+			total += r;
+		}
+		return total;
+	};
+	const auto vertex_count =
+	    snapshot ? snapshot->vertex_ids.size()
+	             : (partitioned_vertex_known ? partitioned_vertex_total : vertex_statistics.rows);
+	const auto edge_count = snapshot ? snapshot->edge_count
+	                                 : (partitioned_edge_known ? partitioned_edge_total : edge_statistics.rows);
 	// Rows a scan filtered on one edge type reads: only the row groups holding that type.
 	auto edge_scan_rows = [&](const string &label) {
+		if (graph.edge.IsPartitionedManaged()) {
+			auto r = partitioned_rows_for_label(graph.edge, label, edge_partition_stats, edge_partition_index);
+			return r != DConstants::INVALID_INDEX ? r : edge_count;
+		}
 		auto stats = TryEdgeLabelStats(statistics, label);
 		if (!stats || !stats->row_groups)
 			return edge_count;
@@ -917,9 +1015,10 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 	vector<double> predicate_selectivity(input.binding_types.size(), 1);
 	for (idx_t binding = 0; binding < input.binding_types.size(); binding++) {
 		bool vertex = input.binding_types[binding] == GqlPatternElementType::VERTEX;
+		auto &native = stats_for_binding(binding);
 		for (const auto &program : input.predicates) {
-			auto fraction = (vertex ? vertex_statistics : edge_statistics)
-			                    .Selectivity(program, 0, binding, vertex ? graph.vertex : graph.edge, analyzed_domains);
+			auto fraction =
+			    native.Selectivity(program, 0, binding, vertex ? graph.vertex : graph.edge, analyzed_domains);
 			predicate_selectivity[binding] = MinValue<double>(predicate_selectivity[binding], fraction);
 		}
 	}
@@ -976,6 +1075,15 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 		// range, and DuckDB reads every row group that range overlaps in full.
 		vector<idx_t> vertex_scan_rows(input.binding_types.size(), vertex_count);
 		for (idx_t binding = 0; binding < input.binding_types.size(); binding++) {
+			if (stage_plan.introduced[binding] && input.binding_types[binding] == GqlPatternElementType::VERTEX &&
+			    graph.vertex.IsPartitionedManaged()) {
+				auto r = partitioned_rows_for_label(graph.vertex, binding_label_specs[binding], vertex_partition_stats,
+				                                    vertex_partition_index);
+				if (r != DConstants::INVALID_INDEX) {
+					vertex_scan_rows[binding] = r;
+				}
+				continue;
+			}
 			uint64_t low, high;
 			if (stage_plan.introduced[binding] &&
 			    VertexLabelIdRange(context, snapshot, graph, stage, binding, low, high)) {
@@ -996,13 +1104,21 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 		for (idx_t binding = 0; binding < input.binding_types.size(); binding++) {
 			auto &path = stage_plan.bindings[binding];
 			auto is_vertex = input.binding_types[binding] == GqlPatternElementType::VERTEX;
-			auto &native = is_vertex ? vertex_statistics : edge_statistics;
+			auto &native = stats_for_binding(binding);
 			path.cardinality.row_width = native.Width(is_vertex && binding < input.vertex_fetch_columns.size()
 			                                              ? input.vertex_fetch_columns[binding]
 			                                              : vector<string>());
 			if (available[binding])
 				continue;
-			path.cardinality.rows = is_vertex ? vertex_count : edge_count;
+			if (is_vertex && graph.vertex.IsPartitionedManaged()) {
+				path.cardinality.rows = vertex_scan_rows[binding];
+			} else if (!is_vertex && graph.edge.IsPartitionedManaged()) {
+				auto r = partitioned_rows_for_label(graph.edge, binding_label_specs[binding], edge_partition_stats,
+				                                    edge_partition_index);
+				path.cardinality.rows = r != DConstants::INVALID_INDEX ? r : edge_count;
+			} else {
+				path.cardinality.rows = is_vertex ? vertex_count : edge_count;
+			}
 			path.cardinality.from_statistics = path.cardinality.rows != DConstants::INVALID_INDEX;
 			if (is_vertex) {
 				for (const auto &equality : vertex_literal_equalities[binding]) {
@@ -1051,11 +1167,20 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 			    input.binding_types[binding_index] != GqlPatternElementType::VERTEX) {
 				continue;
 			}
+			const auto *single_part = single_vertex_partition(binding_index);
+			const auto matched_parts =
+			    graph.vertex.IsPartitionedManaged()
+			        ? graph.vertex.MatchingManagedPartitions(binding_label_specs[binding_index])
+			        : vector<const GqlManagedPartition *>();
+			const auto &prop_indexes = single_part ? single_part->property_indexes : graph.vertex.property_indexes;
+			const auto &prop_columns = single_part ? single_part->property_columns : graph.vertex.property_columns;
+			auto &native = stats_for_binding(binding_index);
+			const auto table_rows = single_part && native.rows != DConstants::INVALID_INDEX ? native.rows : vertex_count;
 			for (const auto &equality : vertex_literal_equalities[binding_index]) {
 				string index_name;
 				string property_column;
-				if (!TryFindCaseInsensitive(graph.vertex.property_indexes, equality.property_name, index_name) ||
-				    !TryFindCaseInsensitive(graph.vertex.property_columns, equality.property_name, property_column)) {
+				if (!TryFindCaseInsensitive(prop_indexes, equality.property_name, index_name) ||
+				    !TryFindCaseInsensitive(prop_columns, equality.property_name, property_column)) {
 					continue;
 				}
 				auto &path = stage_plan.bindings[binding_index];
@@ -1066,12 +1191,37 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 				candidate.property_index_name = index_name;
 				candidate.literal_type = equality.literal_type;
 				candidate.literal_value = equality.literal_value;
-				auto ndv = vertex_statistics.Distinct(property_column);
-				candidate.candidate_rows =
-				    vertex_statistics.HasIndex(property_column, true) ? 1
-				    : vertex_count == DConstants::INVALID_INDEX || ndv == DConstants::INVALID_INDEX
-				        ? vertex_count
-				        : ClampCardinality(static_cast<long double>(vertex_count) / MaxValue<idx_t>(1, ndv));
+				if (graph.vertex.IsPartitionedManaged() && !single_part && !matched_parts.empty()) {
+					// Aggregate candidate rows across all matching partitions that carry this indexed property.
+					idx_t sum_candidates = 0;
+					bool any_known = false;
+					for (const auto *mp : matched_parts) {
+						string p_idx_name, p_col;
+						if (!TryFindCaseInsensitive(mp->property_indexes, equality.property_name, p_idx_name) ||
+						    !TryFindCaseInsensitive(mp->property_columns, equality.property_name, p_col)) {
+							continue;
+						}
+						auto &p_native = vertex_partition_stats[vertex_partition_index[mp->element_table_id]];
+						auto p_rows = p_native.rows;
+						auto p_ndv = p_native.Distinct(p_col);
+						if (p_native.HasIndex(p_col, true)) {
+							sum_candidates += 1;
+							any_known = true;
+						} else if (p_rows != DConstants::INVALID_INDEX && p_ndv != DConstants::INVALID_INDEX) {
+							sum_candidates +=
+							    ClampCardinality(static_cast<long double>(p_rows) / MaxValue<idx_t>(1, p_ndv));
+							any_known = true;
+						}
+					}
+					candidate.candidate_rows = any_known ? sum_candidates : table_rows;
+				} else {
+					auto ndv = native.Distinct(property_column);
+					candidate.candidate_rows =
+					    native.HasIndex(property_column, true) ? 1
+					    : table_rows == DConstants::INVALID_INDEX || ndv == DConstants::INVALID_INDEX
+					        ? table_rows
+					        : ClampCardinality(static_cast<long double>(table_rows) / MaxValue<idx_t>(1, ndv));
+				}
 				if (path.type != GqlBindingAccessPathType::PROPERTY_INDEX_LOOKUP ||
 				    vertex_access_cost(candidate, binding_index).Total() <
 				        vertex_access_cost(path, binding_index).Total()) {
@@ -1266,21 +1416,39 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 			for (idx_t binding = 0; binding < input.binding_types.size() && probes < 8; binding++) {
 				if (!initial.plan.introduced[binding])
 					continue;
+				const auto *sp = single_vertex_partition(binding);
+				auto &probe_stats = stats_for_binding(binding);
+				const auto &pcols = sp ? sp->property_columns : graph.vertex.property_columns;
+				uint64_t part_base_id = 0;
+				bool part_contiguous = false;
+				if (sp && snapshot->partitioned_managed) {
+					for (const auto &vp : snapshot->vertex_partitions) {
+						if (vp.element_table_id == sp->element_table_id && vp.ids_match_rowids && vp.row_count > 0) {
+							part_base_id = vp.min_id;
+							part_contiguous = true;
+							break;
+						}
+					}
+				}
 				for (const auto &equality : vertex_literal_equalities[binding]) {
 					string column;
 					if (equality.literal_type == GqlLiteralType::NULL_VALUE ||
 					    equality.literal_type == GqlLiteralType::PARAMETER ||
-					    !TryFindCaseInsensitive(graph.vertex.property_columns, equality.property_name, column) ||
-					    !vertex_statistics.HasIndex(column))
+					    !TryFindCaseInsensitive(pcols, equality.property_name, column) || !probe_stats.HasIndex(column))
 						continue;
 					probes++;
 					vector<idx_t> ids;
-					if (!vertex_statistics.Probe(column, Value(equality.literal_value), ids))
+					if (!probe_stats.Probe(column, Value(equality.literal_value), ids))
 						break;
 					bool valid = !ids.empty();
 					for (auto rowid : ids) {
 						idx_t ordinal;
-						if (!GqlTryGetCsrOrdinalByRowId(*snapshot, static_cast<uint64_t>(rowid), ordinal)) {
+						const bool mapped =
+						    snapshot->partitioned_managed
+						        ? (part_contiguous &&
+						           GqlTryGetCsrOrdinal(*snapshot, part_base_id + static_cast<uint64_t>(rowid), ordinal))
+						        : GqlTryGetCsrOrdinalByRowId(*snapshot, static_cast<uint64_t>(rowid), ordinal);
+						if (!mapped) {
 							valid = false;
 							break;
 						}

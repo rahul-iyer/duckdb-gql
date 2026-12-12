@@ -236,6 +236,98 @@ void GqlAttachManagedGraphTables(Connection &connection, const string &graph_nam
 	                         to_string(graph_id));
 }
 
+static void InsertStaticLabelMapping(Connection &connection, uint64_t element_table_id, const string &label_name) {
+	GqlQuery(connection, "INSERT INTO gql_internal.graph_label_mappings "
+	                     "(element_table_id, label_name, mapping_kind) VALUES (" +
+	                         to_string(element_table_id) + ", " + GqlQuoteLiteral(label_name) + ", 'STATIC')");
+}
+
+void GqlAttachPartitionedManagedGraphTables(Connection &connection, const string &graph_name,
+                                            const vector<GqlManagedPartitionSpec> &vertex_tables,
+                                            const vector<GqlManagedPartitionSpec> &edge_tables) {
+	GqlEnsureStorage(connection);
+	if (vertex_tables.empty() || edge_tables.empty()) {
+		throw InvalidInputException("Partitioned managed graph '%s' requires at least one vertex and one edge table",
+		                            graph_name);
+	}
+	auto graph = GqlQuery(connection, "SELECT g.graph_id, coalesce(gs.storage_mode, 'EMPTY'), "
+	                                  "(SELECT count(*) FROM gql_internal.graph_element_tables et WHERE et.graph_id = "
+	                                  "g.graph_id) FROM gql_internal.graphs g LEFT JOIN "
+	                                  "gql_internal.graph_storage gs USING (graph_id) WHERE g.graph_name = " +
+	                                      GqlQuoteLiteral(graph_name));
+	if (graph->RowCount() == 0) {
+		throw InvalidInputException("Graph '%s' does not exist; create it before attaching managed tables", graph_name);
+	}
+	auto graph_id = graph->GetValue(0, 0).GetValue<uint64_t>();
+	auto storage_mode = graph->GetValue(1, 0).GetValue<string>();
+	auto element_tables = graph->GetValue(2, 0).GetValue<int64_t>();
+	if (storage_mode == "TABLE_BACKED" || element_tables != 0) {
+		throw InvalidInputException("Graph '%s' already has native table storage", graph_name);
+	}
+	if (storage_mode != "EMPTY") {
+		throw InvalidInputException("Graph '%s' uses unsupported legacy storage mode '%s'", graph_name, storage_mode);
+	}
+
+	vector<uint64_t> vertex_ids;
+	vector<string> vertex_keys;
+	string default_catalog;
+	string default_schema;
+	vertex_ids.reserve(vertex_tables.size());
+	vertex_keys.reserve(vertex_tables.size());
+	for (const auto &spec : vertex_tables) {
+		auto table = ResolveTable(connection, spec.qualified_table);
+		auto &key = ResolveColumn(*table, spec.key_column);
+		if (default_catalog.empty()) {
+			default_catalog = table->qualified_name.Catalog().GetIdentifierName();
+			default_schema = table->qualified_name.Schema().GetIdentifierName();
+		}
+		auto id = InsertElementTable(connection, graph_id, "VERTEX", *table, key.Name().GetIdentifierName(), "MANAGED");
+		for (const auto &label : spec.static_labels) {
+			if (!label.empty()) {
+				InsertStaticLabelMapping(connection, id, label);
+			}
+		}
+		InsertProperties(connection, id, *table, {key.Name().GetIdentifierName()});
+		vertex_ids.push_back(id);
+		vertex_keys.push_back(key.Name().GetIdentifierName());
+	}
+
+	for (const auto &spec : edge_tables) {
+		auto table = ResolveTable(connection, spec.qualified_table);
+		auto &key = ResolveColumn(*table, spec.key_column);
+		auto &source = ResolveColumn(*table, spec.source_column);
+		auto &target = ResolveColumn(*table, spec.target_column);
+		auto src_idx = spec.source_vertex_index < vertex_ids.size() ? spec.source_vertex_index : idx_t(0);
+		auto dst_idx = spec.target_vertex_index < vertex_ids.size() ? spec.target_vertex_index : idx_t(0);
+		auto id = InsertElementTable(connection, graph_id, "EDGE", *table, key.Name().GetIdentifierName(), "MANAGED");
+		for (const auto &label : spec.static_labels) {
+			if (!label.empty()) {
+				InsertStaticLabelMapping(connection, id, label);
+			}
+		}
+		InsertProperties(connection, id, *table,
+		                 {key.Name().GetIdentifierName(), source.Name().GetIdentifierName(),
+		                  target.Name().GetIdentifierName()});
+		GqlQuery(connection, "INSERT INTO gql_internal.graph_edge_endpoints "
+		                     "(edge_table_id, source_vertex_table_id, target_vertex_table_id, source_columns, "
+		                     "target_columns, source_key_columns, target_key_columns) VALUES (" +
+		                         to_string(id) + ", " + to_string(vertex_ids[src_idx]) + ", " +
+		                         to_string(vertex_ids[dst_idx]) + ", [" +
+		                         GqlQuoteLiteral(source.Name().GetIdentifierName()) + "], [" +
+		                         GqlQuoteLiteral(target.Name().GetIdentifierName()) + "], [" +
+		                         GqlQuoteLiteral(vertex_keys[src_idx]) + "], [" +
+		                         GqlQuoteLiteral(vertex_keys[dst_idx]) + "])");
+	}
+
+	GqlQuery(connection, "UPDATE gql_internal.graph_storage SET storage_mode = 'TABLE_BACKED', default_catalog = " +
+	                         GqlQuoteLiteral(default_catalog) + ", default_schema = " +
+	                         GqlQuoteLiteral(default_schema) +
+	                         ", schema_version = schema_version + 1, csr_policy = 'MANUAL' WHERE graph_id = " +
+	                         to_string(graph_id));
+	GqlQuery(connection, "UPDATE gql_internal.graphs SET graph_version = graph_version + 1 WHERE graph_id = " +
+	                         to_string(graph_id));
+}
+
 static bool IsReferencedKeyType(const LogicalType &type) {
 	switch (type.id()) {
 	case LogicalTypeId::TINYINT:
@@ -1117,6 +1209,145 @@ bool GqlTryLoadTableGraph(ClientContext &context, const string &graph_name, GqlT
 	return true;
 }
 
+static const string *FindPartitionPropertyColumn(const GqlManagedPartition &partition, const string &property) {
+	for (const auto &entry : partition.property_columns) {
+		if (StringUtil::CIEquals(entry.first, property)) {
+			return &entry.second;
+		}
+	}
+	return nullptr;
+}
+
+vector<const GqlManagedPartition *> GqlElementTableBinding::MatchingManagedPartitions(const string &label_spec) const {
+	vector<const GqlManagedPartition *> result;
+	vector<string> required;
+	for (const auto &part : StringUtil::Split(label_spec, ';')) {
+		if (!part.empty()) {
+			required.push_back(part);
+		}
+	}
+	for (const auto &partition : managed_partitions) {
+		bool matches = true;
+		for (const auto &req : required) {
+			bool found = false;
+			for (const auto &candidate : partition.static_labels) {
+				if (StringUtil::CIEquals(candidate, req)) {
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				matches = false;
+				break;
+			}
+		}
+		if (matches) {
+			result.push_back(&partition);
+		}
+	}
+	return result;
+}
+
+string GqlBuildManagedPartitionUnionSql(const GqlElementTableBinding &table,
+                                        const vector<const GqlManagedPartition *> &partitions, bool is_vertex) {
+	if (partitions.empty()) {
+		string sql = "SELECT CAST(NULL AS UBIGINT) AS " + GqlQuoteIdentifier(table.key_column);
+		if (is_vertex) {
+			sql += ", CAST([] AS VARCHAR[]) AS " + GqlQuoteIdentifier(table.label_column);
+		} else {
+			sql += ", CAST(NULL AS VARCHAR) AS " + GqlQuoteIdentifier(table.label_column) +
+			       ", CAST(NULL AS UBIGINT) AS \"__gql_source_id\", CAST(NULL AS UBIGINT) AS \"__gql_target_id\"";
+		}
+		for (const auto &property : table.logical_property_types) {
+			sql += ", CAST(NULL AS " + property.second + ") AS " + GqlQuoteIdentifier(property.first);
+		}
+		sql += " WHERE false";
+		return sql;
+	}
+	string sql;
+	for (idx_t index = 0; index < partitions.size(); index++) {
+		const auto &partition = *partitions[index];
+		const auto alias = "gql_part_" + to_string(index);
+		if (index > 0) {
+			sql += " UNION ALL ";
+		}
+		sql += "SELECT " + GqlQuoteIdentifier(alias) + "." + GqlQuoteIdentifier(partition.key_column) + " AS " +
+		       GqlQuoteIdentifier(table.key_column);
+		if (is_vertex) {
+			sql += ", [";
+			for (idx_t l = 0; l < partition.static_labels.size(); l++) {
+				if (l > 0) {
+					sql += ", ";
+				}
+				sql += GqlQuoteLiteral(partition.static_labels[l]);
+			}
+			sql += "]::VARCHAR[] AS " + GqlQuoteIdentifier(table.label_column);
+		} else {
+			auto edge_type = partition.static_labels.empty() ? string() : partition.static_labels[0];
+			sql += ", " + GqlQuoteLiteral(edge_type) + "::VARCHAR AS " + GqlQuoteIdentifier(table.label_column) +
+			       ", " + GqlQuoteIdentifier(alias) + "." + GqlQuoteIdentifier(partition.source_column) +
+			       " AS \"__gql_source_id\", " + GqlQuoteIdentifier(alias) + "." +
+			       GqlQuoteIdentifier(partition.target_column) + " AS \"__gql_target_id\"";
+		}
+		for (const auto &property : table.logical_property_types) {
+			auto *col = FindPartitionPropertyColumn(partition, property.first);
+			sql += ", " +
+			       (col ? GqlQuoteIdentifier(alias) + "." + GqlQuoteIdentifier(*col)
+			            : "CAST(NULL AS " + property.second + ")") +
+			       " AS " + GqlQuoteIdentifier(property.first);
+		}
+		sql += " FROM " + GqlQuoteIdentifier(partition.catalog_name) + "." +
+		       GqlQuoteIdentifier(partition.schema_name) + "." + GqlQuoteIdentifier(partition.table_name) + " AS " +
+		       GqlQuoteIdentifier(alias);
+	}
+	return sql;
+}
+
+static GqlElementTableBinding BuildPartitionedManagedBinding(Connection &connection, uint64_t graph_id,
+                                                             const string &kind,
+                                                             const vector<ReferencedPhysicalBinding> &tables) {
+	GqlElementTableBinding result;
+	const bool is_vertex = kind == "VERTEX";
+	result.catalog_name = tables[0].table.catalog_name;
+	result.schema_name = tables[0].table.schema_name;
+	result.table_name = "graph_" + to_string(graph_id) + "_partitioned_" + StringUtil::Lower(kind) + "_union";
+	result.ownership = "MANAGED";
+	result.key_column = is_vertex ? "__gql_id" : "__gql_edge_id";
+	result.label_column = is_vertex ? "__gql_label" : "__gql_type";
+	result.label_is_list = is_vertex;
+	result.logical_property_types = ReadLogicalProperties(connection, graph_id, kind);
+	for (const auto &property : result.logical_property_types) {
+		result.property_columns.emplace(property.first, property.first);
+	}
+	vector<const GqlManagedPartition *> partition_ptrs;
+	result.managed_partitions.reserve(tables.size());
+	for (const auto &entry : tables) {
+		GqlManagedPartition partition;
+		partition.element_table_id = entry.table.element_table_id;
+		partition.catalog_name = entry.table.catalog_name;
+		partition.schema_name = entry.table.schema_name;
+		partition.table_name = entry.table.table_name;
+		partition.key_column = entry.table.key_column;
+		partition.static_labels = entry.table.static_labels;
+		partition.property_columns = entry.table.property_columns;
+		partition.property_indexes = entry.table.property_indexes;
+		partition.source_column = entry.source_column;
+		partition.target_column = entry.target_column;
+		partition.source_table_id = entry.source_table_id;
+		partition.target_table_id = entry.target_table_id;
+		for (const auto &idx : entry.table.property_indexes) {
+			result.property_indexes.emplace(idx.first, idx.second);
+		}
+		result.source_tables.push_back({entry.table.catalog_name, entry.table.schema_name, entry.table.table_name});
+		result.managed_partitions.push_back(std::move(partition));
+	}
+	for (const auto &partition : result.managed_partitions) {
+		partition_ptrs.push_back(&partition);
+	}
+	result.relation_sql = GqlBuildManagedPartitionUnionSql(result, partition_ptrs, is_vertex);
+	return result;
+}
+
 static bool LoadTableGraph(ClientContext &context, const string &graph_name, GqlTableGraphBinding &result) {
 	Connection connection(*context.db);
 	auto storage =
@@ -1139,6 +1370,87 @@ static bool LoadTableGraph(ClientContext &context, const string &graph_name, Gql
 	                             to_string(result.graph_id) + " ORDER BY element_kind, element_table_id");
 	vector<ReferencedPhysicalBinding> vertex_tables;
 	vector<ReferencedPhysicalBinding> edge_tables;
+	// Batch label, property, index, and endpoint metadata across all element tables in 4 queries
+	// instead of 4 * P separate catalog SQL queries on every cache miss.
+	vector<string> all_table_id_strs;
+	vector<string> edge_table_id_strs;
+	all_table_id_strs.reserve(tables->RowCount());
+	for (idx_t row = 0; row < tables->RowCount(); row++) {
+		auto id_str = to_string(tables->GetValue(0, row).GetValue<uint64_t>());
+		all_table_id_strs.push_back(id_str);
+		if (tables->GetValue(1, row).GetValue<string>() == "EDGE") {
+			edge_table_id_strs.push_back(id_str);
+		}
+	}
+	const auto all_ids_in = StringUtil::Join(all_table_id_strs, ", ");
+	unordered_map<uint64_t, vector<pair<string, string>>> props_by_table;
+	unordered_map<uint64_t, vector<pair<string, string>>> indexes_by_table;
+	struct LabelMetaRow {
+		string mapping_kind;
+		string column_name;
+		string label_name;
+		bool label_is_null = false;
+	};
+	unordered_map<uint64_t, vector<LabelMetaRow>> labels_by_table;
+	struct EndpointMetaRow {
+		uint64_t source_table_id = 0;
+		uint64_t target_table_id = 0;
+		string source_column;
+		string target_column;
+	};
+	unordered_map<uint64_t, EndpointMetaRow> endpoints_by_edge;
+	if (!all_table_id_strs.empty()) {
+		auto lbl_res = GqlQuery(connection, "SELECT element_table_id, mapping_kind, column_name, label_name FROM "
+		                                    "gql_internal.graph_label_mappings WHERE element_table_id IN (" +
+		                                        all_ids_in + ")");
+		for (idx_t r = 0; r < lbl_res->RowCount(); r++) {
+			auto tid = lbl_res->GetValue(0, r).GetValue<uint64_t>();
+			LabelMetaRow lr;
+			lr.mapping_kind = lbl_res->GetValue(1, r).GetValue<string>();
+			if (!lbl_res->GetValue(2, r).IsNull()) {
+				lr.column_name = lbl_res->GetValue(2, r).GetValue<string>();
+			}
+			lr.label_is_null = lbl_res->GetValue(3, r).IsNull();
+			if (!lr.label_is_null) {
+				lr.label_name = lbl_res->GetValue(3, r).GetValue<string>();
+			}
+			labels_by_table[tid].push_back(std::move(lr));
+		}
+		auto prop_res = GqlQuery(connection, "SELECT element_table_id, property_name, column_name FROM "
+		                                     "gql_internal.graph_property_mappings WHERE element_table_id IN (" +
+		                                         all_ids_in + ")");
+		for (idx_t r = 0; r < prop_res->RowCount(); r++) {
+			props_by_table[prop_res->GetValue(0, r).GetValue<uint64_t>()].emplace_back(
+			    StringUtil::Lower(prop_res->GetValue(1, r).GetValue<string>()),
+			    prop_res->GetValue(2, r).GetValue<string>());
+		}
+		auto idx_res = GqlQuery(connection, "SELECT element_table_id, property_name, index_name FROM "
+		                                    "gql_internal.graph_property_indexes WHERE element_table_id IN (" +
+		                                        all_ids_in + ")");
+		for (idx_t r = 0; r < idx_res->RowCount(); r++) {
+			indexes_by_table[idx_res->GetValue(0, r).GetValue<uint64_t>()].emplace_back(
+			    StringUtil::Lower(idx_res->GetValue(1, r).GetValue<string>()),
+			    idx_res->GetValue(2, r).GetValue<string>());
+		}
+	}
+	if (!edge_table_id_strs.empty()) {
+		auto ep_res = GqlQuery(connection, "SELECT edge_table_id, source_vertex_table_id, target_vertex_table_id, "
+		                                   "source_columns, target_columns FROM "
+		                                   "gql_internal.graph_edge_endpoints WHERE edge_table_id IN (" +
+		                                       StringUtil::Join(edge_table_id_strs, ", ") + ")");
+		for (idx_t r = 0; r < ep_res->RowCount(); r++) {
+			auto eid = ep_res->GetValue(0, r).GetValue<uint64_t>();
+			if (endpoints_by_edge.count(eid)) {
+				throw InvalidInputException("Table-backed graph '%s' has invalid endpoint metadata", graph_name);
+			}
+			EndpointMetaRow er;
+			er.source_table_id = ep_res->GetValue(1, r).GetValue<uint64_t>();
+			er.target_table_id = ep_res->GetValue(2, r).GetValue<uint64_t>();
+			er.source_column = ReadSingleColumn(ep_res->GetValue(3, r), "edge source");
+			er.target_column = ReadSingleColumn(ep_res->GetValue(4, r), "edge destination");
+			endpoints_by_edge.emplace(eid, std::move(er));
+		}
+	}
 	for (idx_t row = 0; row < tables->RowCount(); row++) {
 		auto kind = tables->GetValue(1, row).GetValue<string>();
 		if (kind != "VERTEX" && kind != "EDGE") {
@@ -1162,21 +1474,47 @@ static bool LoadTableGraph(ClientContext &context, const string &graph_name, Gql
 		} else {
 			target->key_column = ReadSingleColumn(tables->GetValue(5, row), "element key");
 		}
-		LoadLabel(connection, *target);
-		LoadProperties(connection, *target);
-		LoadPropertyIndexes(connection, *target);
+		auto lbl_it = labels_by_table.find(target->element_table_id);
+		if (lbl_it != labels_by_table.end()) {
+			const auto &lrows = lbl_it->second;
+			for (const auto &lr : lrows) {
+				if (lr.mapping_kind == "STATIC") {
+					if (!target->label_column.empty() || lr.label_is_null) {
+						throw InvalidInputException("Table-backed graph contains inconsistent static label metadata");
+					}
+					target->static_labels.push_back(lr.label_name);
+					continue;
+				}
+				if ((lr.mapping_kind != "SCALAR_COLUMN" && lr.mapping_kind != "LIST_COLUMN") || lrows.size() != 1 ||
+				    !target->static_labels.empty()) {
+					throw NotImplementedException("Table-backed MATCH does not support mixed label mapping kind '%s'",
+					                              lr.mapping_kind);
+				}
+				target->label_is_list = lr.mapping_kind == "LIST_COLUMN";
+				target->label_column = lr.column_name;
+			}
+		}
+		auto prop_it = props_by_table.find(target->element_table_id);
+		if (prop_it != props_by_table.end()) {
+			for (const auto &pr : prop_it->second) {
+				target->property_columns.emplace(pr.first, pr.second);
+			}
+		}
+		auto idx_it = indexes_by_table.find(target->element_table_id);
+		if (idx_it != indexes_by_table.end()) {
+			for (const auto &ir : idx_it->second) {
+				target->property_indexes.emplace(ir.first, ir.second);
+			}
+		}
 		if (kind == "EDGE") {
-			auto endpoints = GqlQuery(connection, "SELECT source_vertex_table_id, target_vertex_table_id, "
-			                                      "source_columns, target_columns FROM "
-			                                      "gql_internal.graph_edge_endpoints WHERE edge_table_id = " +
-			                                          to_string(target->element_table_id));
-			if (endpoints->RowCount() != 1) {
+			auto ep_it = endpoints_by_edge.find(target->element_table_id);
+			if (ep_it == endpoints_by_edge.end()) {
 				throw InvalidInputException("Table-backed graph '%s' has invalid endpoint metadata", graph_name);
 			}
-			physical.source_table_id = endpoints->GetValue(0, 0).GetValue<uint64_t>();
-			physical.target_table_id = endpoints->GetValue(1, 0).GetValue<uint64_t>();
-			physical.source_column = ReadSingleColumn(endpoints->GetValue(2, 0), "edge source");
-			physical.target_column = ReadSingleColumn(endpoints->GetValue(3, 0), "edge destination");
+			physical.source_table_id = ep_it->second.source_table_id;
+			physical.target_table_id = ep_it->second.target_table_id;
+			physical.source_column = ep_it->second.source_column;
+			physical.target_column = ep_it->second.target_column;
 			edge_tables.push_back(std::move(physical));
 		} else {
 			vertex_tables.push_back(std::move(physical));
@@ -1252,11 +1590,20 @@ static bool LoadTableGraph(ClientContext &context, const string &graph_name, Gql
 	}
 
 	const bool referenced = vertex_tables[0].table.ownership == "REFERENCED";
-	if (!referenced && vertex_tables.size() == 1 && edge_tables.size() == 1) {
+	const bool partitioned_managed =
+	    !referenced && (vertex_tables.size() > 1 || edge_tables.size() > 1 ||
+	                    !vertex_tables[0].table.static_labels.empty() || !edge_tables[0].table.static_labels.empty() ||
+	                    vertex_tables[0].table.label_column.empty() || edge_tables[0].table.label_column.empty());
+	if (!referenced && !partitioned_managed) {
 		result.vertex = std::move(vertex_tables[0].table);
 		result.edge = std::move(edge_tables[0].table);
 		result.edge_source_column = edge_tables[0].source_column;
 		result.edge_target_column = edge_tables[0].target_column;
+	} else if (partitioned_managed) {
+		result.vertex = BuildPartitionedManagedBinding(connection, result.graph_id, "VERTEX", vertex_tables);
+		result.edge = BuildPartitionedManagedBinding(connection, result.graph_id, "EDGE", edge_tables);
+		result.edge_source_column = "__gql_source_id";
+		result.edge_target_column = "__gql_target_id";
 	} else {
 		result.vertex = BuildReferencedUnion(connection, result.graph_id, "VERTEX", vertex_tables, vertex_tables,
 		                                     graph_name, false, result.source_snapshot_id, result.cached_reference_ids);

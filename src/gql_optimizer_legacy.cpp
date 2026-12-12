@@ -70,12 +70,13 @@ static bool BatchedElementFetchBeatsScan(idx_t frontier_rows) {
 	return frontier_rows != DConstants::INVALID_INDEX && frontier_rows <= GQL_BATCHED_ELEMENT_FETCH_THRESHOLD;
 }
 
-static bool CsrFrontierBeatsBulkScan(const GqlFanoutStatistics &statistics, const string &label, idx_t frontier_rows) {
+static bool CsrFrontierBeatsBulkScan(const GqlFanoutStatistics &statistics, const string &label, idx_t frontier_rows,
+                                     idx_t divisor = 64) {
 	auto stats = TryEdgeLabelStats(statistics, label);
 	if (!stats || frontier_rows == DConstants::INVALID_INDEX) {
 		return false;
 	}
-	auto threshold = MaxValue<idx_t>(1024, NumericCast<idx_t>(stats->edge_count / 64));
+	auto threshold = MaxValue<idx_t>(1024, NumericCast<idx_t>(stats->edge_count / divisor));
 	return frontier_rows <= threshold;
 }
 
@@ -126,9 +127,11 @@ GqlAccessPathPlan GqlOptimizeAccessPathsLegacy(ClientContext &context, const str
 	// Fetch resolves IDs through the snapshot's row mapping, in sorted batches.
 	const bool can_fetch_vertices =
 	    snapshot && snapshot->HasVertexRowIds() && StringUtil::CIEquals(graph.vertex.ownership, "MANAGED");
-	const bool can_fetch_postings = can_fetch_vertices;
+	// Partitioned managed graphs already store each label set in its own compact table,
+	// so scanning a label partition sequentially beats random-fetching 100% of its rows via postings.
+	const bool can_fetch_postings = can_fetch_vertices && !graph.vertex.IsPartitionedManaged();
 	const bool can_fetch_edges =
-	    snapshot && snapshot->edge_ids_match_rowids && StringUtil::CIEquals(graph.edge.ownership, "MANAGED");
+	    snapshot && snapshot->HasEdgeRowIds() && StringUtil::CIEquals(graph.edge.ownership, "MANAGED");
 
 	vector<bool> edge_expandable(input.binding_types.size(), false);
 	vector<bool> edge_requires_table(input.binding_types.size(), false);
@@ -382,8 +385,20 @@ GqlAccessPathPlan GqlOptimizeAccessPathsLegacy(ClientContext &context, const str
 				    edge.label.find(';') != string::npos) {
 					continue;
 				}
-				bool expand_from_left = reachable[left.binding_index];
-				if (expand_from_left && reachable[right.binding_index]) {
+				bool can_expand_left = reachable[left.binding_index];
+				bool can_expand_right = reachable[right.binding_index];
+				// Rows of a correlated source multiply per outer row, so a chain bound at both ends
+				// continues from the already-expanded frontier rather than starting a second frontier
+				// (which would create a cross product until they meet).
+				if (correlated_chain_expansion[pattern_index] && chain_has_frontier[expansion_chain[pattern_index]]) {
+					can_expand_left = can_expand_left && reached_by_expansion[left.binding_index];
+					can_expand_right = can_expand_right && reached_by_expansion[right.binding_index];
+				}
+				if (!can_expand_left && !can_expand_right) {
+					continue;
+				}
+				bool expand_from_left = can_expand_left;
+				if (can_expand_left && can_expand_right) {
 					const auto left_rows = stage_plan.bindings[left.binding_index].cardinality.rows;
 					const auto right_rows = stage_plan.bindings[right.binding_index].cardinality.rows;
 					const auto left_cost =
@@ -403,17 +418,16 @@ GqlAccessPathPlan GqlOptimizeAccessPathsLegacy(ClientContext &context, const str
 				const auto expansion_direction =
 				    expand_from_left ? (edge.reverse ? "in" : "out") : (edge.reverse ? "out" : "in");
 				const auto seed_rows = stage_plan.bindings[expansion_vertex_binding].cardinality.rows;
-				// Rows of a correlated source multiply per outer row, so a chain bound at both ends
-				// walks from one of them. A second frontier would be a cross product until they meet.
-				if (correlated_chain_expansion[pattern_index] && chain_has_frontier[expansion_chain[pattern_index]] &&
-				    !reached_by_expansion[expansion_vertex_binding]) {
-					continue;
-				}
+				const idx_t csr_divisor =
+				    (correlated_chain_expansion[pattern_index] && chain_has_frontier[expansion_chain[pattern_index]] &&
+				     reached_by_expansion[expansion_vertex_binding])
+				        ? idx_t(16)
+				        : idx_t(64);
 				if (!edge.quantified && reached_by_expansion[expansion_vertex_binding] &&
 				    !available[expansion_vertex_binding] &&
 				    (stage_plan.bindings[expansion_vertex_binding].type ==
 				         GqlBindingAccessPathType::REFERENCED_ELEMENT_FETCH ||
-				     !CsrFrontierBeatsBulkScan(statistics, edge.label, seed_rows))) {
+				     !CsrFrontierBeatsBulkScan(statistics, edge.label, seed_rows, csr_divisor))) {
 					// A correlated CSR expansion should beat scanning this edge
 					// relation by a meaningful margin. This applies equally to
 					// topology-only and property-bearing hybrid expansions.
@@ -453,7 +467,15 @@ GqlAccessPathPlan GqlOptimizeAccessPathsLegacy(ClientContext &context, const str
 				// chain when its estimated expansion is a small fraction of the edge
 				// relation; broad frontiers retain the bulk hash-join alternative.
 				if (correlated_chain_expansion[pattern_index] &&
-				    !CsrFrontierBeatsBulkScan(statistics, edge.label, estimated_rows)) {
+				    !CsrFrontierBeatsBulkScan(statistics, edge.label, estimated_rows, csr_divisor)) {
+					continue;
+				}
+				// When edge properties are needed and expansion exceeds the batched-fetch threshold,
+				// CSR_EDGE_PROPERTY_EXPANSION still scans the full edge table and joins on __gql_edge_id.
+				// If expansion inflates the frontier, joining the smaller vertex frontier directly beats it.
+				if (!edge.quantified && edge_requires_table[edge.binding_index] &&
+				    estimated_rows != DConstants::INVALID_INDEX && !BatchedElementFetchBeatsScan(estimated_rows) &&
+				    seed_rows != DConstants::INVALID_INDEX && estimated_rows > seed_rows) {
 					continue;
 				}
 				if (selected_pattern != DConstants::INVALID_INDEX) {
@@ -530,10 +552,18 @@ GqlAccessPathPlan GqlOptimizeAccessPathsLegacy(ClientContext &context, const str
 					neighbor_rows = selected_estimated_rows;
 				}
 				auto &neighbor_path = stage_plan.bindings[neighbor_binding];
+				const auto &neighbor_element = selected_expand_from_left ? right : left;
+				bool neighbor_fetch_beats_scan = BatchedElementFetchBeatsScan(selected_estimated_rows);
+				if (neighbor_fetch_beats_scan && graph.vertex.IsPartitionedManaged() && !can_fetch_referenced &&
+				    snapshot && !neighbor_element.label.empty() && neighbor_element.label.find(';') == string::npos) {
+					const auto part_rows = GqlLabelPostingSize(*snapshot, neighbor_element.label);
+					if (part_rows > 0 && selected_estimated_rows * 16 > part_rows) {
+						neighbor_fetch_beats_scan = false;
+					}
+				}
 				if (stage_allows_element_fetch && (can_fetch_vertices || can_fetch_referenced) &&
 				    stage_plan.introduced[neighbor_binding] &&
-				    neighbor_path.type == GqlBindingAccessPathType::TABLE_SCAN &&
-				    BatchedElementFetchBeatsScan(selected_estimated_rows)) {
+				    neighbor_path.type == GqlBindingAccessPathType::TABLE_SCAN && neighbor_fetch_beats_scan) {
 					neighbor_path.type = can_fetch_referenced ? GqlBindingAccessPathType::REFERENCED_ELEMENT_FETCH
 					                                          : GqlBindingAccessPathType::BATCHED_ELEMENT_FETCH;
 					if (neighbor_binding < input.vertex_fetch_columns.size()) {

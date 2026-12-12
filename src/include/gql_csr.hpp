@@ -4,6 +4,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/storage/buffer/buffer_handle.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -589,20 +590,85 @@ struct GqlCsrDeltaEdge {
 	uint32_t label_id;
 };
 
+struct GqlCsrPartitionMapping {
+	uint64_t element_table_id = 0;
+	string catalog_name;
+	string schema_name;
+	string table_name;
+	string key_column;
+	string source_column;
+	string target_column;
+	uint64_t min_id = 0;
+	uint64_t max_id = 0;
+	uint64_t row_count = 0;
+	uint64_t row_watermark = 0;
+	uint64_t base_ordinal = 0;
+	bool ids_match_rowids = false;
+	vector<string> static_labels;
+	vector<uint32_t> static_label_ids;
+	uint64_t source_table_id = 0;
+	uint64_t target_table_id = 0;
+};
+
+//! L2/L3-cache-friendly per-edge-partition CSR slice with partition-local uint32_t
+//! offsets and sorted local neighbor IDs (zero edge-label or vertex-label array scans).
+struct GqlTypedCsrSlice {
+	uint32_t edge_partition_idx = 0;
+	uint32_t src_vpart_idx = 0;
+	uint32_t dst_vpart_idx = 0;
+	uint32_t edge_label_id = 0;
+	uint64_t src_base_id = 0;
+	uint64_t src_count = 0;
+	idx_t src_base_ordinal = 0;
+	uint64_t dst_base_id = 0;
+	uint64_t dst_count = 0;
+	idx_t dst_base_ordinal = 0;
+	uint64_t edge_base_id = 0;
+	bool edge_ids_match_rowids = false;
+	vector<uint32_t> out_offsets;
+	vector<uint32_t> out_neighbors;
+	vector<uint64_t> out_edge_ids;
+	vector<uint32_t> in_offsets;
+	vector<uint32_t> in_neighbors;
+	vector<uint64_t> in_edge_ids;
+};
+
 //! Rows inserted since a full snapshot was built, which stays immutable underneath. New
 //! vertices take ordinals past the snapshot's own. A catch-up publishes a new delta, so a
 //! statement keeps the one it leased. Labels are the snapshot's, or the rows force a rebuild.
 struct GqlCsrDelta {
 	vector<uint64_t> vertex_ids;
 	vector<uint64_t> vertex_row_ids;
+	vector<uint32_t> vertex_partition_indices;
 	vector<vector<uint32_t>> vertex_labels;
 	unordered_map<uint64_t, idx_t> ordinal_by_id;
 	unordered_map<uint32_t, vector<uint64_t>> vertex_ids_by_label;
 	unordered_map<idx_t, vector<GqlCsrDeltaEdge>> outgoing;
 	unordered_map<idx_t, vector<GqlCsrDeltaEdge>> incoming;
+	unordered_map<uint64_t, uint64_t> partition_row_watermarks;
+	unordered_map<uint64_t, uint64_t> partition_row_counts;
+	unordered_map<uint64_t, uint64_t> partition_write_generations;
+	unordered_map<uint64_t, uint64_t> partition_destructive_generations;
+	unordered_map<uint64_t, pair<uint32_t, uint64_t>> edge_partition_row_ids;
+	unordered_map<uint64_t, pair<uint32_t, uint64_t>> updated_vertex_row_ids;
+	unordered_set<uint64_t> deleted_vertex_ids;
+	unordered_set<uint64_t> deleted_edge_ids;
 	idx_t edge_count = 0;
 	uint64_t vertex_row_watermark = 0;
 	uint64_t edge_row_watermark = 0;
+
+	bool HasDeletedVertices() const {
+		return !deleted_vertex_ids.empty();
+	}
+	bool HasDeletedEdges() const {
+		return !deleted_edge_ids.empty();
+	}
+	bool IsVertexDeleted(uint64_t id) const {
+		return !deleted_vertex_ids.empty() && deleted_vertex_ids.find(id) != deleted_vertex_ids.end();
+	}
+	bool IsEdgeDeleted(uint64_t id) const {
+		return !deleted_edge_ids.empty() && deleted_edge_ids.find(id) != deleted_edge_ids.end();
+	}
 };
 
 struct GqlCsrSnapshot {
@@ -610,6 +676,8 @@ struct GqlCsrSnapshot {
 	//! Optional numeric property projected as DOUBLE, aligned with adjacency.
 	string weight_property;
 	unordered_map<string, uint64_t> source_write_generations;
+	unordered_map<string, uint64_t> source_destructive_generations;
+	unordered_map<string, uint64_t> source_topology_update_generations;
 	vector<double> outgoing_weights;
 	vector<double> incoming_weights;
 	uint64_t graph_id;
@@ -639,9 +707,22 @@ struct GqlCsrSnapshot {
 	bool dense_vertex_ids = false;
 	bool vertex_ids_match_rowids = false;
 	bool has_vertex_row_ids = false;
+	bool has_edge_row_ids = false;
+	bool partitioned_managed = false;
+	bool vertex_partitions_disjoint = false;
+	bool edge_partitions_disjoint = false;
 	//! Native table identities captured with the versioned managed snapshot.
 	string vertex_catalog_name, vertex_schema_name, vertex_table_name;
 	string edge_catalog_name, edge_schema_name, edge_table_name;
+	//! Partitioned managed graph mappings (sorted by min_id for L1-resident binary search).
+	vector<GqlCsrPartitionMapping> vertex_partitions;
+	vector<GqlCsrPartitionMapping> edge_partitions;
+	//! Per-partition fallback physical row mappings populated ONLY for non-contiguous partitions.
+	unordered_map<uint64_t, pair<uint32_t, uint64_t>> noncontiguous_vertex_row_ids;
+	unordered_map<uint64_t, pair<uint32_t, uint64_t>> noncontiguous_edge_row_ids;
+	//! Per-edge-partition L2/L3-cache-friendly typed CSR slices.
+	vector<GqlTypedCsrSlice> typed_csr_slices;
+	unordered_map<uint32_t, vector<idx_t>> typed_csr_by_edge_label;
 	//! Physical row IDs by CSR ordinal, independent of parallel import order.
 	//! Empty when canonical IDs already encode physical row IDs.
 	GqlCsrOrdinals vertex_row_ids;
@@ -681,6 +762,46 @@ struct GqlCsrSnapshot {
 
 	bool HasVertexRowIds() const {
 		return vertex_ids_match_rowids || has_vertex_row_ids;
+	}
+
+	bool HasEdgeRowIds() const {
+		return edge_ids_match_rowids || has_edge_row_ids;
+	}
+
+	bool TryFindVertexPartition(uint64_t id, idx_t &part_idx) const {
+		idx_t lo = 0;
+		idx_t hi = vertex_partitions.size();
+		while (lo < hi) {
+			idx_t mid = lo + (hi - lo) / 2;
+			const auto &p = vertex_partitions[mid];
+			if (p.row_count == 0 || id < p.min_id) {
+				hi = mid;
+			} else if (id > p.max_id) {
+				lo = mid + 1;
+			} else {
+				part_idx = mid;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool TryFindEdgePartition(uint64_t id, idx_t &part_idx) const {
+		idx_t lo = 0;
+		idx_t hi = edge_partitions.size();
+		while (lo < hi) {
+			idx_t mid = lo + (hi - lo) / 2;
+			const auto &p = edge_partitions[mid];
+			if (p.row_count == 0 || id < p.min_id) {
+				hi = mid;
+			} else if (id > p.max_id) {
+				lo = mid + 1;
+			} else {
+				part_idx = mid;
+				return true;
+			}
+		}
+		return false;
 	}
 
 	//! Unpins what no query is reading, so the buffer manager can evict it.
@@ -794,7 +915,7 @@ void GqlRegisterCsrWriteObserver(ClientContext &context);
 
 //! Advance the generation for a table when a write is planned and again at its commit.
 void GqlNotifyCsrTableWritePlanned(ClientContext &context, const string &catalog_name, const string &schema_name,
-                                   const string &table_name, bool inserts_only);
+                                   const string &table_name, bool inserts_only, bool topology_update = false);
 
 //! Conservatively invalidate snapshots when a prepared write executes.
 void GqlNotifyCsrPreparedWriteExecution(ClientContext &context);

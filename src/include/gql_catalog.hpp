@@ -36,6 +36,33 @@ struct GqlReferencedSource {
 	string identity_sql;
 };
 
+struct GqlManagedPartition {
+	uint64_t element_table_id = 0;
+	string catalog_name;
+	string schema_name;
+	string table_name;
+	string key_column;
+	vector<string> static_labels;
+	unordered_map<string, string> property_columns;
+	unordered_map<string, string> property_indexes;
+	//! Edges only: endpoint key columns and vertex partition table IDs.
+	string source_column;
+	string target_column;
+	uint64_t source_table_id = 0;
+	uint64_t target_table_id = 0;
+};
+
+struct GqlManagedPartitionSpec {
+	string qualified_table;
+	string key_column;
+	vector<string> static_labels;
+	//! Edges only.
+	string source_column;
+	string target_column;
+	idx_t source_vertex_index = 0;
+	idx_t target_vertex_index = 0;
+};
+
 struct GqlElementTableBinding {
 	uint64_t element_table_id = 0;
 	string catalog_name;
@@ -48,15 +75,22 @@ struct GqlElementTableBinding {
 	vector<string> static_labels;
 	unordered_map<string, string> property_columns;
 	unordered_map<string, string> property_indexes;
-	//! Non-empty for a referenced graph. This SELECT is a canonical, zero-copy
-	//! union over the physical element tables. Referenced source keys are
-	//! type-qualified by their mapping; the relation assigns snapshot-local,
-	//! graph-wide dense IDs used by MATCH, element_id(), and CSR.
+	//! Non-empty for a referenced graph or partitioned managed graph. This SELECT
+	//! is a canonical, zero-copy union over the physical element tables.
 	string relation_sql;
 	//! Cached ordinal join for selective fetch and CSR preparation only.
 	string referenced_fetch_sql;
 	vector<GqlSourceTable> source_tables;
 	vector<GqlReferencedSource> referenced_sources;
+	//! Non-empty for a partitioned managed graph (one physical table per label-set / edge type).
+	vector<GqlManagedPartition> managed_partitions;
+	//! Logical (property_name, duck_type) pairs across all partitions, for narrowed UNION ALLs.
+	vector<pair<string, string>> logical_property_types;
+
+	bool IsPartitionedManaged() const {
+		return !managed_partitions.empty();
+	}
+	vector<const GqlManagedPartition *> MatchingManagedPartitions(const string &label_spec) const;
 };
 
 struct GqlTableGraphBinding {
@@ -129,6 +163,15 @@ void GqlAttachManagedGraphTables(Connection &connection, const string &graph_nam
                                  const string &vertex_key, const string &vertex_label, const string &edge_table,
                                  const string &edge_key, const string &edge_source, const string &edge_target,
                                  const string &edge_label, bool validate);
+
+//! Attach per-label vertex tables and per-edge-type edge tables to an existing empty graph.
+void GqlAttachPartitionedManagedGraphTables(Connection &connection, const string &graph_name,
+                                            const vector<GqlManagedPartitionSpec> &vertex_tables,
+                                            const vector<GqlManagedPartitionSpec> &edge_tables);
+
+//! Builds a canonical SELECT / UNION ALL SQL over the given managed partitions.
+string GqlBuildManagedPartitionUnionSql(const GqlElementTableBinding &table,
+                                        const vector<const GqlManagedPartition *> &partitions, bool is_vertex);
 
 //! Attach read-only external tables to an existing typed graph. DuckGQL owns
 //! only the mappings and never drops or mutates the referenced source tables.

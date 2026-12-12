@@ -1,5 +1,6 @@
 #pragma once
 
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 
 namespace duckdb {
@@ -17,6 +18,10 @@ TableFunction GqlCreatePropertyIndexFunction();
 TableFunction GqlDropPropertyIndexFunction();
 TableFunction GqlPropertyIndexesFunction();
 TableFunction GqlMutationControlFunction();
+TableFunction GqlCompactGraphFunction();
+ScalarFunction GqlNextPartitionIdFunction();
+uint64_t GqlPartitionSlabSize(uint64_t row_count);
+void GqlCreatePartitionSequence(Connection &connection, const string &table_name, uint64_t start_id, uint64_t max_id);
 TableFunction GqlCreateSchemaFunction();
 TableFunction GqlDropSchemaFunction();
 TableFunction GqlSetSchemaFunction();

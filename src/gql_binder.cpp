@@ -1195,6 +1195,261 @@ static void ApplyLabelExpressions(GqlMatchStatement &statement) {
 	}
 }
 
+static bool PartitionHasLabel(const GqlPartitionVertexSchema &vp, const string &label) {
+	for (const auto &sl : vp.static_labels) {
+		if (StringUtil::CIEquals(sl, label)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool EvalPartitionLabelExpr(const GqlPartitionVertexSchema &vp, const GqlExpression &expr, bool &exact) {
+	switch (expr.type) {
+	case GqlExpressionType::LABELED: {
+		bool hit = PartitionHasLabel(vp, expr.property.value);
+		return expr.negated ? !hit : hit;
+	}
+	case GqlExpressionType::UNARY:
+		if (expr.unary_operator == GqlUnaryOperator::NOT && expr.left) {
+			return !EvalPartitionLabelExpr(vp, *expr.left, exact);
+		}
+		exact = false;
+		return true;
+	case GqlExpressionType::BINARY:
+		if (expr.binary_operator == GqlBinaryOperator::AND && expr.left && expr.right) {
+			bool l = EvalPartitionLabelExpr(vp, *expr.left, exact);
+			bool r = EvalPartitionLabelExpr(vp, *expr.right, exact);
+			return l && r;
+		}
+		if (expr.binary_operator == GqlBinaryOperator::OR && expr.left && expr.right) {
+			bool l = EvalPartitionLabelExpr(vp, *expr.left, exact);
+			bool r = EvalPartitionLabelExpr(vp, *expr.right, exact);
+			return l || r;
+		}
+		exact = false;
+		return true;
+	case GqlExpressionType::LITERAL:
+		if (expr.literal.type == GqlLiteralType::BOOLEAN) {
+			return StringUtil::CIEquals(expr.literal.value, "true");
+		}
+		exact = false;
+		return true;
+	default:
+		exact = false;
+		return true;
+	}
+}
+
+//! Uses partitioned managed graph endpoint metadata (source_table_id -> target_table_id)
+//! to prune impossible edge-type alternative branches and narrow multi-label vertex patterns
+//! (e.g., `(m:Post|Comment)<-[:postHasCreator]-` -> `(m:Post)<-[:postHasCreator]-`).
+//! Returns false when the branch's non-optional patterns have provably empty partition domains.
+static bool PruneAndNarrowPartitionedBranch(GqlMatchStatement &branch, const GqlEdgeTypes &edge_types,
+                                            const vector<pair<string, GqlType>> &input_columns) {
+	const auto pcount = edge_types.vertex_partitions.size();
+	if (pcount == 0) {
+		return true;
+	}
+	unordered_set<string> incoming_vars;
+	for (const auto &col : input_columns) {
+		incoming_vars.insert(col.first);
+	}
+	unordered_map<uint64_t, idx_t> tid_to_pidx;
+	tid_to_pidx.reserve(pcount);
+	for (idx_t p = 0; p < pcount; p++) {
+		tid_to_pidx[edge_types.vertex_partitions[p].table_id] = p;
+	}
+
+	// Assign a slot per non-optional vertex variable (shared by variable name) or anonymous vertex occurrence.
+	unordered_map<string, idx_t> named_slots;
+	vector<vector<bool>> domains;
+	vector<pair<idx_t, idx_t>> occurrences; // (pattern_idx, elem_idx) -> slot via occ_slot
+	vector<idx_t> occ_slots;
+	vector<vector<idx_t>> pat_elem_slot(branch.patterns.size());
+
+	for (idx_t pi = 0; pi < branch.patterns.size(); pi++) {
+		const auto &pat = branch.patterns[pi];
+		pat_elem_slot[pi].assign(pat.elements.size(), DConstants::INVALID_INDEX);
+		if (pat.optional) {
+			continue;
+		}
+		for (idx_t ei = 0; ei < pat.elements.size(); ei++) {
+			const auto &el = pat.elements[ei];
+			if (el.type != GqlPatternElementType::VERTEX) {
+				continue;
+			}
+			idx_t slot = DConstants::INVALID_INDEX;
+			if (!el.variable.IsEmpty()) {
+				auto it = named_slots.find(el.variable.value);
+				if (it != named_slots.end()) {
+					slot = it->second;
+				} else {
+					slot = domains.size();
+					named_slots.emplace(el.variable.value, slot);
+					domains.emplace_back(pcount, true);
+				}
+			} else {
+				slot = domains.size();
+				domains.emplace_back(pcount, true);
+			}
+			pat_elem_slot[pi][ei] = slot;
+			occurrences.emplace_back(pi, ei);
+			occ_slots.push_back(slot);
+
+			auto &dom = domains[slot];
+			for (idx_t p = 0; p < pcount; p++) {
+				if (!dom[p]) {
+					continue;
+				}
+				const auto &vp = edge_types.vertex_partitions[p];
+				for (const auto &lbl : el.labels) {
+					if (!PartitionHasLabel(vp, lbl.value)) {
+						dom[p] = false;
+						break;
+					}
+				}
+				if (dom[p] && el.label_expression) {
+					bool exact = true;
+					if (!EvalPartitionLabelExpr(vp, *el.label_expression, exact) && exact) {
+						dom[p] = false;
+					}
+				}
+			}
+		}
+	}
+	if (domains.empty()) {
+		return true;
+	}
+
+	// Collect concrete non-optional directed edges for fixed-point endpoint propagation.
+	struct EdgeConstraint {
+		idx_t src_slot;
+		idx_t dst_slot;
+		const vector<GqlPartitionEdgeEndpoints> *endpoints;
+	};
+	vector<EdgeConstraint> constraints;
+	for (idx_t pi = 0; pi < branch.patterns.size(); pi++) {
+		const auto &pat = branch.patterns[pi];
+		if (pat.optional) {
+			continue;
+		}
+		for (idx_t ei = 1; ei + 1 < pat.elements.size(); ei += 2) {
+			const auto &edge = pat.elements[ei];
+			if (edge.type != GqlPatternElementType::EDGE) {
+				continue;
+			}
+			if (edge.quantified && edge.minimum_repetitions == 0) {
+				continue;
+			}
+			if (edge.labels.size() != 1 || edge.label_expression) {
+				continue;
+			}
+			if (edge.edge_direction != GqlEdgeDirection::RIGHT && edge.edge_direction != GqlEdgeDirection::LEFT) {
+				continue;
+			}
+			const auto left_slot = pat_elem_slot[pi][ei - 1];
+			const auto right_slot = pat_elem_slot[pi][ei + 1];
+			if (left_slot == DConstants::INVALID_INDEX || right_slot == DConstants::INVALID_INDEX) {
+				continue;
+			}
+			auto ep_it = edge_types.edge_partition_endpoints.find(edge.labels[0].value);
+			if (ep_it == edge_types.edge_partition_endpoints.end() || ep_it->second.empty()) {
+				// No edge partition exists with this concrete label in the graph.
+				return false;
+			}
+			const bool rev = edge.edge_direction == GqlEdgeDirection::LEFT;
+			constraints.push_back({rev ? right_slot : left_slot, rev ? left_slot : right_slot, &ep_it->second});
+		}
+	}
+
+	// Fixed-point domain narrowing.
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (const auto &c : constraints) {
+			vector<bool> next_src(pcount, false);
+			vector<bool> next_dst(pcount, false);
+			for (const auto &ep : *c.endpoints) {
+				auto sit = tid_to_pidx.find(ep.source_table_id);
+				auto dit = tid_to_pidx.find(ep.target_table_id);
+				if (sit == tid_to_pidx.end() || dit == tid_to_pidx.end()) {
+					continue;
+				}
+				if (domains[c.src_slot][sit->second] && domains[c.dst_slot][dit->second]) {
+					next_src[sit->second] = true;
+					next_dst[dit->second] = true;
+				}
+			}
+			for (idx_t p = 0; p < pcount; p++) {
+				if (domains[c.src_slot][p] && !next_src[p]) {
+					domains[c.src_slot][p] = false;
+					changed = true;
+				}
+				if (domains[c.dst_slot][p] && !next_dst[p]) {
+					domains[c.dst_slot][p] = false;
+					changed = true;
+				}
+			}
+		}
+	}
+
+	// Check for any empty non-optional domain.
+	for (const auto &dom : domains) {
+		bool any = false;
+		for (bool b : dom) {
+			if (b) {
+				any = true;
+				break;
+			}
+		}
+		if (!any) {
+			return false;
+		}
+	}
+
+	// Narrow any vertex occurrence whose surviving domain is a single labeled partition.
+	// Only set labels on the first non-optional occurrence of a named variable (never on
+	// subsequent re-references to an already-bound variable in the same statement).
+	(void)incoming_vars;
+	unordered_set<string> narrowed_vars;
+	for (idx_t i = 0; i < occurrences.size(); i++) {
+		auto &el = branch.patterns[occurrences[i].first].elements[occurrences[i].second];
+		if (!el.variable.IsEmpty()) {
+			if (!narrowed_vars.insert(el.variable.value).second) {
+				continue;
+			}
+		}
+		const auto &dom = domains[occ_slots[i]];
+		idx_t only_p = DConstants::INVALID_INDEX;
+		idx_t count = 0;
+		for (idx_t p = 0; p < pcount; p++) {
+			if (dom[p]) {
+				only_p = p;
+				count++;
+			}
+		}
+		if (count != 1) {
+			continue;
+		}
+		const auto &vp = edge_types.vertex_partitions[only_p];
+		if (vp.static_labels.empty()) {
+			continue;
+		}
+		if (el.label_expression || el.labels.empty()) {
+			el.labels.clear();
+			for (const auto &sl : vp.static_labels) {
+				GqlIdentifier id;
+				id.value = sl;
+				id.source = el.source;
+				el.labels.push_back(std::move(id));
+			}
+			el.label_expression.reset();
+		}
+	}
+	return true;
+}
+
 vector<GqlLogicalPlan> GqlBinder::BindAlternatives(const GqlMatchStatement &statement) {
 	// Each edge pattern becomes one or more fixed-direction edge patterns, one per alternative. A pattern
 	// that admits only directed or only undirected edges keeps the labels of those edge types.
@@ -1365,6 +1620,8 @@ vector<GqlLogicalPlan> GqlBinder::BindAlternatives(const GqlMatchStatement &stat
 				edge_variants.push_back(std::move(variants));
 			}
 		}
+		unique_ptr<GqlMatchStatement> fallback_branch;
+		const auto result_before = result.size();
 		for (idx_t alternative = 0; alternative < alternative_count; alternative++) {
 			GqlMatchStatement branch(unrolled_statement);
 			auto selection = alternative;
@@ -1384,8 +1641,18 @@ vector<GqlLogicalPlan> GqlBinder::BindAlternatives(const GqlMatchStatement &stat
 					}
 				}
 			}
+			if (!PruneAndNarrowPartitionedBranch(branch, edge_types, input_columns)) {
+				if (!fallback_branch) {
+					fallback_branch = make_uniq<GqlMatchStatement>(std::move(branch));
+				}
+				continue;
+			}
 			ApplyLabelExpressions(branch);
 			result.push_back(Bind(branch));
+		}
+		if (result.size() == result_before && fallback_branch) {
+			ApplyLabelExpressions(*fallback_branch);
+			result.push_back(Bind(*fallback_branch));
 		}
 	}
 	return result;

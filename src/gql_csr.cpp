@@ -127,6 +127,8 @@ struct GqlCsrGenerationState : ObjectCacheEntry {
 	unordered_map<string, uint64_t> table_write_generations;
 	//! The subset of those writes that may do more than insert rows.
 	unordered_map<string, uint64_t> table_destructive_generations;
+	//! The subset of writes that may update key/endpoint/label topology columns in place.
+	unordered_map<string, uint64_t> table_topology_update_generations;
 	//! Transactions that planned a write to a graph table and have neither committed nor rolled back.
 	atomic<idx_t> writes_in_flight {0};
 	//! Whether a saved CSR may exist, once known, so most writes skip looking.
@@ -166,12 +168,22 @@ static uint64_t ReadCsrTableDestructiveGeneration(ClientContext &context, const 
 	return state->table_destructive_generations[table_key];
 }
 
-static void AdvanceCsrTableWriteGeneration(ClientContext &context, const string &table_key, bool inserts_only) {
+static uint64_t ReadCsrTableTopologyUpdateGeneration(ClientContext &context, const string &table_key) {
+	auto state = GetCsrGenerationState(context);
+	lock_guard<mutex> guard(state->lock);
+	return state->table_topology_update_generations[table_key];
+}
+
+static void AdvanceCsrTableWriteGeneration(ClientContext &context, const string &table_key, bool inserts_only,
+                                           bool topology_update = false) {
 	auto state = GetCsrGenerationState(context);
 	lock_guard<mutex> guard(state->lock);
 	state->table_write_generations[table_key]++;
 	if (!inserts_only) {
 		state->table_destructive_generations[table_key]++;
+	}
+	if (topology_update) {
+		state->table_topology_update_generations[table_key]++;
 	}
 }
 
@@ -216,7 +228,7 @@ static void DropSavedCsrs(ClientContext &context, const string &table_key = stri
 struct GqlCsrWriteObserverState : ClientContextState {
 	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override {
 		for (const auto &table : planned_table_writes) {
-			AdvanceCsrTableWriteGeneration(context, table.first, table.second);
+			AdvanceCsrTableWriteGeneration(context, table.first, table.second.first, table.second.second);
 		}
 		if (planned_prepared_write) {
 			AdvanceCsrWriteGeneration(context);
@@ -274,8 +286,8 @@ struct GqlCsrWriteObserverState : ClientContextState {
 
 	shared_ptr<GqlCsrGenerationState> in_flight;
 
-	//! Table to whether its writes in this transaction only inserted.
-	unordered_map<string, bool> planned_table_writes;
+	//! Table to {inserts_only, topology_update} for writes in this transaction.
+	unordered_map<string, pair<bool, bool>> planned_table_writes;
 	bool planned_prepared_write = false;
 };
 
@@ -284,16 +296,17 @@ void GqlRegisterCsrWriteObserver(ClientContext &context) {
 }
 
 void GqlNotifyCsrTableWritePlanned(ClientContext &context, const string &catalog_name, const string &schema_name,
-                                   const string &table_name, bool inserts_only) {
+                                   const string &table_name, bool inserts_only, bool topology_update) {
 	auto observer = context.registered_state->GetOrCreate<GqlCsrWriteObserverState>(GQL_CSR_WRITE_OBSERVER_STATE_KEY);
 	auto key = CsrTableKey(catalog_name, schema_name, table_name);
 	observer->NoteWriteInFlight(context);
-	AdvanceCsrTableWriteGeneration(context, key, inserts_only);
+	AdvanceCsrTableWriteGeneration(context, key, inserts_only, topology_update);
 	if (!inserts_only && StringUtil::CIEquals(schema_name, "gql_data")) {
 		DropSavedCsrs(context, key);
 	}
-	auto planned = observer->planned_table_writes.emplace(key, inserts_only);
-	planned.first->second = planned.first->second && inserts_only;
+	auto planned = observer->planned_table_writes.emplace(key, make_pair(inserts_only, topology_update));
+	planned.first->second.first = planned.first->second.first && inserts_only;
+	planned.first->second.second = planned.first->second.second || topology_update;
 }
 
 void GqlNotifyCsrPreparedWriteExecution(ClientContext &context) {
@@ -316,10 +329,24 @@ GqlGraphWriteToken GqlReadGraphWriteToken(ClientContext &context, const GqlTable
 	lock_guard<mutex> guard(state->lock);
 	GqlGraphWriteToken token;
 	token.prepared_writes = state->write_generation;
-	token.vertex_writes = state->table_write_generations[CsrTableKey(
-	    graph.vertex.catalog_name, graph.vertex.schema_name, graph.vertex.table_name)];
-	token.edge_writes =
-	    state->table_write_generations[CsrTableKey(graph.edge.catalog_name, graph.edge.schema_name, graph.edge.table_name)];
+	if (graph.vertex.IsPartitionedManaged()) {
+		for (const auto &vp : graph.vertex.managed_partitions) {
+			token.vertex_writes +=
+			    state->table_write_generations[CsrTableKey(vp.catalog_name, vp.schema_name, vp.table_name)];
+		}
+	} else {
+		token.vertex_writes = state->table_write_generations[CsrTableKey(
+		    graph.vertex.catalog_name, graph.vertex.schema_name, graph.vertex.table_name)];
+	}
+	if (graph.edge.IsPartitionedManaged()) {
+		for (const auto &ep : graph.edge.managed_partitions) {
+			token.edge_writes +=
+			    state->table_write_generations[CsrTableKey(ep.catalog_name, ep.schema_name, ep.table_name)];
+		}
+	} else {
+		token.edge_writes =
+		    state->table_write_generations[CsrTableKey(graph.edge.catalog_name, graph.edge.schema_name, graph.edge.table_name)];
+	}
 	token.writes_in_flight = state->writes_in_flight;
 	return token;
 }
@@ -444,6 +471,21 @@ bool GqlTryGetCsrOrdinal(const GqlCsrSnapshot &snapshot, uint64_t vertex_id, idx
 		ordinal = NumericCast<idx_t>(vertex_id - 1);
 		return true;
 	}
+	idx_t low = 0;
+	idx_t high = snapshot.vertex_ids.size();
+	if (snapshot.partitioned_managed && snapshot.vertex_partitions_disjoint) {
+		idx_t part_idx = 0;
+		if (!snapshot.TryFindVertexPartition(vertex_id, part_idx)) {
+			return false;
+		}
+		const auto &vp = snapshot.vertex_partitions[part_idx];
+		if (vp.ids_match_rowids) {
+			ordinal = NumericCast<idx_t>(vp.base_ordinal + (vertex_id - vp.min_id));
+			return true;
+		}
+		low = NumericCast<idx_t>(vp.base_ordinal);
+		high = MinValue<idx_t>(snapshot.vertex_ids.size(), NumericCast<idx_t>(vp.base_ordinal + vp.row_count));
+	}
 	// The build hashes IDs, which it looks up for every edge. Afterwards IDs are in order on pages.
 	if (!snapshot.ordinal_by_id.empty()) {
 		auto entry = snapshot.ordinal_by_id.find(vertex_id);
@@ -455,8 +497,7 @@ bool GqlTryGetCsrOrdinal(const GqlCsrSnapshot &snapshot, uint64_t vertex_id, idx
 	}
 	// IDs tend to be nearly sequential, where interpolating finds one in a few reads. Every other
 	// step halves the range, so an unusual distribution still takes logarithmic time.
-	idx_t low = 0;
-	idx_t high = snapshot.vertex_ids.size();
+	const idx_t search_end = high;
 	bool interpolate = true;
 	while (low < high) {
 		auto middle = low + (high - low) / 2;
@@ -479,7 +520,7 @@ bool GqlTryGetCsrOrdinal(const GqlCsrSnapshot &snapshot, uint64_t vertex_id, idx
 			high = middle;
 		}
 	}
-	if (low == snapshot.vertex_ids.size() || snapshot.vertex_ids[low] != vertex_id) {
+	if (low == search_end || snapshot.vertex_ids[low] != vertex_id) {
 		return false;
 	}
 	ordinal = low;
@@ -499,6 +540,9 @@ bool GqlTryGetCsrOrdinalByRowId(const GqlCsrSnapshot &snapshot, uint64_t row_id,
 
 static bool CsrTryGetOrdinal(const GqlCsrSnapshot &snapshot, const GqlCsrDelta *delta, uint64_t vertex_id,
                              idx_t &ordinal) {
+	if (delta && delta->IsVertexDeleted(vertex_id)) {
+		return false;
+	}
 	if (GqlTryGetCsrOrdinal(snapshot, vertex_id, ordinal)) {
 		return true;
 	}
@@ -540,9 +584,25 @@ static const vector<GqlCsrDeltaEdge> *CsrDeltaEdges(const GqlCsrDelta *delta, id
 
 static bool CsrVertexHasLabels(const GqlCsrSnapshot &snapshot, const GqlCsrDelta *delta, idx_t ordinal,
                                const vector<uint32_t> &required) {
+	if (delta && delta->HasDeletedVertices() && delta->IsVertexDeleted(CsrVertexId(snapshot, delta, ordinal))) {
+		return false;
+	}
 	const auto base_vertices = snapshot.vertex_ids.size();
 	if (ordinal >= base_vertices) {
 		const auto &labels = delta->vertex_labels[ordinal - base_vertices];
+		for (const auto label : required) {
+			if (std::find(labels.begin(), labels.end(), label) == labels.end()) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (snapshot.partitioned_managed && snapshot.vertex_partitions_disjoint) {
+		idx_t part_idx = 0;
+		if (!snapshot.TryFindVertexPartition(snapshot.vertex_ids[ordinal], part_idx)) {
+			return false;
+		}
+		const auto &labels = snapshot.vertex_partitions[part_idx].static_label_ids;
 		for (const auto label : required) {
 			if (std::find(labels.begin(), labels.end(), label) == labels.end()) {
 				return false;
@@ -568,22 +628,80 @@ static bool CsrVertexHasLabels(const GqlCsrSnapshot &snapshot, const GqlCsrDelta
 template <class FUNCTION>
 static void CsrForEachEdge(const GqlCsrSnapshot &snapshot, const GqlCsrDelta *delta, idx_t vertex, bool outgoing,
                            uint32_t label_id, FUNCTION &&function) {
+	const bool check_del_v = delta && delta->HasDeletedVertices();
+	const bool check_del_e = delta && delta->HasDeletedEdges();
 	if (vertex < snapshot.vertex_ids.size()) {
-		const auto &offsets = outgoing ? snapshot.outgoing_offsets : snapshot.incoming_offsets;
-		const auto &neighbors = outgoing ? snapshot.outgoing_neighbors : snapshot.incoming_neighbors;
-		const auto &labels = outgoing ? snapshot.outgoing_label_ids : snapshot.incoming_label_ids;
-		const auto &edge_ids = outgoing ? snapshot.outgoing_edge_ids : snapshot.incoming_edge_ids;
-		for (auto index = offsets[vertex]; index < offsets[vertex + 1]; index++) {
-			if (labels[index] == label_id) {
-				function(neighbors[index], edge_ids[index]);
+		bool used_typed = false;
+		if (snapshot.partitioned_managed && snapshot.vertex_partitions_disjoint && !snapshot.typed_csr_slices.empty()) {
+			auto slice_it = snapshot.typed_csr_by_edge_label.find(label_id);
+			if (slice_it != snapshot.typed_csr_by_edge_label.end()) {
+				const auto vertex_id = snapshot.vertex_ids[vertex];
+				used_typed = true;
+				for (const auto slice_idx : slice_it->second) {
+					const auto &slice = snapshot.typed_csr_slices[slice_idx];
+					const auto base_id = outgoing ? slice.src_base_id : slice.dst_base_id;
+					const auto cnt = outgoing ? slice.src_count : slice.dst_count;
+					if (vertex_id < base_id || vertex_id >= base_id + cnt) {
+						continue;
+					}
+					const auto &offsets = outgoing ? slice.out_offsets : slice.in_offsets;
+					if (offsets.empty()) {
+						used_typed = false;
+						break;
+					}
+					const auto &nbrs = outgoing ? slice.out_neighbors : slice.in_neighbors;
+					const auto &eids = outgoing ? slice.out_edge_ids : slice.in_edge_ids;
+					const auto nbr_base_ord = outgoing ? slice.dst_base_ordinal : slice.src_base_ordinal;
+					const auto nbr_base_id = outgoing ? slice.dst_base_id : slice.src_base_id;
+					const bool has_eids = !eids.empty();
+					const auto local_v = NumericCast<uint32_t>(vertex_id - base_id);
+					for (auto pos = offsets[local_v]; pos < offsets[local_v + 1]; pos++) {
+						const auto eid = has_eids ? eids[pos] : uint64_t(0);
+						if (check_del_e && delta->IsEdgeDeleted(eid)) {
+							continue;
+						}
+						if (check_del_v && delta->IsVertexDeleted(nbr_base_id + nbrs[pos])) {
+							continue;
+						}
+						const auto nbr_ord = nbr_base_ord + nbrs[pos];
+						function(nbr_ord, eid);
+					}
+				}
+			}
+		}
+		if (!used_typed) {
+			const auto &offsets = outgoing ? snapshot.outgoing_offsets : snapshot.incoming_offsets;
+			const auto &neighbors = outgoing ? snapshot.outgoing_neighbors : snapshot.incoming_neighbors;
+			const auto &labels = outgoing ? snapshot.outgoing_label_ids : snapshot.incoming_label_ids;
+			const auto &edge_ids = outgoing ? snapshot.outgoing_edge_ids : snapshot.incoming_edge_ids;
+			for (auto index = offsets[vertex]; index < offsets[vertex + 1]; index++) {
+				if (labels[index] != label_id) {
+					continue;
+				}
+				const auto eid = edge_ids[index];
+				if (check_del_e && delta->IsEdgeDeleted(eid)) {
+					continue;
+				}
+				const auto nbr = neighbors[index];
+				if (check_del_v && delta->IsVertexDeleted(snapshot.vertex_ids[nbr])) {
+					continue;
+				}
+				function(nbr, eid);
 			}
 		}
 	}
 	if (const auto *edges = CsrDeltaEdges(delta, vertex, outgoing)) {
 		for (const auto &edge : *edges) {
-			if (edge.label_id == label_id) {
-				function(edge.neighbor, edge.edge_id);
+			if (edge.label_id != label_id) {
+				continue;
 			}
+			if (check_del_e && delta->IsEdgeDeleted(edge.edge_id)) {
+				continue;
+			}
+			if (check_del_v && delta->IsVertexDeleted(CsrVertexId(snapshot, delta, edge.neighbor))) {
+				continue;
+			}
+			function(edge.neighbor, edge.edge_id);
 		}
 	}
 }
@@ -592,15 +710,51 @@ static void CsrForEachEdge(const GqlCsrSnapshot &snapshot, const GqlCsrDelta *de
 template <class FUNCTION>
 static void CsrForEachNeighbor(const GqlCsrSnapshot &snapshot, const GqlCsrDelta *delta, idx_t vertex, bool outgoing,
                                uint32_t label_id, FUNCTION &&function) {
+	const bool check_del_v = delta && delta->HasDeletedVertices();
+	const bool check_del_e = delta && delta->HasDeletedEdges();
+	if (check_del_v || check_del_e) {
+		CsrForEachEdge(snapshot, delta, vertex, outgoing, label_id,
+		               [&](idx_t neighbor, uint64_t) { function(neighbor); });
+		return;
+	}
 	if (vertex < snapshot.vertex_ids.size()) {
-		const auto &offsets = outgoing ? snapshot.outgoing_offsets : snapshot.incoming_offsets;
-		const auto &neighbors = outgoing ? snapshot.outgoing_neighbors : snapshot.incoming_neighbors;
-		const auto &labels = outgoing ? snapshot.outgoing_label_ids : snapshot.incoming_label_ids;
-		neighbors.ForEach(offsets[vertex], offsets[vertex + 1], [&](idx_t index, idx_t neighbor) {
-			if (labels[index] == label_id) {
-				function(neighbor);
+		bool used_typed = false;
+		if (snapshot.partitioned_managed && snapshot.vertex_partitions_disjoint && !snapshot.typed_csr_slices.empty()) {
+			auto slice_it = snapshot.typed_csr_by_edge_label.find(label_id);
+			if (slice_it != snapshot.typed_csr_by_edge_label.end()) {
+				const auto vertex_id = snapshot.vertex_ids[vertex];
+				used_typed = true;
+				for (const auto slice_idx : slice_it->second) {
+					const auto &slice = snapshot.typed_csr_slices[slice_idx];
+					const auto base_id = outgoing ? slice.src_base_id : slice.dst_base_id;
+					const auto cnt = outgoing ? slice.src_count : slice.dst_count;
+					if (vertex_id < base_id || vertex_id >= base_id + cnt) {
+						continue;
+					}
+					const auto &offsets = outgoing ? slice.out_offsets : slice.in_offsets;
+					if (offsets.empty()) {
+						used_typed = false;
+						break;
+					}
+					const auto &nbrs = outgoing ? slice.out_neighbors : slice.in_neighbors;
+					const auto nbr_base_ord = outgoing ? slice.dst_base_ordinal : slice.src_base_ordinal;
+					const auto local_v = NumericCast<uint32_t>(vertex_id - base_id);
+					for (auto pos = offsets[local_v]; pos < offsets[local_v + 1]; pos++) {
+						function(nbr_base_ord + nbrs[pos]);
+					}
+				}
 			}
-		});
+		}
+		if (!used_typed) {
+			const auto &offsets = outgoing ? snapshot.outgoing_offsets : snapshot.incoming_offsets;
+			const auto &neighbors = outgoing ? snapshot.outgoing_neighbors : snapshot.incoming_neighbors;
+			const auto &labels = outgoing ? snapshot.outgoing_label_ids : snapshot.incoming_label_ids;
+			neighbors.ForEach(offsets[vertex], offsets[vertex + 1], [&](idx_t index, idx_t neighbor) {
+				if (labels[index] == label_id) {
+					function(neighbor);
+				}
+			});
+		}
 	}
 	if (const auto *edges = CsrDeltaEdges(delta, vertex, outgoing)) {
 		for (const auto &edge : *edges) {
@@ -707,6 +861,164 @@ static uint64_t ReadCsrRowWatermark(Connection &connection, const string &table)
 	    .GetValue<uint64_t>();
 }
 
+static void BuildTypedCsrSlices(GqlCsrSnapshot &snapshot) {
+	const auto &csnap = snapshot;
+	snapshot.typed_csr_slices.clear();
+	snapshot.typed_csr_by_edge_label.clear();
+	if (!csnap.partitioned_managed || !csnap.vertex_partitions_disjoint || csnap.vertex_partitions.empty() ||
+	    csnap.edge_partitions.empty() || csnap.outgoing_offsets.empty()) {
+		return;
+	}
+	const bool has_edge_ids = !csnap.outgoing_edge_ids.empty();
+	const bool has_incoming = !csnap.incoming_offsets.empty();
+	unordered_map<uint64_t, uint32_t> vpart_by_table_id;
+	for (idx_t i = 0; i < csnap.vertex_partitions.size(); i++) {
+		vpart_by_table_id[csnap.vertex_partitions[i].element_table_id] = NumericCast<uint32_t>(i);
+	}
+	for (idx_t ep_idx = 0; ep_idx < csnap.edge_partitions.size(); ep_idx++) {
+		const auto &ep = csnap.edge_partitions[ep_idx];
+		if (ep.row_count == 0 || ep.static_label_ids.size() != 1 ||
+		    ep.row_count > std::numeric_limits<uint32_t>::max()) {
+			continue;
+		}
+		auto src_it = vpart_by_table_id.find(ep.source_table_id);
+		auto dst_it = vpart_by_table_id.find(ep.target_table_id);
+		if (src_it == vpart_by_table_id.end() || dst_it == vpart_by_table_id.end()) {
+			continue;
+		}
+		const auto &src_vp = csnap.vertex_partitions[src_it->second];
+		const auto &dst_vp = csnap.vertex_partitions[dst_it->second];
+		if (!src_vp.ids_match_rowids || !dst_vp.ids_match_rowids || src_vp.row_count == 0 || dst_vp.row_count == 0 ||
+		    src_vp.row_count > std::numeric_limits<uint32_t>::max() ||
+		    dst_vp.row_count > std::numeric_limits<uint32_t>::max()) {
+			continue;
+		}
+		GqlTypedCsrSlice slice;
+		slice.edge_partition_idx = NumericCast<uint32_t>(ep_idx);
+		slice.src_vpart_idx = src_it->second;
+		slice.dst_vpart_idx = dst_it->second;
+		slice.edge_label_id = ep.static_label_ids[0];
+		slice.src_base_id = src_vp.min_id;
+		slice.src_count = src_vp.row_count;
+		slice.src_base_ordinal = NumericCast<idx_t>(src_vp.base_ordinal);
+		slice.dst_base_id = dst_vp.min_id;
+		slice.dst_count = dst_vp.row_count;
+		slice.dst_base_ordinal = NumericCast<idx_t>(dst_vp.base_ordinal);
+		slice.edge_base_id = ep.min_id;
+		slice.edge_ids_match_rowids = ep.ids_match_rowids;
+
+		slice.out_offsets.assign(NumericCast<idx_t>(src_vp.row_count) + 1, 0);
+		if (has_incoming) {
+			slice.in_offsets.assign(NumericCast<idx_t>(dst_vp.row_count) + 1, 0);
+		}
+		for (uint64_t local_src = 0; local_src < src_vp.row_count; local_src++) {
+			idx_t src_ord = 0;
+			if (!GqlTryGetCsrOrdinal(csnap, src_vp.min_id + local_src, src_ord)) {
+				continue;
+			}
+			const auto start = csnap.outgoing_offsets[src_ord];
+			const auto end = csnap.outgoing_offsets[src_ord + 1];
+			for (idx_t pos = start; pos < end; pos++) {
+				if (csnap.outgoing_label_ids[pos] != slice.edge_label_id) {
+					continue;
+				}
+				const auto dst_id = csnap.vertex_ids[csnap.outgoing_neighbors[pos]];
+				if (dst_id < dst_vp.min_id || dst_id > dst_vp.max_id) {
+					continue;
+				}
+				slice.out_offsets[local_src + 1]++;
+				if (has_incoming) {
+					slice.in_offsets[dst_id - dst_vp.min_id + 1]++;
+				}
+			}
+		}
+		for (idx_t i = 1; i < slice.out_offsets.size(); i++) {
+			slice.out_offsets[i] += slice.out_offsets[i - 1];
+		}
+		const auto total_out = slice.out_offsets.back();
+		slice.out_neighbors.resize(total_out);
+		if (has_edge_ids) {
+			slice.out_edge_ids.resize(total_out);
+		}
+		if (has_incoming) {
+			for (idx_t i = 1; i < slice.in_offsets.size(); i++) {
+				slice.in_offsets[i] += slice.in_offsets[i - 1];
+			}
+			const auto total_in = slice.in_offsets.back();
+			slice.in_neighbors.resize(total_in);
+			if (has_edge_ids) {
+				slice.in_edge_ids.resize(total_in);
+			}
+		}
+		auto out_cursor = slice.out_offsets;
+		auto in_cursor = slice.in_offsets;
+		for (uint64_t local_src = 0; local_src < src_vp.row_count; local_src++) {
+			idx_t src_ord = 0;
+			if (!GqlTryGetCsrOrdinal(csnap, src_vp.min_id + local_src, src_ord)) {
+				continue;
+			}
+			const auto start = csnap.outgoing_offsets[src_ord];
+			const auto end = csnap.outgoing_offsets[src_ord + 1];
+			for (idx_t pos = start; pos < end; pos++) {
+				if (csnap.outgoing_label_ids[pos] != slice.edge_label_id) {
+					continue;
+				}
+				const auto dst_id = csnap.vertex_ids[csnap.outgoing_neighbors[pos]];
+				if (dst_id < dst_vp.min_id || dst_id > dst_vp.max_id) {
+					continue;
+				}
+				const auto local_dst = NumericCast<uint32_t>(dst_id - dst_vp.min_id);
+				const auto out_pos = out_cursor[local_src]++;
+				slice.out_neighbors[out_pos] = local_dst;
+				if (has_edge_ids) {
+					slice.out_edge_ids[out_pos] = csnap.outgoing_edge_ids[pos];
+				}
+				if (has_incoming) {
+					const auto in_pos = in_cursor[local_dst]++;
+					slice.in_neighbors[in_pos] = NumericCast<uint32_t>(local_src);
+					if (has_edge_ids) {
+						slice.in_edge_ids[in_pos] = csnap.outgoing_edge_ids[pos];
+					}
+				}
+			}
+		}
+		// Sort each adjacency list by local neighbor ID for sequential next-hop cache locality.
+		auto sort_adj = [&](const vector<uint32_t> &offsets, vector<uint32_t> &nbrs, vector<uint64_t> &eids) {
+			vector<pair<uint32_t, uint64_t>> pairs;
+			for (idx_t v = 0; v + 1 < offsets.size(); v++) {
+				const auto s = offsets[v];
+				const auto e = offsets[v + 1];
+				if (e - s <= 1) {
+					continue;
+				}
+				if (eids.empty()) {
+					std::sort(nbrs.begin() + s, nbrs.begin() + e);
+				} else {
+					pairs.resize(e - s);
+					for (idx_t k = 0; k < e - s; k++) {
+						pairs[k] = {nbrs[s + k], eids[s + k]};
+					}
+					std::sort(pairs.begin(), pairs.end(),
+					          [](const pair<uint32_t, uint64_t> &a, const pair<uint32_t, uint64_t> &b) {
+						          return a.first < b.first;
+					          });
+					for (idx_t k = 0; k < e - s; k++) {
+						nbrs[s + k] = pairs[k].first;
+						eids[s + k] = pairs[k].second;
+					}
+				}
+			}
+		};
+		sort_adj(slice.out_offsets, slice.out_neighbors, slice.out_edge_ids);
+		if (has_incoming) {
+			sort_adj(slice.in_offsets, slice.in_neighbors, slice.in_edge_ids);
+		}
+		const auto slice_idx = snapshot.typed_csr_slices.size();
+		snapshot.typed_csr_by_edge_label[slice.edge_label_id].push_back(slice_idx);
+		snapshot.typed_csr_slices.push_back(std::move(slice));
+	}
+}
+
 static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, const string &graph_name,
                                                      GqlCsrCapabilities requested_capabilities,
                                                      const string &weight_property = string()) {
@@ -734,14 +1046,16 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	snapshot->capabilities = capabilities;
 	snapshot->weight_property = StringUtil::Lower(weight_property);
 	snapshot->write_generation = ReadCsrWriteGeneration(context);
+	const bool partitioned_managed = binding.vertex.IsPartitionedManaged() && binding.edge.IsPartitionedManaged();
+	snapshot->partitioned_managed = partitioned_managed;
 	snapshot->vertex_table_key =
 	    CsrTableKey(binding.vertex.catalog_name, binding.vertex.schema_name, binding.vertex.table_name);
-	if (StringUtil::CIEquals(binding.vertex.ownership, "MANAGED")) {
+	if (StringUtil::CIEquals(binding.vertex.ownership, "MANAGED") && !partitioned_managed) {
 		snapshot->vertex_catalog_name = binding.vertex.catalog_name;
 		snapshot->vertex_schema_name = binding.vertex.schema_name;
 		snapshot->vertex_table_name = binding.vertex.table_name;
 	}
-	if (StringUtil::CIEquals(binding.edge.ownership, "MANAGED")) {
+	if (StringUtil::CIEquals(binding.edge.ownership, "MANAGED") && !partitioned_managed) {
 		snapshot->edge_catalog_name = binding.edge.catalog_name;
 		snapshot->edge_schema_name = binding.edge.schema_name;
 		snapshot->edge_table_name = binding.edge.table_name;
@@ -753,12 +1067,13 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	snapshot->vertex_destructive_generation = ReadCsrTableDestructiveGeneration(context, snapshot->vertex_table_key);
 	snapshot->edge_destructive_generation = ReadCsrTableDestructiveGeneration(context, snapshot->edge_table_key);
 	snapshot->synced_generation = GqlDatabaseWriteGeneration(context);
-	// Referenced unions depend on every physical node and edge table, rather
-	// than the synthetic union name used by the relational binding.
+	// Referenced unions and partitioned managed graphs depend on every physical node and edge table.
 	for (const auto *table : {&binding.vertex, &binding.edge}) {
 		for (const auto &source : table->source_tables) {
 			auto key = CsrTableKey(source.catalog_name, source.schema_name, source.table_name);
 			snapshot->source_write_generations.emplace(key, ReadCsrTableWriteGeneration(context, key));
+			snapshot->source_destructive_generations.emplace(key, ReadCsrTableDestructiveGeneration(context, key));
+			snapshot->source_topology_update_generations.emplace(key, ReadCsrTableTopologyUpdateGeneration(context, key));
 		}
 	}
 
@@ -773,17 +1088,162 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	snapshot->has_source_snapshot = graph.has_source_snapshot;
 	snapshot->source_snapshot_id = graph.source_snapshot_id;
 	snapshot->source_catalog = graph.source_catalog;
-	snapshot->supports_delta = (capabilities & GQL_CSR_FULL) == GQL_CSR_FULL && weight_property.empty() &&
-	                           !snapshot->vertex_table_name.empty() && !snapshot->edge_table_name.empty() &&
-	                           !graph.has_source_snapshot && binding.vertex.source_tables.empty() &&
-	                           binding.edge.source_tables.empty();
+	snapshot->supports_delta =
+	    (capabilities & GQL_CSR_FULL) == GQL_CSR_FULL && weight_property.empty() && !graph.has_source_snapshot &&
+	    ((partitioned_managed && StringUtil::CIEquals(binding.vertex.ownership, "MANAGED") &&
+	      StringUtil::CIEquals(binding.edge.ownership, "MANAGED")) ||
+	     (!snapshot->vertex_table_name.empty() && !snapshot->edge_table_name.empty() &&
+	      binding.vertex.source_tables.empty() && binding.edge.source_tables.empty()));
 	if (snapshot->supports_delta) {
 		snapshot->schema_version = ReadCsrSchemaVersion(connection, graph.graph_id);
-		snapshot->vertex_row_watermark = ReadCsrRowWatermark(connection, QualifiedTable(binding.vertex));
-		snapshot->edge_row_watermark = ReadCsrRowWatermark(connection, QualifiedTable(binding.edge));
+		if (!partitioned_managed) {
+			snapshot->vertex_row_watermark = ReadCsrRowWatermark(connection, QualifiedTable(binding.vertex));
+			snapshot->edge_row_watermark = ReadCsrRowWatermark(connection, QualifiedTable(binding.edge));
+		}
 	}
 
-	const bool managed_vertices = StringUtil::CIEquals(binding.vertex.ownership, "MANAGED");
+	if (partitioned_managed) {
+		// Record per-partition bounds, watermarks, and static label IDs directly from physical tables.
+		bool all_v_contiguous = true;
+		for (const auto &vp : binding.vertex.managed_partitions) {
+			auto qualified = GqlQuoteIdentifier(vp.catalog_name) + "." + GqlQuoteIdentifier(vp.schema_name) + "." +
+			                 GqlQuoteIdentifier(vp.table_name);
+			auto key = GqlQuoteIdentifier(vp.key_column);
+			auto meta = GqlQuery(connection, "SELECT count(*)::UBIGINT, coalesce(min(" + key + "), 0)::UBIGINT, "
+			                                 "coalesce(max(" + key + "), 0)::UBIGINT, coalesce(max(rowid) + 1, 0)::UBIGINT, "
+			                                 "coalesce(bool_and(" + key + "::UBIGINT = min_id + rowid::UBIGINT), true) "
+			                                 "FROM (SELECT " + key + ", rowid, min(" + key +
+			                                 "::UBIGINT) OVER () AS min_id FROM " + qualified + ")");
+			GqlCsrPartitionMapping pm;
+			pm.element_table_id = vp.element_table_id;
+			pm.catalog_name = vp.catalog_name;
+			pm.schema_name = vp.schema_name;
+			pm.table_name = vp.table_name;
+			pm.key_column = vp.key_column;
+			pm.row_count = meta->GetValue(0, 0).GetValue<uint64_t>();
+			pm.min_id = pm.row_count > 0 ? meta->GetValue(1, 0).GetValue<uint64_t>() : NumericLimits<uint64_t>::Maximum();
+			pm.max_id = pm.row_count > 0 ? meta->GetValue(2, 0).GetValue<uint64_t>() : 0;
+			pm.row_watermark = meta->GetValue(3, 0).GetValue<uint64_t>();
+			pm.ids_match_rowids = pm.row_count == 0 ||
+			                      (!meta->GetValue(4, 0).IsNull() && meta->GetValue(4, 0).GetValue<bool>() &&
+			                       pm.max_id - pm.min_id + 1 == pm.row_count);
+			pm.static_labels = vp.static_labels;
+			for (const auto &lbl : vp.static_labels) {
+				if (!lbl.empty()) {
+					pm.static_label_ids.push_back(CsrLabelId(*snapshot, lbl));
+				}
+			}
+			all_v_contiguous &= pm.ids_match_rowids;
+			snapshot->vertex_partitions.push_back(std::move(pm));
+		}
+		std::sort(snapshot->vertex_partitions.begin(), snapshot->vertex_partitions.end(),
+		          [](const GqlCsrPartitionMapping &a, const GqlCsrPartitionMapping &b) {
+			          return a.min_id < b.min_id;
+		          });
+		bool v_disjoint = true;
+		for (idx_t i = 1; i < snapshot->vertex_partitions.size(); i++) {
+			if (snapshot->vertex_partitions[i].row_count > 0 && snapshot->vertex_partitions[i - 1].row_count > 0 &&
+			    snapshot->vertex_partitions[i].min_id <= snapshot->vertex_partitions[i - 1].max_id) {
+				v_disjoint = false;
+				all_v_contiguous = false;
+			}
+		}
+		snapshot->vertex_partitions_disjoint = v_disjoint;
+		if (v_disjoint) {
+			uint64_t running_ord = 0;
+			for (auto &vp : snapshot->vertex_partitions) {
+				vp.base_ordinal = running_ord;
+				running_ord += vp.row_count;
+			}
+		}
+		// Only store fallback (part_idx, rowid) entries for vertex partitions that lost contiguity or disjointness.
+		for (idx_t p = 0; p < snapshot->vertex_partitions.size(); p++) {
+			const auto &vp = snapshot->vertex_partitions[p];
+			if (vp.row_count == 0 || (v_disjoint && vp.ids_match_rowids)) {
+				continue;
+			}
+			auto qualified = GqlQuoteIdentifier(vp.catalog_name) + "." + GqlQuoteIdentifier(vp.schema_name) + "." +
+			                 GqlQuoteIdentifier(vp.table_name);
+			auto rows = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(vp.key_column) +
+			                                     " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified);
+			for (idx_t r = 0; r < rows->RowCount(); r++) {
+				snapshot->noncontiguous_vertex_row_ids[rows->GetValue(0, r).GetValue<uint64_t>()] = {
+				    NumericCast<uint32_t>(p), rows->GetValue(1, r).GetValue<uint64_t>()};
+			}
+		}
+		bool all_e_contiguous = true;
+		for (const auto &ep : binding.edge.managed_partitions) {
+			auto qualified = GqlQuoteIdentifier(ep.catalog_name) + "." + GqlQuoteIdentifier(ep.schema_name) + "." +
+			                 GqlQuoteIdentifier(ep.table_name);
+			auto key = GqlQuoteIdentifier(ep.key_column);
+			auto meta = GqlQuery(connection, "SELECT count(*)::UBIGINT, coalesce(min(" + key + "), 0)::UBIGINT, "
+			                                 "coalesce(max(" + key + "), 0)::UBIGINT, coalesce(max(rowid) + 1, 0)::UBIGINT, "
+			                                 "coalesce(bool_and(" + key + "::UBIGINT = min_id + rowid::UBIGINT), true) "
+			                                 "FROM (SELECT " + key + ", rowid, min(" + key +
+			                                 "::UBIGINT) OVER () AS min_id FROM " + qualified + ")");
+			GqlCsrPartitionMapping pm;
+			pm.element_table_id = ep.element_table_id;
+			pm.catalog_name = ep.catalog_name;
+			pm.schema_name = ep.schema_name;
+			pm.table_name = ep.table_name;
+			pm.key_column = ep.key_column;
+			pm.source_column = ep.source_column;
+			pm.target_column = ep.target_column;
+			pm.source_table_id = ep.source_table_id;
+			pm.target_table_id = ep.target_table_id;
+			pm.row_count = meta->GetValue(0, 0).GetValue<uint64_t>();
+			pm.min_id = pm.row_count > 0 ? meta->GetValue(1, 0).GetValue<uint64_t>() : NumericLimits<uint64_t>::Maximum();
+			pm.max_id = pm.row_count > 0 ? meta->GetValue(2, 0).GetValue<uint64_t>() : 0;
+			pm.row_watermark = meta->GetValue(3, 0).GetValue<uint64_t>();
+			pm.ids_match_rowids = pm.row_count == 0 ||
+			                      (!meta->GetValue(4, 0).IsNull() && meta->GetValue(4, 0).GetValue<bool>() &&
+			                       pm.max_id - pm.min_id + 1 == pm.row_count);
+			pm.static_labels = ep.static_labels;
+			for (const auto &lbl : ep.static_labels) {
+				if (!lbl.empty()) {
+					pm.static_label_ids.push_back(CsrLabelId(*snapshot, lbl));
+				}
+			}
+			all_e_contiguous &= pm.ids_match_rowids;
+			snapshot->edge_partitions.push_back(std::move(pm));
+		}
+		std::sort(snapshot->edge_partitions.begin(), snapshot->edge_partitions.end(),
+		          [](const GqlCsrPartitionMapping &a, const GqlCsrPartitionMapping &b) {
+			          return a.min_id < b.min_id;
+		          });
+		bool e_disjoint = true;
+		for (idx_t i = 1; i < snapshot->edge_partitions.size(); i++) {
+			if (snapshot->edge_partitions[i].row_count > 0 && snapshot->edge_partitions[i - 1].row_count > 0 &&
+			    snapshot->edge_partitions[i].min_id <= snapshot->edge_partitions[i - 1].max_id) {
+				e_disjoint = false;
+				all_e_contiguous = false;
+			}
+		}
+		snapshot->edge_partitions_disjoint = e_disjoint;
+		if (build_edge_ids) {
+			for (idx_t p = 0; p < snapshot->edge_partitions.size(); p++) {
+				const auto &ep = snapshot->edge_partitions[p];
+				if (ep.row_count == 0 || (e_disjoint && ep.ids_match_rowids)) {
+					continue;
+				}
+				auto qualified = GqlQuoteIdentifier(ep.catalog_name) + "." + GqlQuoteIdentifier(ep.schema_name) + "." +
+				                 GqlQuoteIdentifier(ep.table_name);
+				auto rows = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(ep.key_column) +
+				                                     " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified);
+				for (idx_t r = 0; r < rows->RowCount(); r++) {
+					snapshot->noncontiguous_edge_row_ids[rows->GetValue(0, r).GetValue<uint64_t>()] = {
+					    NumericCast<uint32_t>(p), rows->GetValue(1, r).GetValue<uint64_t>()};
+				}
+			}
+		}
+		snapshot->vertex_ids_match_rowids = all_v_contiguous;
+		snapshot->has_vertex_row_ids = true;
+		snapshot->edge_ids_match_rowids = build_edge_ids && all_e_contiguous;
+		snapshot->has_edge_row_ids = build_edge_ids;
+	}
+
+	const bool managed_vertices =
+	    StringUtil::CIEquals(binding.vertex.ownership, "MANAGED") && !binding.vertex.IsPartitionedManaged();
 	const bool build_vertex_row_ids = managed_vertices && (capabilities & GQL_CSR_VERTEX_ROW_IDS);
 	auto vertex_count = GqlQuery(connection, "SELECT count(*)::UBIGINT" +
 	                                            string(build_vertex_row_ids ? ", coalesce(max(rowid), 0)::UBIGINT" : "") +
@@ -798,14 +1258,15 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	}
 	auto vertex_label_projection =
 	    build_vertex_labels ? CsrVertexLabelProjection(binding.vertex) : string("CAST(NULL AS VARCHAR[])");
-	auto vertex_rowid_projection =
-	    StringUtil::CIEquals(binding.vertex.ownership, "MANAGED") ? "CAST(rowid AS UBIGINT)" : "CAST(0 AS UBIGINT)";
+	auto vertex_rowid_projection = managed_vertices ? "CAST(rowid AS UBIGINT)" : "CAST(0 AS UBIGINT)";
 	auto vertices = make_uniq<QueryResultStream<>>(
 	    connection.Submit("SELECT CAST(" + GqlQuoteIdentifier(binding.vertex.key_column) +
 	                      " AS UBIGINT) AS vertex_id, " + vertex_label_projection + ", " + vertex_rowid_projection +
 	                      " AS physical_rowid FROM " + QualifiedTable(binding.vertex) + " ORDER BY vertex_id"));
 
-	snapshot->vertex_ids_match_rowids = StringUtil::CIEquals(binding.vertex.ownership, "MANAGED");
+	if (!partitioned_managed) {
+		snapshot->vertex_ids_match_rowids = managed_vertices;
+	}
 	if (build_vertex_labels) {
 		snapshot->vertex_label_offsets.push_back(0);
 	}
@@ -833,8 +1294,10 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 			if (build_vertex_row_ids) {
 				snapshot->vertex_row_ids.Set(snapshot->vertex_ids.size(), row_ids[row_id_index]);
 			}
-			snapshot->vertex_ids_match_rowids =
-			    snapshot->vertex_ids_match_rowids && vertex_id > 0 && row_ids[row_id_index] == vertex_id - 1;
+			if (!partitioned_managed) {
+				snapshot->vertex_ids_match_rowids =
+				    snapshot->vertex_ids_match_rowids && vertex_id > 0 && row_ids[row_id_index] == vertex_id - 1;
+			}
 			if (!snapshot->vertex_ids.empty() && snapshot->vertex_ids.back() == vertex_id) {
 				throw InvalidInputException("Table-backed CSR requires unique vertex keys; duplicate key %llu",
 				                            static_cast<unsigned long long>(vertex_id));
@@ -888,12 +1351,14 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 		}
 	}
 	idx_t transient_vertex_id_bytes = 0;
-	if (!snapshot->dense_vertex_ids) {
+	const bool fast_partitioned_ordinals =
+	    snapshot->partitioned_managed && snapshot->vertex_partitions_disjoint && snapshot->vertex_ids_match_rowids;
+	if (!snapshot->dense_vertex_ids && !fast_partitioned_ordinals) {
 		snapshot->ordinal_by_id.reserve(snapshot->vertex_ids.size());
 		for (idx_t ordinal = 0; ordinal < snapshot->vertex_ids.size(); ordinal++) {
 			snapshot->ordinal_by_id.emplace(snapshot->vertex_ids[ordinal], ordinal);
 		}
-	} else {
+	} else if (snapshot->dense_vertex_ids) {
 		transient_vertex_id_bytes = snapshot->vertex_ids.AllocatedBytes();
 		snapshot->vertex_ids.MakeImplicitDense();
 	}
@@ -929,9 +1394,9 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	auto edge_target = "CAST(" + GqlQuoteIdentifier(binding.edge_target_column) + " AS UBIGINT)";
 	auto edge_table = QualifiedTable(binding.edge);
 	auto projected_edge_key = build_edge_ids ? edge_key : "CAST(0 AS UBIGINT)";
-	auto projected_row_id = build_edge_ids && StringUtil::CIEquals(binding.edge.ownership, "MANAGED")
-	                            ? "CAST(rowid AS UBIGINT)"
-	                            : "CAST(0 AS UBIGINT)";
+	const bool managed_edges =
+	    StringUtil::CIEquals(binding.edge.ownership, "MANAGED") && !binding.edge.IsPartitionedManaged();
+	auto projected_row_id = build_edge_ids && managed_edges ? "CAST(rowid AS UBIGINT)" : "CAST(0 AS UBIGINT)";
 	auto endpoint_projection = "SELECT " + projected_edge_key + ", " + edge_source + ", " + edge_target + ", " +
 	                           projected_row_id + " FROM " + edge_table;
 	string weight_projection;
@@ -972,7 +1437,9 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 
 	idx_t counted_edges = 0;
 	uint64_t max_edge_id = 0;
-	snapshot->edge_ids_match_rowids = build_edge_ids && StringUtil::CIEquals(binding.edge.ownership, "MANAGED");
+	if (!partitioned_managed) {
+		snapshot->edge_ids_match_rowids = build_edge_ids && managed_edges;
+	}
 	while (auto chunk = FetchCsrRows(*degree_rows)) {
 		UnifiedVectorFormat edge_id_data;
 		UnifiedVectorFormat source_data;
@@ -999,7 +1466,7 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 			}
 			auto edge_id = build_edge_ids ? edge_id_values[edge_index] : NumericCast<uint64_t>(counted_edges + 1);
 			max_edge_id = MaxValue<uint64_t>(max_edge_id, edge_id);
-			if (build_edge_ids) {
+			if (build_edge_ids && !partitioned_managed) {
 				snapshot->edge_ids_match_rowids =
 				    snapshot->edge_ids_match_rowids && edge_id > 0 && row_id_values[row_id_index] == edge_id - 1;
 			}
@@ -1272,6 +1739,9 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	vector<uint64_t>().swap(outgoing_cursor);
 	vector<uint64_t>().swap(incoming_cursor);
 	unordered_map<uint64_t, idx_t>().swap(snapshot->ordinal_by_id);
+	if (partitioned_managed) {
+		BuildTypedCsrSlices(*snapshot);
+	}
 	snapshot->Freeze(buffers);
 	snapshot->topology_bytes =
 	    snapshot->outgoing_offsets.AllocatedBytes() + snapshot->outgoing_neighbors.AllocatedBytes() +
@@ -1341,13 +1811,30 @@ static bool CsrSnapshotIsCurrent(ClientContext &context, const GqlCsrSnapshot &s
 	                                          StringUtil::CIEquals(snapshot.source_catalog, graph.source_catalog)));
 }
 
-// Whether every change since the build can only have been an insert, so a delta can follow.
+// Whether every change since the build can be followed by a delta (inserts for wide graphs;
+// inserts, property updates, and deletes via tombstones for partitioned managed graphs).
 static bool CsrSnapshotCanCatchUp(ClientContext &context, const GqlCsrSnapshot &snapshot, const GraphVersion &graph) {
-	return snapshot.supports_delta && snapshot.graph_id == graph.graph_id && !graph.has_source_snapshot &&
-	       snapshot.write_generation == ReadCsrWriteGeneration(context) &&
-	       snapshot.vertex_destructive_generation ==
-	           ReadCsrTableDestructiveGeneration(context, snapshot.vertex_table_key) &&
-	       snapshot.edge_destructive_generation == ReadCsrTableDestructiveGeneration(context, snapshot.edge_table_key);
+	if (!snapshot.supports_delta || snapshot.graph_id != graph.graph_id || graph.has_source_snapshot ||
+	    snapshot.write_generation != ReadCsrWriteGeneration(context) ||
+	    snapshot.vertex_destructive_generation !=
+	        ReadCsrTableDestructiveGeneration(context, snapshot.vertex_table_key) ||
+	    snapshot.edge_destructive_generation != ReadCsrTableDestructiveGeneration(context, snapshot.edge_table_key)) {
+		return false;
+	}
+	if (snapshot.partitioned_managed) {
+		for (const auto &source : snapshot.source_topology_update_generations) {
+			if (source.second != ReadCsrTableTopologyUpdateGeneration(context, source.first)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	for (const auto &source : snapshot.source_destructive_generations) {
+		if (source.second != ReadCsrTableDestructiveGeneration(context, source.first)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 static shared_ptr<GqlCsrSnapshot>
@@ -1452,7 +1939,7 @@ uint64_t GqlCsrBuildCount(ClientContext &context) {
 	return ReadCsrBuildCount(*GetDerivedGraphStorageState(context));
 }
 
-static constexpr uint32_t GQL_CSR_FORMAT_VERSION = 3;
+static constexpr uint32_t GQL_CSR_FORMAT_VERSION = 5;
 
 class TableCsrPageSource : public GqlCsrPageSource {
 public:
@@ -1527,8 +2014,11 @@ static void WriteCsrMetadata(GqlCsrWriter &writer, const GqlCsrSnapshot &snapsho
 	                         snapshot.vertex_row_watermark, snapshot.edge_row_watermark, uint64_t(snapshot.edge_count)}) {
 		writer.Write<uint64_t>(value);
 	}
-	for (const auto flag : {snapshot.dense_vertex_ids, snapshot.vertex_ids_match_rowids, snapshot.has_vertex_row_ids,
-	                        snapshot.edge_ids_match_rowids, snapshot.edge_labels_single, snapshot.has_label_fanout_stats}) {
+	for (const auto flag :
+	     {snapshot.dense_vertex_ids, snapshot.vertex_ids_match_rowids, snapshot.has_vertex_row_ids,
+	      snapshot.edge_ids_match_rowids, snapshot.has_edge_row_ids, snapshot.edge_labels_single,
+	      snapshot.has_label_fanout_stats, snapshot.partitioned_managed, snapshot.vertex_partitions_disjoint,
+	      snapshot.edge_partitions_disjoint}) {
 		writer.Write<bool>(flag);
 	}
 	for (const auto *text :
@@ -1553,6 +2043,46 @@ static void WriteCsrMetadata(GqlCsrWriter &writer, const GqlCsrSnapshot &snapsho
 	                         snapshot.auxiliary_bytes, snapshot.memory_bytes}) {
 		writer.Write<idx_t>(bytes);
 	}
+	auto write_partitions = [&](const vector<GqlCsrPartitionMapping> &parts) {
+		writer.Write<idx_t>(parts.size());
+		for (const auto &p : parts) {
+			writer.Write<uint64_t>(p.element_table_id);
+			writer.WriteString(p.catalog_name);
+			writer.WriteString(p.schema_name);
+			writer.WriteString(p.table_name);
+			writer.WriteString(p.key_column);
+			writer.WriteString(p.source_column);
+			writer.WriteString(p.target_column);
+			writer.Write<uint64_t>(p.min_id);
+			writer.Write<uint64_t>(p.max_id);
+			writer.Write<uint64_t>(p.row_count);
+			writer.Write<uint64_t>(p.row_watermark);
+			writer.Write<uint64_t>(p.base_ordinal);
+			writer.Write<bool>(p.ids_match_rowids);
+			writer.Write<idx_t>(p.static_labels.size());
+			for (const auto &lbl : p.static_labels) {
+				writer.WriteString(lbl);
+			}
+			writer.Write<idx_t>(p.static_label_ids.size());
+			for (const auto lid : p.static_label_ids) {
+				writer.Write<uint32_t>(lid);
+			}
+			writer.Write<uint64_t>(p.source_table_id);
+			writer.Write<uint64_t>(p.target_table_id);
+		}
+	};
+	write_partitions(snapshot.vertex_partitions);
+	write_partitions(snapshot.edge_partitions);
+	auto write_noncontig = [&](const unordered_map<uint64_t, pair<uint32_t, uint64_t>> &entries) {
+		writer.Write<idx_t>(entries.size());
+		for (const auto &e : entries) {
+			writer.Write<uint64_t>(e.first);
+			writer.Write<uint32_t>(e.second.first);
+			writer.Write<uint64_t>(e.second.second);
+		}
+	};
+	write_noncontig(snapshot.noncontiguous_vertex_row_ids);
+	write_noncontig(snapshot.noncontiguous_edge_row_ids);
 }
 
 static bool ReadCsrMetadata(GqlCsrReader &reader, GqlCsrSnapshot &snapshot) {
@@ -1565,8 +2095,11 @@ static bool ReadCsrMetadata(GqlCsrReader &reader, GqlCsrSnapshot &snapshot) {
 		*value = reader.Read<uint64_t>();
 	}
 	snapshot.edge_count = NumericCast<idx_t>(reader.Read<uint64_t>());
-	for (auto *flag : {&snapshot.dense_vertex_ids, &snapshot.vertex_ids_match_rowids, &snapshot.has_vertex_row_ids,
-	                   &snapshot.edge_ids_match_rowids, &snapshot.edge_labels_single, &snapshot.has_label_fanout_stats}) {
+	for (auto *flag :
+	     {&snapshot.dense_vertex_ids, &snapshot.vertex_ids_match_rowids, &snapshot.has_vertex_row_ids,
+	      &snapshot.edge_ids_match_rowids, &snapshot.has_edge_row_ids, &snapshot.edge_labels_single,
+	      &snapshot.has_label_fanout_stats, &snapshot.partitioned_managed, &snapshot.vertex_partitions_disjoint,
+	      &snapshot.edge_partitions_disjoint}) {
 		*flag = reader.Read<bool>();
 	}
 	for (auto *text : {&snapshot.vertex_table_key, &snapshot.edge_table_key, &snapshot.vertex_catalog_name,
@@ -1592,14 +2125,69 @@ static bool ReadCsrMetadata(GqlCsrReader &reader, GqlCsrSnapshot &snapshot) {
 	                    &snapshot.auxiliary_bytes, &snapshot.memory_bytes}) {
 		*bytes = reader.Read<idx_t>();
 	}
+	auto read_partitions = [&](vector<GqlCsrPartitionMapping> &parts) {
+		const auto count = reader.Read<idx_t>();
+		parts.reserve(count);
+		for (idx_t i = 0; i < count; i++) {
+			GqlCsrPartitionMapping p;
+			p.element_table_id = reader.Read<uint64_t>();
+			p.catalog_name = reader.ReadString();
+			p.schema_name = reader.ReadString();
+			p.table_name = reader.ReadString();
+			p.key_column = reader.ReadString();
+			p.source_column = reader.ReadString();
+			p.target_column = reader.ReadString();
+			p.min_id = reader.Read<uint64_t>();
+			p.max_id = reader.Read<uint64_t>();
+			p.row_count = reader.Read<uint64_t>();
+			p.row_watermark = reader.Read<uint64_t>();
+			p.base_ordinal = reader.Read<uint64_t>();
+			p.ids_match_rowids = reader.Read<bool>();
+			const auto lbl_count = reader.Read<idx_t>();
+			p.static_labels.reserve(lbl_count);
+			for (idx_t j = 0; j < lbl_count; j++) {
+				p.static_labels.push_back(reader.ReadString());
+			}
+			const auto lid_count = reader.Read<idx_t>();
+			p.static_label_ids.reserve(lid_count);
+			for (idx_t j = 0; j < lid_count; j++) {
+				p.static_label_ids.push_back(reader.Read<uint32_t>());
+			}
+			p.source_table_id = reader.Read<uint64_t>();
+			p.target_table_id = reader.Read<uint64_t>();
+			parts.push_back(std::move(p));
+		}
+	};
+	read_partitions(snapshot.vertex_partitions);
+	read_partitions(snapshot.edge_partitions);
+	auto read_noncontig = [&](unordered_map<uint64_t, pair<uint32_t, uint64_t>> &entries) {
+		const auto count = reader.Read<idx_t>();
+		entries.reserve(count);
+		for (idx_t i = 0; i < count; i++) {
+			const auto id = reader.Read<uint64_t>();
+			const auto pidx = reader.Read<uint32_t>();
+			const auto rid = reader.Read<uint64_t>();
+			entries.emplace(id, make_pair(pidx, rid));
+		}
+	};
+	read_noncontig(snapshot.noncontiguous_vertex_row_ids);
+	read_noncontig(snapshot.noncontiguous_edge_row_ids);
 	return true;
 }
 
 static bool CsrHasDestructiveWritesSinceBuild(ClientContext &context, const GqlCsrSnapshot &snapshot) {
-	return snapshot.write_generation != ReadCsrWriteGeneration(context) ||
-	       snapshot.vertex_destructive_generation !=
-	           ReadCsrTableDestructiveGeneration(context, snapshot.vertex_table_key) ||
-	       snapshot.edge_destructive_generation != ReadCsrTableDestructiveGeneration(context, snapshot.edge_table_key);
+	if (snapshot.write_generation != ReadCsrWriteGeneration(context) ||
+	    snapshot.vertex_destructive_generation !=
+	        ReadCsrTableDestructiveGeneration(context, snapshot.vertex_table_key) ||
+	    snapshot.edge_destructive_generation != ReadCsrTableDestructiveGeneration(context, snapshot.edge_table_key)) {
+		return true;
+	}
+	for (const auto &source : snapshot.source_destructive_generations) {
+		if (source.second != ReadCsrTableDestructiveGeneration(context, source.first)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 // Appenders, since prepared writes count as writes to every graph.
@@ -1690,10 +2278,28 @@ static shared_ptr<GqlCsrSnapshot> TryLoadSavedSnapshot(ClientContext &context, u
 	// The catalog is named after the file, which may have been renamed since.
 	auto &manager = DatabaseManager::Get(context);
 	const auto catalog_name = manager.GetDefaultDatabase().GetIdentifierName();
-	snapshot->vertex_catalog_name = catalog_name;
-	snapshot->edge_catalog_name = catalog_name;
-	snapshot->vertex_table_key = CsrTableKey(catalog_name, snapshot->vertex_schema_name, snapshot->vertex_table_name);
-	snapshot->edge_table_key = CsrTableKey(catalog_name, snapshot->edge_schema_name, snapshot->edge_table_name);
+	if (snapshot->partitioned_managed) {
+		for (auto &vp : snapshot->vertex_partitions) {
+			vp.catalog_name = catalog_name;
+			auto key = CsrTableKey(vp.catalog_name, vp.schema_name, vp.table_name);
+			snapshot->source_write_generations.emplace(key, ReadCsrTableWriteGeneration(context, key));
+			snapshot->source_destructive_generations.emplace(key, ReadCsrTableDestructiveGeneration(context, key));
+			snapshot->source_topology_update_generations.emplace(key, ReadCsrTableTopologyUpdateGeneration(context, key));
+		}
+		for (auto &ep : snapshot->edge_partitions) {
+			ep.catalog_name = catalog_name;
+			auto key = CsrTableKey(ep.catalog_name, ep.schema_name, ep.table_name);
+			snapshot->source_write_generations.emplace(key, ReadCsrTableWriteGeneration(context, key));
+			snapshot->source_destructive_generations.emplace(key, ReadCsrTableDestructiveGeneration(context, key));
+			snapshot->source_topology_update_generations.emplace(key, ReadCsrTableTopologyUpdateGeneration(context, key));
+		}
+		BuildTypedCsrSlices(*snapshot);
+	} else {
+		snapshot->vertex_catalog_name = catalog_name;
+		snapshot->edge_catalog_name = catalog_name;
+		snapshot->vertex_table_key = CsrTableKey(catalog_name, snapshot->vertex_schema_name, snapshot->vertex_table_name);
+		snapshot->edge_table_key = CsrTableKey(catalog_name, snapshot->edge_schema_name, snapshot->edge_table_name);
+	}
 	snapshot->supports_delta = true;
 	snapshot->loaded_from_disk = true;
 	snapshot->write_generation = ReadCsrWriteGeneration(context);
@@ -1787,8 +2393,533 @@ static idx_t CsrDeltaRowLimit(const GqlCsrSnapshot &snapshot) {
 static bool ScanCsrDelta(ClientContext &context, const string &graph_name, const GqlCsrSnapshot &snapshot,
                          const shared_ptr<const GqlCsrDelta> &previous, shared_ptr<const GqlCsrDelta> &result) {
 	GqlTableGraphBinding binding;
-	if (!GqlTryLoadTableGraph(context, graph_name, binding) ||
-	    !StringUtil::CIEquals(binding.vertex.table_name, snapshot.vertex_table_name) ||
+	if (!GqlTryLoadTableGraph(context, graph_name, binding)) {
+		return false;
+	}
+	if (snapshot.partitioned_managed) {
+		if (!binding.vertex.IsPartitionedManaged() || !binding.edge.IsPartitionedManaged() ||
+		    binding.vertex.managed_partitions.size() != snapshot.vertex_partitions.size() ||
+		    binding.edge.managed_partitions.size() != snapshot.edge_partitions.size()) {
+			return false;
+		}
+		Connection connection(*context.db);
+		connection.BeginTransaction();
+		if (ReadCsrSchemaVersion(connection, snapshot.graph_id) != snapshot.schema_version) {
+			connection.Rollback();
+			return false;
+		}
+		const auto base_vertices = snapshot.vertex_ids.size();
+		const bool force_check_all = snapshot.loaded_from_disk && !previous;
+		auto get_part_watermark = [&](const GqlCsrPartitionMapping &pm) -> uint64_t {
+			if (previous) {
+				auto it = previous->partition_row_watermarks.find(pm.element_table_id);
+				if (it != previous->partition_row_watermarks.end()) {
+					return it->second;
+				}
+			}
+			return pm.row_watermark;
+		};
+		auto get_part_known_rows = [&](const GqlCsrPartitionMapping &pm) -> uint64_t {
+			if (previous) {
+				auto it = previous->partition_row_counts.find(pm.element_table_id);
+				if (it != previous->partition_row_counts.end()) {
+					return it->second;
+				}
+			}
+			return pm.row_count;
+		};
+		auto get_part_wgen = [&](const GqlCsrPartitionMapping &pm, const string &key) -> uint64_t {
+			if (previous) {
+				auto it = previous->partition_write_generations.find(pm.element_table_id);
+				if (it != previous->partition_write_generations.end()) {
+					return it->second;
+				}
+			}
+			auto it = snapshot.source_write_generations.find(key);
+			return it != snapshot.source_write_generations.end() ? it->second : 0;
+		};
+		auto get_part_dgen = [&](const GqlCsrPartitionMapping &pm, const string &key) -> uint64_t {
+			if (previous) {
+				auto it = previous->partition_destructive_generations.find(pm.element_table_id);
+				if (it != previous->partition_destructive_generations.end()) {
+					return it->second;
+				}
+			}
+			auto it = snapshot.source_destructive_generations.find(key);
+			return it != snapshot.source_destructive_generations.end() ? it->second : 0;
+		};
+
+		struct DirtyPart {
+			idx_t part_idx;
+			uint64_t total;
+			uint64_t max_wm;
+			uint64_t cur_wgen;
+			uint64_t cur_dgen;
+			bool destructive;
+		};
+		vector<DirtyPart> dirty_vparts;
+		vector<DirtyPart> dirty_eparts;
+
+		for (idx_t i = 0; i < snapshot.vertex_partitions.size(); i++) {
+			const auto &vp = snapshot.vertex_partitions[i];
+			const auto key = CsrTableKey(vp.catalog_name, vp.schema_name, vp.table_name);
+			const auto cur_wgen = ReadCsrTableWriteGeneration(context, key);
+			const auto cur_dgen = ReadCsrTableDestructiveGeneration(context, key);
+			const auto cur_tgen = ReadCsrTableTopologyUpdateGeneration(context, key);
+			auto tit = snapshot.source_topology_update_generations.find(key);
+			if (tit != snapshot.source_topology_update_generations.end() && tit->second != cur_tgen) {
+				connection.Rollback();
+				return false;
+			}
+			const auto known_wgen = get_part_wgen(vp, key);
+			const auto known_dgen = get_part_dgen(vp, key);
+			if (!force_check_all && cur_wgen == known_wgen && cur_dgen == known_dgen) {
+				continue;
+			}
+			auto qualified = GqlQuoteIdentifier(vp.catalog_name) + "." + GqlQuoteIdentifier(vp.schema_name) + "." +
+			                 GqlQuoteIdentifier(vp.table_name);
+			auto meta = GqlQuery(connection,
+			                     "SELECT count(*)::UBIGINT, coalesce(max(rowid) + 1, 0)::UBIGINT FROM " + qualified);
+			const auto total = meta->GetValue(0, 0).GetValue<uint64_t>();
+			const auto max_wm = meta->GetValue(1, 0).GetValue<uint64_t>();
+			const auto known = get_part_known_rows(vp);
+			const auto wm = get_part_watermark(vp);
+			const bool destructive = (cur_dgen != known_dgen) || (total < known) || (max_wm < wm);
+			if (total != known || max_wm != wm || cur_wgen != known_wgen || cur_dgen != known_dgen) {
+				dirty_vparts.push_back({i, total, max_wm, cur_wgen, cur_dgen, destructive});
+			}
+		}
+		for (idx_t i = 0; i < snapshot.edge_partitions.size(); i++) {
+			const auto &ep = snapshot.edge_partitions[i];
+			const auto key = CsrTableKey(ep.catalog_name, ep.schema_name, ep.table_name);
+			const auto cur_wgen = ReadCsrTableWriteGeneration(context, key);
+			const auto cur_dgen = ReadCsrTableDestructiveGeneration(context, key);
+			const auto cur_tgen = ReadCsrTableTopologyUpdateGeneration(context, key);
+			auto tit = snapshot.source_topology_update_generations.find(key);
+			if (tit != snapshot.source_topology_update_generations.end() && tit->second != cur_tgen) {
+				connection.Rollback();
+				return false;
+			}
+			const auto known_wgen = get_part_wgen(ep, key);
+			const auto known_dgen = get_part_dgen(ep, key);
+			if (!force_check_all && cur_wgen == known_wgen && cur_dgen == known_dgen) {
+				continue;
+			}
+			auto qualified = GqlQuoteIdentifier(ep.catalog_name) + "." + GqlQuoteIdentifier(ep.schema_name) + "." +
+			                 GqlQuoteIdentifier(ep.table_name);
+			auto meta = GqlQuery(connection,
+			                     "SELECT count(*)::UBIGINT, coalesce(max(rowid) + 1, 0)::UBIGINT FROM " + qualified);
+			const auto total = meta->GetValue(0, 0).GetValue<uint64_t>();
+			const auto max_wm = meta->GetValue(1, 0).GetValue<uint64_t>();
+			const auto known = get_part_known_rows(ep);
+			const auto wm = get_part_watermark(ep);
+			const bool destructive = (cur_dgen != known_dgen) || (total < known) || (max_wm < wm);
+			if (total != known || max_wm != wm || cur_wgen != known_wgen || cur_dgen != known_dgen) {
+				dirty_eparts.push_back({i, total, max_wm, cur_wgen, cur_dgen, destructive});
+			}
+		}
+		if (dirty_vparts.empty() && dirty_eparts.empty()) {
+			connection.Commit();
+			result = previous;
+			return true;
+		}
+		auto delta = previous ? make_shared_ptr<GqlCsrDelta>(*previous) : make_shared_ptr<GqlCsrDelta>();
+		auto append_new_vertex = [&](idx_t part_idx, const GqlCsrPartitionMapping &vp, uint64_t id,
+		                             uint64_t row_id) -> bool {
+			idx_t existing = 0;
+			if (GqlTryGetCsrOrdinal(snapshot, id, existing) || delta->ordinal_by_id.count(id) > 0) {
+				return false;
+			}
+			for (const auto lid : vp.static_label_ids) {
+				if (lid + 1 >= snapshot.vertex_label_posting_offsets.size() ||
+				    snapshot.vertex_label_posting_offsets[lid] == snapshot.vertex_label_posting_offsets[lid + 1]) {
+					return false;
+				}
+				delta->vertex_ids_by_label[lid].push_back(id);
+			}
+			delta->ordinal_by_id.emplace(id, base_vertices + delta->vertex_ids.size());
+			delta->vertex_ids.push_back(id);
+			delta->vertex_row_ids.push_back(row_id);
+			delta->vertex_partition_indices.push_back(NumericCast<uint32_t>(part_idx));
+			delta->vertex_labels.push_back(vp.static_label_ids);
+			return true;
+		};
+		for (const auto &entry : dirty_vparts) {
+			const auto part_idx = entry.part_idx;
+			const auto &vp = snapshot.vertex_partitions[part_idx];
+			const auto known = get_part_known_rows(vp);
+			auto wm = get_part_watermark(vp);
+			auto qualified = GqlQuoteIdentifier(vp.catalog_name) + "." + GqlQuoteIdentifier(vp.schema_name) + "." +
+			                 GqlQuoteIdentifier(vp.table_name);
+			if (entry.total == known && entry.max_wm == wm) {
+				// Pure in-place property update (SET): IDs and physical rowids are untouched.
+				delta->partition_write_generations[vp.element_table_id] = entry.cur_wgen;
+				delta->partition_destructive_generations[vp.element_table_id] = entry.cur_dgen;
+				continue;
+			}
+			if (!entry.destructive) {
+				if (entry.total < known) {
+					connection.Rollback();
+					return false;
+				}
+				if (entry.total > known) {
+					auto rows = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(vp.key_column) +
+					                                     " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified +
+					                                     " WHERE rowid >= " + to_string(wm) + " ORDER BY rowid");
+					if (known + rows->RowCount() != entry.total) {
+						connection.Rollback();
+						return false;
+					}
+					for (idx_t r = 0; r < rows->RowCount(); r++) {
+						if (rows->GetValue(0, r).IsNull()) {
+							connection.Rollback();
+							return false;
+						}
+						const auto id = rows->GetValue(0, r).GetValue<uint64_t>();
+						const auto row_id = rows->GetValue(1, r).GetValue<uint64_t>();
+						if (!append_new_vertex(part_idx, vp, id, row_id)) {
+							connection.Rollback();
+							return false;
+						}
+						wm = row_id + 1;
+					}
+				}
+				delta->partition_row_watermarks[vp.element_table_id] = wm;
+				delta->partition_row_counts[vp.element_table_id] = entry.total;
+				delta->partition_write_generations[vp.element_table_id] = entry.cur_wgen;
+				delta->partition_destructive_generations[vp.element_table_id] = entry.cur_dgen;
+				continue;
+			}
+			// Fast path for indexed-column UPDATE (delete+insert preserving vertex ID): total unchanged, watermark advanced.
+			bool handled_moved_only = false;
+			if (entry.total == known && entry.max_wm > wm) {
+				auto moved = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(vp.key_column) +
+				                                      " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified +
+				                                      " WHERE rowid >= " + to_string(wm) + " ORDER BY rowid");
+				bool all_existing = moved->RowCount() > 0;
+				for (idx_t r = 0; r < moved->RowCount() && all_existing; r++) {
+					if (moved->GetValue(0, r).IsNull()) {
+						all_existing = false;
+						break;
+					}
+					const auto id = moved->GetValue(0, r).GetValue<uint64_t>();
+					idx_t ord = 0;
+					if (!CsrTryGetOrdinal(snapshot, delta.get(), id, ord)) {
+						all_existing = false;
+					}
+				}
+				if (all_existing) {
+					for (idx_t r = 0; r < moved->RowCount(); r++) {
+						const auto id = moved->GetValue(0, r).GetValue<uint64_t>();
+						const auto row_id = moved->GetValue(1, r).GetValue<uint64_t>();
+						auto dit = delta->ordinal_by_id.find(id);
+						if (dit != delta->ordinal_by_id.end() && dit->second >= base_vertices) {
+							delta->vertex_row_ids[dit->second - base_vertices] = row_id;
+						} else {
+							delta->updated_vertex_row_ids[id] = {NumericCast<uint32_t>(part_idx), row_id};
+						}
+					}
+					delta->partition_row_watermarks[vp.element_table_id] = entry.max_wm;
+					delta->partition_row_counts[vp.element_table_id] = entry.total;
+					delta->partition_write_generations[vp.element_table_id] = entry.cur_wgen;
+					delta->partition_destructive_generations[vp.element_table_id] = entry.cur_dgen;
+					handled_moved_only = true;
+				}
+			}
+			if (handled_moved_only) {
+				continue;
+			}
+			// Single-partition diff for DELETE (or mixed DELETE+INSERT/UPDATE) on this vertex partition only.
+			if (!vp.ids_match_rowids && !snapshot.vertex_partitions_disjoint) {
+				connection.Rollback();
+				return false;
+			}
+			vector<uint8_t> seen_contig;
+			unordered_set<uint64_t> seen_base_ids;
+			unordered_set<uint64_t> seen_delta_ids;
+			if (vp.ids_match_rowids) {
+				seen_contig.assign(NumericCast<idx_t>(vp.row_count), 0);
+			}
+			auto stream = make_uniq<QueryResultStream<>>(
+			    connection.Submit("SELECT CAST(" + GqlQuoteIdentifier(vp.key_column) +
+			                      " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified));
+			while (auto chunk = FetchCsrRows(*stream)) {
+				UnifiedVectorFormat id_fmt, rid_fmt;
+				chunk->data[0].ToUnifiedFormat(chunk->size(), id_fmt);
+				chunk->data[1].ToUnifiedFormat(chunk->size(), rid_fmt);
+				const auto ids = UnifiedVectorFormat::GetData<uint64_t>(id_fmt);
+				const auto rids = UnifiedVectorFormat::GetData<uint64_t>(rid_fmt);
+				for (idx_t r = 0; r < chunk->size(); r++) {
+					const auto ii = id_fmt.sel->get_index(r);
+					const auto ri = rid_fmt.sel->get_index(r);
+					if (!id_fmt.validity.RowIsValid(ii)) {
+						connection.Rollback();
+						return false;
+					}
+					const auto id = ids[ii];
+					const auto row_id = rids[ri];
+					if (vp.ids_match_rowids && vp.row_count > 0 && id >= vp.min_id && id <= vp.max_id) {
+						seen_contig[NumericCast<idx_t>(id - vp.min_id)] = 1;
+						if (row_id != id - vp.min_id) {
+							delta->updated_vertex_row_ids[id] = {NumericCast<uint32_t>(part_idx), row_id};
+						}
+					} else {
+						idx_t base_ord = 0;
+						if (GqlTryGetCsrOrdinal(snapshot, id, base_ord)) {
+							seen_base_ids.insert(id);
+							delta->updated_vertex_row_ids[id] = {NumericCast<uint32_t>(part_idx), row_id};
+						} else {
+							auto dit = delta->ordinal_by_id.find(id);
+							if (dit != delta->ordinal_by_id.end()) {
+								seen_delta_ids.insert(id);
+								if (dit->second >= base_vertices) {
+									delta->vertex_row_ids[dit->second - base_vertices] = row_id;
+								}
+							} else {
+								if (!append_new_vertex(part_idx, vp, id, row_id)) {
+									connection.Rollback();
+									return false;
+								}
+								seen_delta_ids.insert(id);
+							}
+						}
+					}
+				}
+			}
+			if (vp.ids_match_rowids) {
+				for (uint64_t k = 0; k < vp.row_count; k++) {
+					if (!seen_contig[NumericCast<idx_t>(k)]) {
+						delta->deleted_vertex_ids.insert(vp.min_id + k);
+					}
+				}
+			} else {
+				for (uint64_t k = 0; k < vp.row_count; k++) {
+					const auto vid = snapshot.vertex_ids[NumericCast<idx_t>(vp.base_ordinal + k)];
+					if (seen_base_ids.find(vid) == seen_base_ids.end()) {
+						delta->deleted_vertex_ids.insert(vid);
+					}
+				}
+			}
+			for (idx_t k = 0; k < delta->vertex_ids.size(); k++) {
+				if (delta->vertex_partition_indices[k] == part_idx &&
+				    seen_delta_ids.find(delta->vertex_ids[k]) == seen_delta_ids.end()) {
+					delta->deleted_vertex_ids.insert(delta->vertex_ids[k]);
+				}
+			}
+			delta->partition_row_watermarks[vp.element_table_id] = entry.max_wm;
+			delta->partition_row_counts[vp.element_table_id] = entry.total;
+			delta->partition_write_generations[vp.element_table_id] = entry.cur_wgen;
+			delta->partition_destructive_generations[vp.element_table_id] = entry.cur_dgen;
+		}
+		for (const auto &entry : dirty_eparts) {
+			const auto part_idx = entry.part_idx;
+			const auto &ep = snapshot.edge_partitions[part_idx];
+			if (ep.static_label_ids.size() != 1) {
+				connection.Rollback();
+				return false;
+			}
+			const auto edge_label_id = ep.static_label_ids[0];
+			if (edge_label_id >= snapshot.edge_label_stats.size() ||
+			    snapshot.edge_label_stats[edge_label_id].edge_count == 0) {
+				connection.Rollback();
+				return false;
+			}
+			const auto known = get_part_known_rows(ep);
+			auto wm = get_part_watermark(ep);
+			auto qualified = GqlQuoteIdentifier(ep.catalog_name) + "." + GqlQuoteIdentifier(ep.schema_name) + "." +
+			                 GqlQuoteIdentifier(ep.table_name);
+			if (entry.total == known && entry.max_wm == wm) {
+				// Pure in-place property update (SET) on edge partition.
+				delta->partition_write_generations[ep.element_table_id] = entry.cur_wgen;
+				delta->partition_destructive_generations[ep.element_table_id] = entry.cur_dgen;
+				continue;
+			}
+			if (!entry.destructive) {
+				if (entry.total < known) {
+					connection.Rollback();
+					return false;
+				}
+				if (entry.total > known) {
+					auto rows = GqlQuery(connection,
+					                     "SELECT CAST(" + GqlQuoteIdentifier(ep.key_column) + " AS UBIGINT), CAST(" +
+					                         GqlQuoteIdentifier(ep.source_column) + " AS UBIGINT), CAST(" +
+					                         GqlQuoteIdentifier(ep.target_column) +
+					                         " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified +
+					                         " WHERE rowid >= " + to_string(wm) + " ORDER BY rowid");
+					if (known + rows->RowCount() != entry.total) {
+						connection.Rollback();
+						return false;
+					}
+					for (idx_t r = 0; r < rows->RowCount(); r++) {
+						if (rows->GetValue(0, r).IsNull() || rows->GetValue(1, r).IsNull() ||
+						    rows->GetValue(2, r).IsNull()) {
+							connection.Rollback();
+							return false;
+						}
+						const auto edge_id = rows->GetValue(0, r).GetValue<uint64_t>();
+						const auto src_id = rows->GetValue(1, r).GetValue<uint64_t>();
+						const auto dst_id = rows->GetValue(2, r).GetValue<uint64_t>();
+						const auto row_id = rows->GetValue(3, r).GetValue<uint64_t>();
+						idx_t source = 0;
+						idx_t target = 0;
+						if (!CsrTryGetOrdinal(snapshot, delta.get(), src_id, source) ||
+						    !CsrTryGetOrdinal(snapshot, delta.get(), dst_id, target)) {
+							connection.Rollback();
+							return false;
+						}
+						delta->outgoing[source].push_back({target, edge_id, edge_label_id});
+						delta->incoming[target].push_back({source, edge_id, edge_label_id});
+						delta->edge_partition_row_ids[edge_id] = {NumericCast<uint32_t>(part_idx), row_id};
+						delta->edge_count++;
+						wm = row_id + 1;
+					}
+				}
+				delta->partition_row_watermarks[ep.element_table_id] = wm;
+				delta->partition_row_counts[ep.element_table_id] = entry.total;
+				delta->partition_write_generations[ep.element_table_id] = entry.cur_wgen;
+				delta->partition_destructive_generations[ep.element_table_id] = entry.cur_dgen;
+				continue;
+			}
+			// Fast path for indexed-column UPDATE on edge partition: total unchanged, watermark advanced.
+			auto is_base_edge_of_part = [&](uint64_t eid) -> bool {
+				if (ep.ids_match_rowids) {
+					return ep.row_count > 0 && eid >= ep.min_id && eid <= ep.max_id;
+				}
+				auto it = snapshot.noncontiguous_edge_row_ids.find(eid);
+				return it != snapshot.noncontiguous_edge_row_ids.end() && it->second.first == part_idx;
+			};
+			bool handled_moved_only = false;
+			if (entry.total == known && entry.max_wm > wm) {
+				auto moved = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(ep.key_column) +
+				                                      " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified +
+				                                      " WHERE rowid >= " + to_string(wm) + " ORDER BY rowid");
+				bool all_existing = moved->RowCount() > 0;
+				for (idx_t r = 0; r < moved->RowCount() && all_existing; r++) {
+					if (moved->GetValue(0, r).IsNull()) {
+						all_existing = false;
+						break;
+					}
+					const auto eid = moved->GetValue(0, r).GetValue<uint64_t>();
+					if (delta->IsEdgeDeleted(eid) ||
+					    (!is_base_edge_of_part(eid) && delta->edge_partition_row_ids.find(eid) == delta->edge_partition_row_ids.end())) {
+						all_existing = false;
+					}
+				}
+				if (all_existing) {
+					for (idx_t r = 0; r < moved->RowCount(); r++) {
+						const auto eid = moved->GetValue(0, r).GetValue<uint64_t>();
+						const auto row_id = moved->GetValue(1, r).GetValue<uint64_t>();
+						delta->edge_partition_row_ids[eid] = {NumericCast<uint32_t>(part_idx), row_id};
+					}
+					delta->partition_row_watermarks[ep.element_table_id] = entry.max_wm;
+					delta->partition_row_counts[ep.element_table_id] = entry.total;
+					delta->partition_write_generations[ep.element_table_id] = entry.cur_wgen;
+					delta->partition_destructive_generations[ep.element_table_id] = entry.cur_dgen;
+					handled_moved_only = true;
+				}
+			}
+			if (handled_moved_only) {
+				continue;
+			}
+			// Single-partition bitvector diff for DELETE (or mixed DELETE+INSERT/UPDATE) on this edge partition only.
+			vector<uint8_t> seen_contig;
+			unordered_set<uint64_t> seen_base_eids;
+			unordered_set<uint64_t> seen_delta_eids;
+			if (ep.ids_match_rowids) {
+				seen_contig.assign(NumericCast<idx_t>(ep.row_count), 0);
+			}
+			auto stream = make_uniq<QueryResultStream<>>(
+			    connection.Submit("SELECT CAST(" + GqlQuoteIdentifier(ep.key_column) + " AS UBIGINT), CAST(" +
+			                      GqlQuoteIdentifier(ep.source_column) + " AS UBIGINT), CAST(" +
+			                      GqlQuoteIdentifier(ep.target_column) +
+			                      " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified));
+			while (auto chunk = FetchCsrRows(*stream)) {
+				UnifiedVectorFormat eid_fmt, src_fmt, dst_fmt, rid_fmt;
+				chunk->data[0].ToUnifiedFormat(chunk->size(), eid_fmt);
+				chunk->data[1].ToUnifiedFormat(chunk->size(), src_fmt);
+				chunk->data[2].ToUnifiedFormat(chunk->size(), dst_fmt);
+				chunk->data[3].ToUnifiedFormat(chunk->size(), rid_fmt);
+				const auto eids = UnifiedVectorFormat::GetData<uint64_t>(eid_fmt);
+				const auto srcs = UnifiedVectorFormat::GetData<uint64_t>(src_fmt);
+				const auto dsts = UnifiedVectorFormat::GetData<uint64_t>(dst_fmt);
+				const auto rids = UnifiedVectorFormat::GetData<uint64_t>(rid_fmt);
+				for (idx_t r = 0; r < chunk->size(); r++) {
+					const auto ei = eid_fmt.sel->get_index(r);
+					const auto si = src_fmt.sel->get_index(r);
+					const auto di = dst_fmt.sel->get_index(r);
+					const auto ri = rid_fmt.sel->get_index(r);
+					if (!eid_fmt.validity.RowIsValid(ei) || !src_fmt.validity.RowIsValid(si) ||
+					    !dst_fmt.validity.RowIsValid(di)) {
+						connection.Rollback();
+						return false;
+					}
+					const auto eid = eids[ei];
+					const auto row_id = rids[ri];
+					if (ep.ids_match_rowids && ep.row_count > 0 && eid >= ep.min_id && eid <= ep.max_id) {
+						seen_contig[NumericCast<idx_t>(eid - ep.min_id)] = 1;
+						if (row_id != eid - ep.min_id) {
+							delta->edge_partition_row_ids[eid] = {NumericCast<uint32_t>(part_idx), row_id};
+						}
+					} else if (!ep.ids_match_rowids && is_base_edge_of_part(eid)) {
+						seen_base_eids.insert(eid);
+						delta->edge_partition_row_ids[eid] = {NumericCast<uint32_t>(part_idx), row_id};
+					} else {
+						auto dit = delta->edge_partition_row_ids.find(eid);
+						if (dit != delta->edge_partition_row_ids.end()) {
+							seen_delta_eids.insert(eid);
+							dit->second = {NumericCast<uint32_t>(part_idx), row_id};
+						} else {
+							idx_t source = 0;
+							idx_t target = 0;
+							if (!CsrTryGetOrdinal(snapshot, delta.get(), srcs[si], source) ||
+							    !CsrTryGetOrdinal(snapshot, delta.get(), dsts[di], target)) {
+								connection.Rollback();
+								return false;
+							}
+							delta->outgoing[source].push_back({target, eid, edge_label_id});
+							delta->incoming[target].push_back({source, eid, edge_label_id});
+							delta->edge_partition_row_ids[eid] = {NumericCast<uint32_t>(part_idx), row_id};
+							delta->edge_count++;
+							seen_delta_eids.insert(eid);
+						}
+					}
+				}
+			}
+			if (ep.ids_match_rowids) {
+				for (uint64_t k = 0; k < ep.row_count; k++) {
+					if (!seen_contig[NumericCast<idx_t>(k)]) {
+						delta->deleted_edge_ids.insert(ep.min_id + k);
+					}
+				}
+			} else {
+				for (const auto &kv : snapshot.noncontiguous_edge_row_ids) {
+					if (kv.second.first == part_idx && seen_base_eids.find(kv.first) == seen_base_eids.end()) {
+						delta->deleted_edge_ids.insert(kv.first);
+					}
+				}
+			}
+			for (const auto &kv : delta->edge_partition_row_ids) {
+				if (kv.second.first == part_idx && !is_base_edge_of_part(kv.first) &&
+				    seen_delta_eids.find(kv.first) == seen_delta_eids.end()) {
+					delta->deleted_edge_ids.insert(kv.first);
+				}
+			}
+			delta->partition_row_watermarks[ep.element_table_id] = entry.max_wm;
+			delta->partition_row_counts[ep.element_table_id] = entry.total;
+			delta->partition_write_generations[ep.element_table_id] = entry.cur_wgen;
+			delta->partition_destructive_generations[ep.element_table_id] = entry.cur_dgen;
+		}
+		const auto total_delta_work = delta->vertex_ids.size() + delta->edge_count + delta->deleted_vertex_ids.size() +
+		                              delta->deleted_edge_ids.size();
+		if (total_delta_work > CsrDeltaRowLimit(snapshot)) {
+			connection.Rollback();
+			return false;
+		}
+		connection.Commit();
+		result = std::move(delta);
+		return true;
+	}
+	if (!StringUtil::CIEquals(binding.vertex.table_name, snapshot.vertex_table_name) ||
 	    !StringUtil::CIEquals(binding.edge.table_name, snapshot.edge_table_name)) {
 		return false;
 	}
@@ -2161,20 +3292,43 @@ static unique_ptr<GlobalTableFunctionState> CsrVerticesInit(ClientContext &conte
 
 static void CsrVerticesFunction(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 	auto &state = input.global_state->Cast<CsrVerticesState>();
-	auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.end - state.cursor);
-	for (idx_t index = 0; index < count; index++) {
-		auto vertex = state.snapshot->vertex_label_postings[state.cursor + index];
-		output.SetValue(0, index, Value::UBIGINT(state.snapshot->vertex_ids[vertex]));
-	}
-	state.cursor += count;
-	if (state.delta_vertices) {
-		const auto delta_count =
-		    MinValue<idx_t>(STANDARD_VECTOR_SIZE - count, state.delta_vertices->size() - state.delta_cursor);
-		for (idx_t index = 0; index < delta_count; index++) {
-			output.SetValue(0, count + index, Value::UBIGINT((*state.delta_vertices)[state.delta_cursor + index]));
+	const auto *delta = state.delta.get();
+	const bool check_del = delta && delta->HasDeletedVertices();
+	idx_t count = 0;
+	if (!check_del) {
+		count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.end - state.cursor);
+		for (idx_t index = 0; index < count; index++) {
+			auto vertex = state.snapshot->vertex_label_postings[state.cursor + index];
+			output.SetValue(0, index, Value::UBIGINT(state.snapshot->vertex_ids[vertex]));
 		}
-		state.delta_cursor += delta_count;
-		count += delta_count;
+		state.cursor += count;
+		if (state.delta_vertices) {
+			const auto delta_count =
+			    MinValue<idx_t>(STANDARD_VECTOR_SIZE - count, state.delta_vertices->size() - state.delta_cursor);
+			for (idx_t index = 0; index < delta_count; index++) {
+				output.SetValue(0, count + index, Value::UBIGINT((*state.delta_vertices)[state.delta_cursor + index]));
+			}
+			state.delta_cursor += delta_count;
+			count += delta_count;
+		}
+	} else {
+		while (state.cursor < state.end && count < STANDARD_VECTOR_SIZE) {
+			auto vertex = state.snapshot->vertex_label_postings[state.cursor++];
+			auto vid = state.snapshot->vertex_ids[vertex];
+			if (delta->IsVertexDeleted(vid)) {
+				continue;
+			}
+			output.SetValue(0, count++, Value::UBIGINT(vid));
+		}
+		if (state.delta_vertices) {
+			while (state.delta_cursor < state.delta_vertices->size() && count < STANDARD_VECTOR_SIZE) {
+				auto vid = (*state.delta_vertices)[state.delta_cursor++];
+				if (delta->IsVertexDeleted(vid)) {
+					continue;
+				}
+				output.SetValue(0, count++, Value::UBIGINT(vid));
+			}
+		}
 	}
 	output.SetChildCardinality(count);
 }
@@ -2222,17 +3376,34 @@ static void NeighborsFunction(ClientContext &context, TableFunctionInput &input,
 		idx_t vertex;
 		if (CsrTryGetOrdinal(*snapshot, delta, data.vertex_id, vertex)) {
 			const bool outgoing = data.direction == "out";
+			const bool check_del_v = delta && delta->HasDeletedVertices();
+			const bool check_del_e = delta && delta->HasDeletedEdges();
 			if (vertex < snapshot->vertex_ids.size()) {
 				const auto &offsets = outgoing ? snapshot->outgoing_offsets : snapshot->incoming_offsets;
 				const auto &neighbors = outgoing ? snapshot->outgoing_neighbors : snapshot->incoming_neighbors;
 				const auto &edge_ids = outgoing ? snapshot->outgoing_edge_ids : snapshot->incoming_edge_ids;
 				for (idx_t index = offsets[vertex]; index < offsets[vertex + 1]; index++) {
-					state.rows.emplace_back(snapshot->vertex_ids[neighbors[index]], edge_ids[index]);
+					const auto eid = edge_ids[index];
+					if (check_del_e && delta->IsEdgeDeleted(eid)) {
+						continue;
+					}
+					const auto nbr_id = snapshot->vertex_ids[neighbors[index]];
+					if (check_del_v && delta->IsVertexDeleted(nbr_id)) {
+						continue;
+					}
+					state.rows.emplace_back(nbr_id, eid);
 				}
 			}
 			if (const auto *edges = CsrDeltaEdges(delta, vertex, outgoing)) {
 				for (const auto &edge : *edges) {
-					state.rows.emplace_back(CsrVertexId(*snapshot, delta, edge.neighbor), edge.edge_id);
+					if (check_del_e && delta->IsEdgeDeleted(edge.edge_id)) {
+						continue;
+					}
+					const auto nbr_id = CsrVertexId(*snapshot, delta, edge.neighbor);
+					if (check_del_v && delta->IsVertexDeleted(nbr_id)) {
+						continue;
+					}
+					state.rows.emplace_back(nbr_id, edge.edge_id);
 				}
 			}
 		}
@@ -2275,6 +3446,17 @@ struct CsrExpandLocalState : LocalTableFunctionState {
 	bool neighbor_label_exists = true;
 	vector<uint32_t> neighbor_label_ids;
 	uint64_t vertex_id = 0;
+	//! Active L2-resident typed CSR slices for the current seed row (partitioned managed fast path).
+	bool using_typed_slices = false;
+	vector<const GqlTypedCsrSlice *> active_slices;
+	idx_t active_slice_pos = 0;
+	uint32_t slice_cursor = 0;
+	uint32_t slice_end = 0;
+	//! Cached typed slices for the current (graph, edge_label, direction, neighbor_label) tuple.
+	bool cached_slices_valid = false;
+	bool cached_all_typed = false;
+	vector<const GqlTypedCsrSlice *> cached_slices;
+	bool chunk_uniform = false;
 	SelectionVector selection;
 };
 
@@ -2330,6 +3512,113 @@ static void EmitBatchedPassthrough(const GqlBatchedInOutBindData &bind, DataChun
 
 //! Starts the adjacency range of one input row. Returns false when the row
 //! changes the edge label, so the caller can flush its constant type column.
+static void RefreshCachedTypedSlices(CsrExpandLocalState &state) {
+	state.cached_slices.clear();
+	state.cached_all_typed = false;
+	state.cached_slices_valid = true;
+	if (!state.snapshot || !state.label_exists || (state.filter_neighbors && !state.neighbor_label_exists)) {
+		return;
+	}
+	const auto &snapshot = *state.snapshot;
+	if (!snapshot.partitioned_managed || snapshot.typed_csr_slices.empty()) {
+		return;
+	}
+	auto slice_it = snapshot.typed_csr_by_edge_label.find(state.label_id);
+	if (slice_it == snapshot.typed_csr_by_edge_label.end()) {
+		return;
+	}
+	for (const auto slice_idx : slice_it->second) {
+		const auto &slice = snapshot.typed_csr_slices[slice_idx];
+		const auto &offsets = state.outgoing ? slice.out_offsets : slice.in_offsets;
+		if (offsets.empty()) {
+			state.cached_slices.clear();
+			return;
+		}
+		if (state.filter_neighbors) {
+			const auto nbr_vpart_idx = state.outgoing ? slice.dst_vpart_idx : slice.src_vpart_idx;
+			const auto &nbr_labels = snapshot.vertex_partitions[nbr_vpart_idx].static_label_ids;
+			bool matches_all = true;
+			for (const auto req_lbl : state.neighbor_label_ids) {
+				if (std::find(nbr_labels.begin(), nbr_labels.end(), req_lbl) == nbr_labels.end()) {
+					matches_all = false;
+					break;
+				}
+			}
+			if (!matches_all) {
+				continue;
+			}
+		}
+		state.cached_slices.push_back(&slice);
+	}
+	state.cached_all_typed = true;
+}
+
+static void ConfigureCsrExpansionMeta(ExecutionContext &context, CsrExpandGlobalState &global,
+                                      CsrExpandLocalState &state, const string_t &raw_graph,
+                                      const string_t &raw_direction, const string_t &raw_label, bool has_neighbor_col,
+                                      bool neighbor_valid, const string_t *raw_neighbor) {
+	bool meta_changed = false;
+	if (!SameString(raw_direction, state.direction)) {
+		state.direction = raw_direction.GetString();
+		auto direction = StringUtil::Lower(state.direction);
+		if (direction != "out" && direction != "in") {
+			throw InvalidInputException("GQL CSR expansion direction must be 'out' or 'in'");
+		}
+		state.outgoing = direction == "out";
+		meta_changed = true;
+	}
+	if (!state.snapshot || !SameString(raw_graph, state.graph_name)) {
+		state.graph_name = raw_graph.GetString();
+		auto lease = AcquireCsrOperatorLease(context, global, state.graph_name);
+		state.snapshot = lease.snapshot;
+		state.delta = lease.delta;
+		state.raw_edge_label.clear();
+		state.edge_label.clear();
+		state.raw_neighbor_label.clear();
+		state.filter_neighbors = false;
+		state.neighbor_label_exists = true;
+		meta_changed = true;
+	}
+	if (state.edge_label.empty() || !SameString(raw_label, state.raw_edge_label)) {
+		state.raw_edge_label = raw_label.GetString();
+		state.edge_label = StringUtil::Lower(state.raw_edge_label);
+		if (state.edge_label.empty()) {
+			throw InvalidInputException("GQL CSR expansion requires one edge label");
+		}
+		auto label = state.snapshot->label_ids.find(state.edge_label);
+		state.label_exists = label != state.snapshot->label_ids.end();
+		state.label_id = state.label_exists ? label->second : 0;
+		meta_changed = true;
+	}
+	if (has_neighbor_col && !neighbor_valid) {
+		if (!state.raw_neighbor_label.empty() || state.filter_neighbors) {
+			state.raw_neighbor_label.clear();
+			state.filter_neighbors = false;
+			state.neighbor_label_exists = true;
+			meta_changed = true;
+		}
+	} else if (has_neighbor_col && raw_neighbor) {
+		if (!SameString(*raw_neighbor, state.raw_neighbor_label)) {
+			state.raw_neighbor_label = raw_neighbor->GetString();
+			const auto &snapshot = *state.snapshot;
+			state.neighbor_label_exists = true;
+			state.neighbor_label_ids.clear();
+			for (const auto &name : StringUtil::Split(state.raw_neighbor_label, ';')) {
+				auto label = snapshot.label_ids.find(StringUtil::Lower(name));
+				state.neighbor_label_exists &= label != snapshot.label_ids.end();
+				if (label != snapshot.label_ids.end()) {
+					state.neighbor_label_ids.push_back(label->second);
+				}
+			}
+			state.filter_neighbors = GqlCsrHasVertexLabels(snapshot);
+			meta_changed = true;
+		}
+	}
+	if (meta_changed || !state.cached_slices_valid) {
+		RefreshCachedTypedSlices(state);
+	}
+}
+
 static bool BeginCsrExpansionRow(ExecutionContext &context, const DataChunk &input, idx_t row, idx_t emitted,
                                  CsrExpandGlobalState &global, CsrExpandLocalState &state) {
 	state.active = false;
@@ -2345,58 +3634,11 @@ static bool BeginCsrExpansionRow(ExecutionContext &context, const DataChunk &inp
 	if (emitted > 0 && !SameString(raw_label, state.raw_edge_label)) {
 		return false;
 	}
-	const auto &raw_direction = FlatVector::GetData<string_t>(fields[2])[row];
-	if (!SameString(raw_direction, state.direction)) {
-		state.direction = raw_direction.GetString();
-		auto direction = StringUtil::Lower(state.direction);
-		if (direction != "out" && direction != "in") {
-			throw InvalidInputException("GQL CSR expansion direction must be 'out' or 'in'");
-		}
-		state.outgoing = direction == "out";
-	}
-	const auto &raw_graph = FlatVector::GetData<string_t>(fields[0])[row];
-	if (!state.snapshot || !SameString(raw_graph, state.graph_name)) {
-		state.graph_name = raw_graph.GetString();
-		auto lease = AcquireCsrOperatorLease(context, global, state.graph_name);
-		state.snapshot = lease.snapshot;
-		state.delta = lease.delta;
-		state.raw_edge_label.clear();
-		state.edge_label.clear();
-		state.raw_neighbor_label.clear();
-		state.filter_neighbors = false;
-		state.neighbor_label_exists = true;
-	}
-	if (state.edge_label.empty() || !SameString(raw_label, state.raw_edge_label)) {
-		state.raw_edge_label = raw_label.GetString();
-		state.edge_label = StringUtil::Lower(state.raw_edge_label);
-		if (state.edge_label.empty()) {
-			throw InvalidInputException("GQL CSR expansion requires one edge label");
-		}
-		auto label = state.snapshot->label_ids.find(state.edge_label);
-		state.label_exists = label != state.snapshot->label_ids.end();
-		state.label_id = state.label_exists ? label->second : 0;
-	}
-	if (fields.size() == 5 && !FlatVector::Validity(fields[4]).RowIsValid(row)) {
-		state.raw_neighbor_label.clear();
-		state.filter_neighbors = false;
-		state.neighbor_label_exists = true;
-	} else if (fields.size() == 5) {
-		const auto &raw_neighbor = FlatVector::GetData<string_t>(fields[4])[row];
-		if (!SameString(raw_neighbor, state.raw_neighbor_label)) {
-			state.raw_neighbor_label = raw_neighbor.GetString();
-			const auto &snapshot = *state.snapshot;
-			state.neighbor_label_exists = true;
-			state.neighbor_label_ids.clear();
-			for (const auto &name : StringUtil::Split(state.raw_neighbor_label, ';')) {
-				auto label = snapshot.label_ids.find(StringUtil::Lower(name));
-				state.neighbor_label_exists &= label != snapshot.label_ids.end();
-				if (label != snapshot.label_ids.end()) {
-					state.neighbor_label_ids.push_back(label->second);
-				}
-			}
-			state.filter_neighbors = GqlCsrHasVertexLabels(snapshot);
-		}
-	}
+	const bool has_nbr = fields.size() == 5;
+	const bool nbr_valid = has_nbr && FlatVector::Validity(fields[4]).RowIsValid(row);
+	const string_t *raw_nbr = nbr_valid ? &FlatVector::GetData<string_t>(fields[4])[row] : nullptr;
+	ConfigureCsrExpansionMeta(context, global, state, FlatVector::GetData<string_t>(fields[0])[row],
+	                          FlatVector::GetData<string_t>(fields[2])[row], raw_label, has_nbr, nbr_valid, raw_nbr);
 	if (!FlatVector::Validity(fields[1]).RowIsValid(row)) {
 		return true;
 	}
@@ -2405,13 +3647,56 @@ static bool BeginCsrExpansionRow(ExecutionContext &context, const DataChunk &inp
 	if (!CsrTryGetOrdinal(*state.snapshot, state.delta.get(), state.vertex_id, vertex)) {
 		return true;
 	}
-	const auto &offsets = state.outgoing ? state.snapshot->outgoing_offsets : state.snapshot->incoming_offsets;
+	state.using_typed_slices = false;
+	state.active_slices.clear();
+	state.active_slice_pos = 0;
+	state.slice_cursor = 0;
+	state.slice_end = 0;
 	const bool in_base = vertex < state.snapshot->vertex_ids.size();
-	state.cursor = in_base ? offsets[vertex] : 0;
-	state.end = in_base ? offsets[vertex + 1] : 0;
+	const auto &snapshot = *state.snapshot;
+	if (in_base && state.cached_all_typed) {
+		state.using_typed_slices = true;
+		for (const auto *slice : state.cached_slices) {
+			const auto base_id = state.outgoing ? slice->src_base_id : slice->dst_base_id;
+			const auto cnt = state.outgoing ? slice->src_count : slice->dst_count;
+			if (state.vertex_id < base_id || state.vertex_id >= base_id + cnt) {
+				continue;
+			}
+			const auto &offsets = state.outgoing ? slice->out_offsets : slice->in_offsets;
+			const auto local_v = NumericCast<uint32_t>(state.vertex_id - base_id);
+			if (offsets[local_v] < offsets[local_v + 1]) {
+				state.active_slices.push_back(slice);
+			}
+		}
+		if (!state.active_slices.empty()) {
+			const auto *first = state.active_slices[0];
+			const auto base_id = state.outgoing ? first->src_base_id : first->dst_base_id;
+			const auto &offsets = state.outgoing ? first->out_offsets : first->in_offsets;
+			const auto local_v = NumericCast<uint32_t>(state.vertex_id - base_id);
+			state.slice_cursor = offsets[local_v];
+			state.slice_end = offsets[local_v + 1];
+			if (row + 4 < input.size() && FlatVector::Validity(fields[1]).RowIsValid(row + 4)) {
+				const auto next_id = FlatVector::GetData<uint64_t>(fields[1])[row + 4];
+				const auto cnt = state.outgoing ? first->src_count : first->dst_count;
+				if (next_id >= base_id && next_id < base_id + cnt) {
+					__builtin_prefetch(&offsets[next_id - base_id], 0, 1);
+				}
+			}
+		}
+	}
+	if (!state.using_typed_slices) {
+		const auto &offsets = state.outgoing ? snapshot.outgoing_offsets : snapshot.incoming_offsets;
+		state.cursor = in_base ? offsets[vertex] : 0;
+		state.end = in_base ? offsets[vertex + 1] : 0;
+	} else {
+		state.cursor = 0;
+		state.end = 0;
+	}
 	state.delta_edges = CsrDeltaEdges(state.delta.get(), vertex, state.outgoing);
 	state.delta_cursor = 0;
-	state.active = state.label_exists && (!state.filter_neighbors || state.neighbor_label_exists);
+	state.active = state.label_exists && (!state.filter_neighbors || state.neighbor_label_exists) &&
+	               ((state.using_typed_slices && !state.active_slices.empty()) || state.cursor < state.end ||
+	                (state.delta_edges && !state.delta_edges->empty()));
 	state.current_row = row;
 	return true;
 }
@@ -2427,6 +3712,26 @@ static OperatorResultType CsrExpandFunction(ExecutionContext &context, TableFunc
 		throw InternalException("GQL CSR expansion requires a struct input column");
 	}
 	if (!state.input_ready) {
+		state.chunk_uniform = false;
+		if (input.size() > 0 && (input.data[0].GetVectorType() == VectorType::FLAT_VECTOR ||
+		                         input.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR)) {
+			auto &raw_fields = StructVector::GetEntries(input.data[0]);
+			if (raw_fields.size() >= 4 && raw_fields[0].GetVectorType() == VectorType::CONSTANT_VECTOR &&
+			    raw_fields[2].GetVectorType() == VectorType::CONSTANT_VECTOR &&
+			    raw_fields[3].GetVectorType() == VectorType::CONSTANT_VECTOR &&
+			    (raw_fields.size() < 5 || raw_fields[4].GetVectorType() == VectorType::CONSTANT_VECTOR) &&
+			    !ConstantVector::IsNull(raw_fields[0]) && !ConstantVector::IsNull(raw_fields[2]) &&
+			    !ConstantVector::IsNull(raw_fields[3])) {
+				const bool has_nbr = raw_fields.size() == 5;
+				const bool nbr_valid = has_nbr && !ConstantVector::IsNull(raw_fields[4]);
+				const string_t *raw_nbr = nbr_valid ? ConstantVector::GetData<string_t>(raw_fields[4]) : nullptr;
+				ConfigureCsrExpansionMeta(context, global, state, *ConstantVector::GetData<string_t>(raw_fields[0]),
+				                          *ConstantVector::GetData<string_t>(raw_fields[2]),
+				                          *ConstantVector::GetData<string_t>(raw_fields[3]), has_nbr, nbr_valid,
+				                          raw_nbr);
+				state.chunk_uniform = true;
+			}
+		}
 		input.data[0].Flatten();
 		state.next_row = 0;
 		state.active = false;
@@ -2437,6 +3742,100 @@ static OperatorResultType CsrExpandFunction(ExecutionContext &context, TableFunc
 	auto target_output = FlatVector::GetDataMutable<uint64_t>(output.data[2]);
 	idx_t count = 0;
 	bool label_changed = false;
+
+	// Fast path: uniform chunk metadata, clean snapshot (no delta), single matching L2 typed CSR slice.
+	// Eliminates per-row string checks, hash lookups, CsrTryGetOrdinal, and vector bookkeeping.
+	if (state.chunk_uniform && state.cached_all_typed && state.cached_slices.size() == 1 && !state.delta &&
+	    state.label_exists && (!state.filter_neighbors || state.neighbor_label_exists)) {
+		const auto *slice = state.cached_slices[0];
+		const bool outgoing = state.outgoing;
+		const auto *offsets = (outgoing ? slice->out_offsets : slice->in_offsets).data();
+		const auto *nbrs = (outgoing ? slice->out_neighbors : slice->in_neighbors).data();
+		const auto &eids_vec = outgoing ? slice->out_edge_ids : slice->in_edge_ids;
+		const auto *eids = eids_vec.empty() ? nullptr : eids_vec.data();
+		const uint64_t base_id = outgoing ? slice->src_base_id : slice->dst_base_id;
+		const uint64_t cnt = outgoing ? slice->src_count : slice->dst_count;
+		const uint64_t nbr_base = outgoing ? slice->dst_base_id : slice->src_base_id;
+		auto &fields = StructVector::GetEntries(input.data[0]);
+		const auto *vid_data = FlatVector::GetData<uint64_t>(fields[1]);
+		const auto &vid_validity = FlatVector::Validity(fields[1]);
+		const auto &struct_validity = FlatVector::Validity(input.data[0]);
+		const bool all_valid = vid_validity.AllValid() && struct_validity.AllValid();
+		const idx_t input_size = input.size();
+		while (count < STANDARD_VECTOR_SIZE) {
+			if (!state.active) {
+				while (state.next_row < input_size) {
+					const idx_t r = state.next_row++;
+					if (!all_valid && (!struct_validity.RowIsValid(r) || !vid_validity.RowIsValid(r))) {
+						continue;
+					}
+					const uint64_t vid = vid_data[r];
+					if (vid < base_id || vid >= base_id + cnt) {
+						continue;
+					}
+					if (r + 8 < input_size) {
+						const uint64_t pvid = vid_data[r + 8];
+						if (pvid >= base_id && pvid < base_id + cnt) {
+							__builtin_prefetch(&offsets[pvid - base_id], 0, 1);
+						}
+					}
+					const uint32_t lv = static_cast<uint32_t>(vid - base_id);
+					const uint32_t s = offsets[lv];
+					const uint32_t e = offsets[lv + 1];
+					if (s < e) {
+						state.vertex_id = vid;
+						state.current_row = r;
+						state.slice_cursor = s;
+						state.slice_end = e;
+						state.active = true;
+						break;
+					}
+				}
+				if (!state.active) {
+					break;
+				}
+			}
+			const uint32_t avail = state.slice_end - state.slice_cursor;
+			const idx_t take = MinValue<idx_t>(avail, STANDARD_VECTOR_SIZE - count);
+			const uint32_t start = state.slice_cursor;
+			const uint64_t vid = state.vertex_id;
+			const idx_t cur_row = state.current_row;
+			if (outgoing) {
+				for (idx_t i = 0; i < take; i++) {
+					const uint32_t idx = start + static_cast<uint32_t>(i);
+					edge_output[count] = eids ? eids[idx] : 0;
+					source_output[count] = vid;
+					target_output[count] = nbr_base + nbrs[idx];
+					state.selection.set_index(count, cur_row);
+					count++;
+				}
+			} else {
+				for (idx_t i = 0; i < take; i++) {
+					const uint32_t idx = start + static_cast<uint32_t>(i);
+					edge_output[count] = eids ? eids[idx] : 0;
+					source_output[count] = nbr_base + nbrs[idx];
+					target_output[count] = vid;
+					state.selection.set_index(count, cur_row);
+					count++;
+				}
+			}
+			state.slice_cursor = start + static_cast<uint32_t>(take);
+			if (state.slice_cursor >= state.slice_end) {
+				state.active = false;
+			}
+		}
+		if (count > 0) {
+			output.data[3].Reference(Value(state.edge_label), count_t(count));
+			EmitBatchedPassthrough(bind, input, output, state.selection, count);
+		}
+		output.SetChildCardinality(count);
+		if (state.active || state.next_row < input_size) {
+			return OperatorResultType::HAVE_MORE_OUTPUT;
+		}
+		state.input_ready = false;
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
+
 	while (count < STANDARD_VECTOR_SIZE) {
 		if (!state.active) {
 			if (state.next_row >= input.size()) {
@@ -2452,37 +3851,98 @@ static OperatorResultType CsrExpandFunction(ExecutionContext &context, TableFunc
 			}
 		}
 		const auto &snapshot = *state.snapshot;
-		const auto &neighbors = state.outgoing ? snapshot.outgoing_neighbors : snapshot.incoming_neighbors;
-		const auto &edge_ids = state.outgoing ? snapshot.outgoing_edge_ids : snapshot.incoming_edge_ids;
-		const auto &label_ids = state.outgoing ? snapshot.outgoing_label_ids : snapshot.incoming_label_ids;
-		while (state.cursor < state.end && count < STANDARD_VECTOR_SIZE) {
-			auto index = state.cursor++;
-			if (label_ids[index] != state.label_id) {
-				continue;
-			}
-			if (state.filter_neighbors) {
-				const auto neighbor = neighbors[index];
-				if (!CsrVertexHasLabels(snapshot, nullptr, neighbor, state.neighbor_label_ids)) {
-					continue;
+		const auto *delta_ptr = state.delta.get();
+		const bool has_deletions = delta_ptr && (delta_ptr->HasDeletedEdges() || delta_ptr->HasDeletedVertices());
+		if (state.using_typed_slices) {
+			while (state.active_slice_pos < state.active_slices.size() && count < STANDARD_VECTOR_SIZE) {
+				const auto *slice = state.active_slices[state.active_slice_pos];
+				const auto &nbrs = state.outgoing ? slice->out_neighbors : slice->in_neighbors;
+				const auto &eids = state.outgoing ? slice->out_edge_ids : slice->in_edge_ids;
+				const auto nbr_base = state.outgoing ? slice->dst_base_id : slice->src_base_id;
+				const bool has_eids = !eids.empty();
+				if (!has_deletions) {
+					while (state.slice_cursor < state.slice_end && count < STANDARD_VECTOR_SIZE) {
+						const auto idx = state.slice_cursor++;
+						const auto neighbor_id = nbr_base + nbrs[idx];
+						edge_output[count] = has_eids ? eids[idx] : 0;
+						source_output[count] = state.outgoing ? state.vertex_id : neighbor_id;
+						target_output[count] = state.outgoing ? neighbor_id : state.vertex_id;
+						state.selection.set_index(count, state.current_row);
+						count++;
+					}
+				} else {
+					while (state.slice_cursor < state.slice_end && count < STANDARD_VECTOR_SIZE) {
+						const auto idx = state.slice_cursor++;
+						const auto eid = has_eids ? eids[idx] : 0;
+						const auto neighbor_id = nbr_base + nbrs[idx];
+						if ((has_eids && delta_ptr->IsEdgeDeleted(eid)) || delta_ptr->IsVertexDeleted(neighbor_id)) {
+							continue;
+						}
+						edge_output[count] = eid;
+						source_output[count] = state.outgoing ? state.vertex_id : neighbor_id;
+						target_output[count] = state.outgoing ? neighbor_id : state.vertex_id;
+						state.selection.set_index(count, state.current_row);
+						count++;
+					}
+				}
+				if (state.slice_cursor >= state.slice_end) {
+					state.active_slice_pos++;
+					if (state.active_slice_pos < state.active_slices.size()) {
+						const auto *next = state.active_slices[state.active_slice_pos];
+						const auto base_id = state.outgoing ? next->src_base_id : next->dst_base_id;
+						const auto &offsets = state.outgoing ? next->out_offsets : next->in_offsets;
+						const auto local_v = NumericCast<uint32_t>(state.vertex_id - base_id);
+						state.slice_cursor = offsets[local_v];
+						state.slice_end = offsets[local_v + 1];
+					}
 				}
 			}
-			auto neighbor_id = snapshot.vertex_ids[neighbors[index]];
-			edge_output[count] = edge_ids[index];
-			source_output[count] = state.outgoing ? state.vertex_id : neighbor_id;
-			target_output[count] = state.outgoing ? neighbor_id : state.vertex_id;
-			state.selection.set_index(count, state.current_row);
-			count++;
+		} else {
+			const auto &neighbors = state.outgoing ? snapshot.outgoing_neighbors : snapshot.incoming_neighbors;
+			const auto &edge_ids = state.outgoing ? snapshot.outgoing_edge_ids : snapshot.incoming_edge_ids;
+			const auto &label_ids = state.outgoing ? snapshot.outgoing_label_ids : snapshot.incoming_label_ids;
+			while (state.cursor < state.end && count < STANDARD_VECTOR_SIZE) {
+				auto index = state.cursor++;
+				if (label_ids[index] != state.label_id) {
+					continue;
+				}
+				const auto eid = edge_ids[index];
+				if (has_deletions && delta_ptr->IsEdgeDeleted(eid)) {
+					continue;
+				}
+				const auto neighbor = neighbors[index];
+				auto neighbor_id = snapshot.vertex_ids[neighbor];
+				if (has_deletions && delta_ptr->IsVertexDeleted(neighbor_id)) {
+					continue;
+				}
+				if (state.filter_neighbors) {
+					if (!CsrVertexHasLabels(snapshot, nullptr, neighbor, state.neighbor_label_ids)) {
+						continue;
+					}
+				}
+				edge_output[count] = eid;
+				source_output[count] = state.outgoing ? state.vertex_id : neighbor_id;
+				target_output[count] = state.outgoing ? neighbor_id : state.vertex_id;
+				state.selection.set_index(count, state.current_row);
+				count++;
+			}
 		}
-		if (state.delta_edges && state.cursor >= state.end) {
+		const bool base_done =
+		    state.using_typed_slices ? (state.active_slice_pos >= state.active_slices.size()) : (state.cursor >= state.end);
+		if (state.delta_edges && base_done) {
 			const auto *delta = state.delta.get();
 			while (state.delta_cursor < state.delta_edges->size() && count < STANDARD_VECTOR_SIZE) {
 				const auto &edge = (*state.delta_edges)[state.delta_cursor++];
 				if (edge.label_id != state.label_id ||
+				    (has_deletions && delta->IsEdgeDeleted(edge.edge_id)) ||
 				    (state.filter_neighbors &&
 				     !CsrVertexHasLabels(snapshot, delta, edge.neighbor, state.neighbor_label_ids))) {
 					continue;
 				}
 				auto neighbor_id = CsrVertexId(snapshot, delta, edge.neighbor);
+				if (has_deletions && delta->IsVertexDeleted(neighbor_id)) {
+					continue;
+				}
 				edge_output[count] = edge.edge_id;
 				source_output[count] = state.outgoing ? state.vertex_id : neighbor_id;
 				target_output[count] = state.outgoing ? neighbor_id : state.vertex_id;
@@ -2490,7 +3950,7 @@ static OperatorResultType CsrExpandFunction(ExecutionContext &context, TableFunc
 				count++;
 			}
 		}
-		state.active = state.cursor < state.end || (state.delta_edges && state.delta_cursor < state.delta_edges->size());
+		state.active = !base_done || (state.delta_edges && state.delta_cursor < state.delta_edges->size());
 	}
 	if (count > 0) {
 		output.data[3].Reference(Value(state.edge_label), count_t(count));
@@ -2504,8 +3964,12 @@ static OperatorResultType CsrExpandFunction(ExecutionContext &context, TableFunc
 	return OperatorResultType::NEED_MORE_INPUT;
 }
 
+static constexpr idx_t GQL_FETCH_COL_ABSENT = DConstants::INVALID_INDEX;
+static constexpr idx_t GQL_FETCH_COL_STATIC_LABEL = DConstants::INVALID_INDEX - 1;
+static constexpr idx_t GQL_FETCH_COL_CANONICAL_ID = DConstants::INVALID_INDEX - 2;
+
 struct ElementFetchBindData : GqlBatchedInOutBindData {
-	ElementFetchBindData(string graph_name_p, string element_kind_p, TableCatalogEntry &table_p)
+	ElementFetchBindData(string graph_name_p, string element_kind_p, TableCatalogEntry *table_p)
 	    : graph_name(std::move(graph_name_p)), element_kind(std::move(element_kind_p)), table(table_p) {
 	}
 
@@ -2513,23 +3977,46 @@ struct ElementFetchBindData : GqlBatchedInOutBindData {
 		auto result = make_uniq<ElementFetchBindData>(graph_name, element_kind, table);
 		result->column_ids = column_ids;
 		result->projected = projected;
+		result->partitioned = partitioned;
+		result->partition_tables = partition_tables;
+		result->partition_column_ids = partition_column_ids;
+		result->partition_label_values = partition_label_values;
+		result->output_types = output_types;
 		result->passthrough_input = passthrough_input;
 		return std::move(result);
 	}
 
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<ElementFetchBindData>();
-		return graph_name == other.graph_name && element_kind == other.element_kind && &table == &other.table &&
-		       column_ids == other.column_ids && projected == other.projected &&
+		return graph_name == other.graph_name && element_kind == other.element_kind && table == other.table &&
+		       column_ids == other.column_ids && projected == other.projected && partitioned == other.partitioned &&
+		       partition_tables == other.partition_tables && partition_column_ids == other.partition_column_ids &&
 		       passthrough_input == other.passthrough_input;
 	}
 
 	string graph_name;
 	string element_kind;
-	TableCatalogEntry &table;
+	TableCatalogEntry *table = nullptr;
 	vector<idx_t> column_ids;
 	bool projected = false;
+	bool partitioned = false;
+	vector<TableCatalogEntry *> partition_tables;
+	vector<vector<idx_t>> partition_column_ids;
+	vector<Value> partition_label_values;
+	vector<LogicalType> output_types;
 };
+
+static Value MakePartitionStaticLabelValue(const vector<string> &static_labels, bool is_vertex) {
+	if (is_vertex) {
+		vector<Value> items;
+		items.reserve(static_labels.size());
+		for (const auto &lbl : static_labels) {
+			items.push_back(Value(lbl));
+		}
+		return Value::LIST(LogicalType::VARCHAR, std::move(items));
+	}
+	return static_labels.empty() ? Value(LogicalType::VARCHAR) : Value(static_labels[0]);
+}
 
 static unique_ptr<FunctionData> ElementFetchBind(ClientContext &context, TableFunctionBindInput &input,
                                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
@@ -2537,14 +4024,109 @@ static unique_ptr<FunctionData> ElementFetchBind(ClientContext &context, TableFu
 	const bool projected = input.table_function.GetName() == "gql_vertex_fetch_projected";
 	string element_kind = input.table_function.GetName() == "gql_vertex_fetch" || projected ? "vertex" : "edge";
 
-	// The prepared snapshot already records the native managed table. Reloading
+	// The prepared snapshot already records the native managed table(s). Reloading
 	// all graph metadata here repeats catalog SQL for every projected fetch.
 	auto snapshot = GqlGetCsrSnapshot(context, graph_name);
 	const bool vertex = element_kind == "vertex";
+	auto has_row_ids = vertex ? snapshot->HasVertexRowIds() : snapshot->HasEdgeRowIds();
+
+	unordered_set<string> requested;
+	vector<string> requested_order;
+	if (projected) {
+		if (input.input_table_types.size() != 1 || input.input_table_types[0].id() != LogicalTypeId::STRUCT) {
+			throw BinderException("Projected vertex fetch requires an ID and column-schema struct");
+		}
+		const auto &fields = StructType::GetChildTypes(input.input_table_types[0]);
+		if (fields.size() != 2 || fields[0].first != "vertex_id" || fields[0].second != LogicalType::UBIGINT ||
+		    fields[1].first != "columns" || fields[1].second.id() != LogicalTypeId::STRUCT) {
+			throw BinderException("Projected vertex fetch requires vertex_id UBIGINT and columns STRUCT");
+		}
+		for (const auto &field : StructType::GetChildTypes(fields[1].second)) {
+			auto col_name = field.first.GetIdentifierName();
+			if (requested.insert(StringUtil::Lower(col_name)).second) {
+				requested_order.push_back(std::move(col_name));
+			}
+		}
+	}
+
+	if (snapshot->partitioned_managed) {
+		const auto &parts = vertex ? snapshot->vertex_partitions : snapshot->edge_partitions;
+		if (parts.empty() || !has_row_ids) {
+			throw BinderException("GQL element fetch requires a managed graph with a current physical row mapping");
+		}
+		auto result = make_uniq<ElementFetchBindData>(std::move(graph_name), std::move(element_kind), nullptr);
+		result->projected = projected;
+		result->partitioned = true;
+		result->partition_tables.reserve(parts.size());
+		result->partition_label_values.reserve(parts.size());
+		for (const auto &pm : parts) {
+			auto &catalog = Catalog::GetCatalog(context, Identifier(pm.catalog_name));
+			auto table_entry = catalog.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(pm.schema_name),
+			                                    Identifier(pm.table_name), OnEntryNotFound::THROW_EXCEPTION);
+			auto &tbl = table_entry->Cast<TableCatalogEntry>();
+			if (!tbl.IsDuckTable()) {
+				throw BinderException("GQL element fetch requires native DuckDB table storage");
+			}
+			result->partition_tables.push_back(&tbl);
+			result->partition_label_values.push_back(MakePartitionStaticLabelValue(pm.static_labels, vertex));
+		}
+		const string label_col_name = vertex ? "__gql_label" : "__gql_type";
+		const LogicalType label_col_type = vertex ? LogicalType::LIST(LogicalType::VARCHAR) : LogicalType::VARCHAR;
+		// Discover unified column schema across all partitions.
+		unordered_map<string, LogicalType> col_types;
+		vector<string> col_names;
+		auto register_col = [&](const string &name, const LogicalType &type) {
+			auto low = StringUtil::Lower(name);
+			if (col_types.emplace(low, type).second) {
+				col_names.push_back(name);
+			}
+		};
+		register_col(vertex ? "__gql_id" : "__gql_edge_id", LogicalType::UBIGINT);
+		if (!vertex) {
+			register_col("__gql_source_id", LogicalType::UBIGINT);
+			register_col("__gql_target_id", LogicalType::UBIGINT);
+		}
+		register_col(label_col_name, label_col_type);
+		for (auto *tbl : result->partition_tables) {
+			for (const auto &column : tbl->GetColumns().Logical()) {
+				register_col(column.Name().GetIdentifierName(), column.Type());
+			}
+		}
+		const auto &selected_names = projected ? requested_order : col_names;
+		for (const auto &cname : selected_names) {
+			auto it = col_types.find(StringUtil::Lower(cname));
+			if (it == col_types.end()) {
+				throw BinderException("Unknown projected vertex column '%s'", cname);
+			}
+			names.push_back(Identifier(cname));
+			return_types.push_back(it->second);
+			result->output_types.push_back(it->second);
+		}
+		const string id_col_name = vertex ? "__gql_id" : "__gql_edge_id";
+		result->partition_column_ids.resize(result->partition_tables.size());
+		for (idx_t p = 0; p < result->partition_tables.size(); p++) {
+			auto *tbl = result->partition_tables[p];
+			auto &pcols = result->partition_column_ids[p];
+			pcols.reserve(names.size());
+			for (const auto &out_name : names) {
+				const auto &nm = out_name.GetIdentifierName();
+				if (StringUtil::CIEquals(nm, label_col_name)) {
+					pcols.push_back(GQL_FETCH_COL_STATIC_LABEL);
+				} else if (StringUtil::CIEquals(nm, id_col_name)) {
+					pcols.push_back(GQL_FETCH_COL_CANONICAL_ID);
+				} else if (tbl->ColumnExists(Identifier(nm))) {
+					pcols.push_back(tbl->GetColumn(Identifier(nm)).Logical().index);
+				} else {
+					pcols.push_back(GQL_FETCH_COL_ABSENT);
+				}
+			}
+		}
+		return std::move(result);
+	}
+
 	const auto &catalog_name = vertex ? snapshot->vertex_catalog_name : snapshot->edge_catalog_name;
 	const auto &schema_name = vertex ? snapshot->vertex_schema_name : snapshot->edge_schema_name;
 	const auto &table_name = vertex ? snapshot->vertex_table_name : snapshot->edge_table_name;
-	auto has_row_ids = element_kind == "vertex" ? snapshot->HasVertexRowIds() : snapshot->edge_ids_match_rowids;
 	if (table_name.empty() || !has_row_ids) {
 		throw BinderException("GQL element fetch requires a managed graph with a current physical row mapping");
 	}
@@ -2556,28 +4138,15 @@ static unique_ptr<FunctionData> ElementFetchBind(ClientContext &context, TableFu
 	if (!table.IsDuckTable()) {
 		throw BinderException("GQL element fetch requires native DuckDB table storage");
 	}
-	auto result = make_uniq<ElementFetchBindData>(std::move(graph_name), std::move(element_kind), table);
+	auto result = make_uniq<ElementFetchBindData>(std::move(graph_name), std::move(element_kind), &table);
 	result->projected = projected;
-	unordered_set<string> requested;
-	if (projected) {
-		if (input.input_table_types.size() != 1 || input.input_table_types[0].id() != LogicalTypeId::STRUCT) {
-			throw BinderException("Projected vertex fetch requires an ID and column-schema struct");
-		}
-		const auto &fields = StructType::GetChildTypes(input.input_table_types[0]);
-		if (fields.size() != 2 || fields[0].first != "vertex_id" || fields[0].second != LogicalType::UBIGINT ||
-		    fields[1].first != "columns" || fields[1].second.id() != LogicalTypeId::STRUCT) {
-			throw BinderException("Projected vertex fetch requires vertex_id UBIGINT and columns STRUCT");
-		}
-		for (const auto &field : StructType::GetChildTypes(fields[1].second)) {
-			requested.insert(StringUtil::Lower(field.first.GetIdentifierName()));
-		}
-	}
 	for (const auto &column : table.GetColumns().Logical()) {
 		if (projected && requested.erase(StringUtil::Lower(column.Name().GetIdentifierName())) == 0) {
 			continue;
 		}
 		names.push_back(column.Name());
 		return_types.push_back(column.Type());
+		result->output_types.push_back(column.Type());
 		result->column_ids.push_back(column.Logical().index);
 	}
 	if (!requested.empty()) {
@@ -2587,11 +4156,17 @@ static unique_ptr<FunctionData> ElementFetchBind(ClientContext &context, TableFu
 }
 
 struct ElementFetchGlobalState : GlobalTableFunctionState {
-	explicit ElementFetchGlobalState(TableCatalogEntry &table_p) : table(table_p) {
+	explicit ElementFetchGlobalState(TableCatalogEntry *table_p) : table(table_p) {
 	}
 
-	TableCatalogEntry &table;
+	TableCatalogEntry *table = nullptr;
 	vector<StorageIndex> column_ids;
+	//! Partitioned managed fetch state: for each partition, the storage column IDs to fetch
+	//! and the corresponding output column positions.
+	vector<vector<StorageIndex>> partition_storage_ids;
+	vector<vector<idx_t>> partition_out_positions;
+	vector<vector<LogicalType>> partition_fetch_types;
+	vector<idx_t> active_output_indices;
 	shared_ptr<const GqlCsrSnapshot> snapshot;
 	shared_ptr<const GqlCsrDelta> delta;
 };
@@ -2604,12 +4179,40 @@ static unique_ptr<GlobalTableFunctionState> ElementFetchGlobalInit(ClientContext
 	auto lease = GqlGetCsrLease(context, data.graph_name);
 	result->snapshot = lease.snapshot;
 	result->delta = lease.delta;
+	if (data.partitioned) {
+		result->active_output_indices.reserve(input.column_indexes.size());
+		for (const auto &column : input.column_indexes) {
+			if (column.IsVirtualColumn()) {
+				throw NotImplementedException("GQL element fetch does not expose virtual columns");
+			}
+			result->active_output_indices.push_back(column.GetPrimaryIndex());
+		}
+		const auto pcount = data.partition_tables.size();
+		result->partition_storage_ids.resize(pcount);
+		result->partition_out_positions.resize(pcount);
+		result->partition_fetch_types.resize(pcount);
+		for (idx_t p = 0; p < pcount; p++) {
+			auto *tbl = data.partition_tables[p];
+			for (idx_t out_pos = 0; out_pos < result->active_output_indices.size(); out_pos++) {
+				const auto logical_out = result->active_output_indices[out_pos];
+				const auto pcol = data.partition_column_ids[p][logical_out];
+				if (pcol == GQL_FETCH_COL_ABSENT || pcol == GQL_FETCH_COL_STATIC_LABEL ||
+				    pcol == GQL_FETCH_COL_CANONICAL_ID) {
+					continue;
+				}
+				result->partition_storage_ids[p].push_back(tbl->GetStorageIndex(ColumnIndex(pcol)));
+				result->partition_out_positions[p].push_back(out_pos);
+				result->partition_fetch_types[p].push_back(data.output_types[logical_out]);
+			}
+		}
+		return std::move(result);
+	}
 	for (const auto &column : input.column_indexes) {
 		if (column.IsVirtualColumn()) {
 			throw NotImplementedException("GQL element fetch does not expose virtual columns");
 		}
 		auto mapped = ColumnIndex(data.column_ids.at(column.GetPrimaryIndex()), column.GetChildIndexes());
-		result->column_ids.push_back(data.table.GetStorageIndex(mapped));
+		result->column_ids.push_back(data.table->GetStorageIndex(mapped));
 	}
 	return std::move(result);
 }
@@ -2618,9 +4221,27 @@ struct ElementFetchLocalState : LocalTableFunctionState {
 	ElementFetchLocalState() : selection(STANDARD_VECTOR_SIZE) {
 	}
 
+	struct PartitionRequest {
+		uint32_t part_idx;
+		row_t row_id;
+		sel_t input_row;
+		bool operator<(const PartitionRequest &other) const {
+			if (part_idx != other.part_idx) {
+				return part_idx < other.part_idx;
+			}
+			return row_id < other.row_id;
+		}
+	};
+
 	ColumnFetchState fetch_state;
+	vector<ColumnFetchState> part_fetch_states;
+	vector<unique_ptr<DataChunk>> part_fetched_chunks;
+	vector<unique_ptr<DataChunk>> part_single_chunks;
 	vector<pair<row_t, sel_t>> requests;
+	vector<PartitionRequest> part_requests;
 	vector<row_t> row_ids;
+	vector<row_t> unique_row_ids;
+	vector<idx_t> request_to_unique;
 	SelectionVector selection;
 	bool emitted = false;
 };
@@ -2630,8 +4251,8 @@ static unique_ptr<LocalTableFunctionState> ElementFetchLocalInit(ExecutionContex
 	return make_uniq<ElementFetchLocalState>();
 }
 
-// Storage merges consecutive row IDs of one row group, so a sorted batch decodes
-// each segment once. A chunk stays bounded by the vector size of its input.
+// Storage merges consecutive row IDs of one row group, so a sorted, deduplicated
+// batch decodes each segment once. A chunk stays bounded by the vector size of its input.
 static OperatorResultType ElementFetchFunction(ExecutionContext &context, TableFunctionInput &data_p, DataChunk &input,
                                                DataChunk &output) {
 	auto &local = data_p.local_state->Cast<ElementFetchLocalState>();
@@ -2650,6 +4271,228 @@ static OperatorResultType ElementFetchFunction(ExecutionContext &context, TableF
 	const auto &id_validity = FlatVector::Validity(id_vector);
 	const auto &input_validity = FlatVector::Validity(input.data[0]);
 	const bool vertex = bind.element_kind == "vertex";
+
+	if (bind.partitioned) {
+		const auto &snapshot = *global.snapshot;
+		const auto *delta = global.delta.get();
+		local.part_requests.clear();
+		for (idx_t row = 0; row < input.size(); row++) {
+			if (!input_validity.RowIsValid(row) || !id_validity.RowIsValid(row)) {
+				continue;
+			}
+			const auto canonical_id = ids[row];
+			idx_t part_idx = 0;
+			uint64_t local_row_id = 0;
+			bool found = false;
+			if (vertex) {
+				if (delta && delta->IsVertexDeleted(canonical_id)) {
+					continue;
+				}
+				if (delta && !delta->updated_vertex_row_ids.empty()) {
+					auto uit = delta->updated_vertex_row_ids.find(canonical_id);
+					if (uit != delta->updated_vertex_row_ids.end()) {
+						part_idx = uit->second.first;
+						local_row_id = uit->second.second;
+						found = true;
+					}
+				}
+				if (!found && snapshot.vertex_partitions_disjoint &&
+				    snapshot.TryFindVertexPartition(canonical_id, part_idx) &&
+				    snapshot.vertex_partitions[part_idx].ids_match_rowids) {
+					local_row_id = canonical_id - snapshot.vertex_partitions[part_idx].min_id;
+					found = true;
+				}
+				if (!found && !snapshot.noncontiguous_vertex_row_ids.empty()) {
+					auto nit = snapshot.noncontiguous_vertex_row_ids.find(canonical_id);
+					if (nit != snapshot.noncontiguous_vertex_row_ids.end()) {
+						part_idx = nit->second.first;
+						local_row_id = nit->second.second;
+						found = true;
+					}
+				}
+				if (!found && delta) {
+					auto it = delta->ordinal_by_id.find(canonical_id);
+					if (it != delta->ordinal_by_id.end() && it->second >= snapshot.vertex_ids.size()) {
+						const auto delta_idx = it->second - snapshot.vertex_ids.size();
+						if (delta_idx < delta->vertex_partition_indices.size()) {
+							part_idx = delta->vertex_partition_indices[delta_idx];
+							local_row_id = delta->vertex_row_ids[delta_idx];
+							found = true;
+						}
+					}
+				}
+			} else if (canonical_id != 0) {
+				if (delta && delta->IsEdgeDeleted(canonical_id)) {
+					continue;
+				}
+				if (delta && !delta->edge_partition_row_ids.empty()) {
+					auto it = delta->edge_partition_row_ids.find(canonical_id);
+					if (it != delta->edge_partition_row_ids.end()) {
+						part_idx = it->second.first;
+						local_row_id = it->second.second;
+						found = true;
+					}
+				}
+				if (!found && snapshot.edge_partitions_disjoint &&
+				    snapshot.TryFindEdgePartition(canonical_id, part_idx) &&
+				    snapshot.edge_partitions[part_idx].ids_match_rowids) {
+					local_row_id = canonical_id - snapshot.edge_partitions[part_idx].min_id;
+					found = true;
+				}
+				if (!found && !snapshot.noncontiguous_edge_row_ids.empty()) {
+					auto nit = snapshot.noncontiguous_edge_row_ids.find(canonical_id);
+					if (nit != snapshot.noncontiguous_edge_row_ids.end()) {
+						part_idx = nit->second.first;
+						local_row_id = nit->second.second;
+						found = true;
+					}
+				}
+			}
+			if (found && part_idx < bind.partition_tables.size()) {
+				local.part_requests.push_back(
+				    {NumericCast<uint32_t>(part_idx), NumericCast<row_t>(local_row_id), NumericCast<sel_t>(row)});
+			}
+		}
+		if (local.part_requests.empty()) {
+			output.SetChildCardinality(0);
+			return OperatorResultType::NEED_MORE_INPUT;
+		}
+		std::sort(local.part_requests.begin(), local.part_requests.end());
+		idx_t total_out = 0;
+		idx_t pos = 0;
+		while (pos < local.part_requests.size()) {
+			const auto p = local.part_requests[pos].part_idx;
+			idx_t end = pos + 1;
+			while (end < local.part_requests.size() && local.part_requests[end].part_idx == p) {
+				end++;
+			}
+			// Deduplicate consecutive equal row_ids within this partition so each row/segment is fetched once.
+			local.unique_row_ids.clear();
+			local.request_to_unique.clear();
+			for (idx_t i = pos; i < end; i++) {
+				if (local.unique_row_ids.empty() || local.unique_row_ids.back() != local.part_requests[i].row_id) {
+					local.unique_row_ids.push_back(local.part_requests[i].row_id);
+				}
+				local.request_to_unique.push_back(local.unique_row_ids.size() - 1);
+			}
+			auto &tbl = bind.partition_tables[p]->Cast<DuckTableEntry>();
+			auto &storage = tbl.GetStorage();
+			auto &transaction = DuckTransaction::Get(context.client, tbl.catalog);
+			const auto &p_storage_ids = global.partition_storage_ids[p];
+			const auto &p_out_pos = global.partition_out_positions[p];
+			const auto &p_types = global.partition_fetch_types[p];
+			const auto group_count = end - pos;
+
+			if (!p_storage_ids.empty()) {
+				if (local.part_fetch_states.size() < bind.partition_tables.size()) {
+					const auto pcount = bind.partition_tables.size();
+					local.part_fetch_states.resize(pcount);
+					local.part_fetched_chunks.resize(pcount);
+					local.part_single_chunks.resize(pcount);
+				}
+				if (!local.part_fetched_chunks[p]) {
+					local.part_fetched_chunks[p] = make_uniq<DataChunk>();
+					local.part_fetched_chunks[p]->Initialize(Allocator::Get(context.client), p_types);
+				} else {
+					local.part_fetched_chunks[p]->Reset();
+				}
+				auto &fetched = *local.part_fetched_chunks[p];
+				Vector rids(LogicalType::ROW_TYPE, data_ptr_cast(local.unique_row_ids.data()),
+				            local.unique_row_ids.size());
+				auto &part_fetch_state = local.part_fetch_states[p];
+				storage.Fetch(transaction, fetched, p_storage_ids, rids, local.unique_row_ids.size(), part_fetch_state);
+				if (fetched.size() == local.unique_row_ids.size()) {
+					SelectionVector scatter_sel(group_count);
+					for (idx_t i = 0; i < group_count; i++) {
+						scatter_sel.set_index(i, NumericCast<sel_t>(local.request_to_unique[i]));
+						local.selection.set_index(total_out + i, local.part_requests[pos + i].input_row);
+					}
+					for (idx_t c = 0; c < p_out_pos.size(); c++) {
+						VectorOperations::Copy(fetched.data[c], output.data[p_out_pos[c]], scatter_sel, group_count, 0,
+						                       total_out);
+					}
+					for (idx_t out_c = 0; out_c < global.active_output_indices.size(); out_c++) {
+						const auto logical_out = global.active_output_indices[out_c];
+						const auto pcol = bind.partition_column_ids[p][logical_out];
+						if (pcol == GQL_FETCH_COL_ABSENT) {
+							for (idx_t i = 0; i < group_count; i++) {
+								FlatVector::SetNull(output.data[out_c], total_out + i, true);
+							}
+						} else if (pcol == GQL_FETCH_COL_STATIC_LABEL) {
+							for (idx_t i = 0; i < group_count; i++) {
+								output.data[out_c].SetValue(total_out + i, bind.partition_label_values[p]);
+							}
+						} else if (pcol == GQL_FETCH_COL_CANONICAL_ID) {
+							auto *out_ids = FlatVector::GetDataMutable<uint64_t>(output.data[out_c]);
+							for (idx_t i = 0; i < group_count; i++) {
+								out_ids[total_out + i] = ids[local.part_requests[pos + i].input_row];
+							}
+						}
+					}
+					total_out += group_count;
+				} else {
+					// Recover row-to-seed alignment if any row was invisible to this transaction.
+					if (!local.part_single_chunks[p]) {
+						local.part_single_chunks[p] = make_uniq<DataChunk>();
+						local.part_single_chunks[p]->Initialize(Allocator::Get(context.client), p_types);
+					}
+					auto &single = *local.part_single_chunks[p];
+					for (idx_t i = 0; i < group_count; i++) {
+						single.Reset();
+						Vector single_rid(LogicalType::ROW_TYPE, data_ptr_cast(&local.part_requests[pos + i].row_id), 1);
+						storage.Fetch(transaction, single, p_storage_ids, single_rid, 1, part_fetch_state);
+						if (single.size() == 0) {
+							continue;
+						}
+						for (idx_t c = 0; c < p_out_pos.size(); c++) {
+							VectorOperations::Copy(single.data[c], output.data[p_out_pos[c]], 1, 0, total_out);
+						}
+						for (idx_t out_c = 0; out_c < global.active_output_indices.size(); out_c++) {
+							const auto logical_out = global.active_output_indices[out_c];
+							const auto pcol = bind.partition_column_ids[p][logical_out];
+							if (pcol == GQL_FETCH_COL_ABSENT) {
+								FlatVector::SetNull(output.data[out_c], total_out, true);
+							} else if (pcol == GQL_FETCH_COL_STATIC_LABEL) {
+								output.data[out_c].SetValue(total_out, bind.partition_label_values[p]);
+							} else if (pcol == GQL_FETCH_COL_CANONICAL_ID) {
+								FlatVector::GetDataMutable<uint64_t>(output.data[out_c])[total_out] =
+								    ids[local.part_requests[pos + i].input_row];
+							}
+						}
+						local.selection.set_index(total_out, local.part_requests[pos + i].input_row);
+						total_out++;
+					}
+				}
+			} else {
+				for (idx_t i = 0; i < group_count; i++) {
+					for (idx_t out_c = 0; out_c < global.active_output_indices.size(); out_c++) {
+						const auto logical_out = global.active_output_indices[out_c];
+						const auto pcol = bind.partition_column_ids[p][logical_out];
+						if (pcol == GQL_FETCH_COL_STATIC_LABEL) {
+							output.data[out_c].SetValue(total_out, bind.partition_label_values[p]);
+						} else if (pcol == GQL_FETCH_COL_CANONICAL_ID) {
+							FlatVector::GetDataMutable<uint64_t>(output.data[out_c])[total_out] =
+							    ids[local.part_requests[pos + i].input_row];
+						} else {
+							FlatVector::SetNull(output.data[out_c], total_out, true);
+						}
+					}
+					local.selection.set_index(total_out, local.part_requests[pos + i].input_row);
+					total_out++;
+				}
+			}
+			pos = end;
+		}
+		output.SetChildCardinality(total_out);
+		if (total_out == 0) {
+			return OperatorResultType::NEED_MORE_INPUT;
+		}
+		EmitBatchedPassthrough(bind, input, output, local.selection, total_out);
+		output.SetChildCardinality(total_out);
+		local.emitted = true;
+		return OperatorResultType::HAVE_MORE_OUTPUT;
+	}
+
 	local.requests.clear();
 	for (idx_t row = 0; row < input.size(); row++) {
 		if (!input_validity.RowIsValid(row) || !id_validity.RowIsValid(row)) {
@@ -2672,19 +4515,51 @@ static OperatorResultType ElementFetchFunction(ExecutionContext &context, TableF
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
 	std::sort(local.requests.begin(), local.requests.end());
-	local.row_ids.resize(local.requests.size());
+	local.unique_row_ids.clear();
+	local.request_to_unique.clear();
 	for (idx_t index = 0; index < local.requests.size(); index++) {
-		local.row_ids[index] = local.requests[index].first;
+		if (local.unique_row_ids.empty() || local.unique_row_ids.back() != local.requests[index].first) {
+			local.unique_row_ids.push_back(local.requests[index].first);
+		}
+		local.request_to_unique.push_back(local.unique_row_ids.size() - 1);
 		local.selection.set_index(index, local.requests[index].second);
 	}
 
-	auto &table = global.table.Cast<DuckTableEntry>();
+	auto &table = global.table->Cast<DuckTableEntry>();
 	auto &storage = table.GetStorage();
 	auto &transaction = DuckTransaction::Get(context.client, table.catalog);
-	Vector row_ids(LogicalType::ROW_TYPE, data_ptr_cast(local.row_ids.data()), local.row_ids.size());
-	storage.Fetch(transaction, output, global.column_ids, row_ids, local.row_ids.size(), local.fetch_state);
-	auto count = output.size();
-	if (count != local.row_ids.size() && !bind.passthrough_input.empty()) {
+	idx_t count = 0;
+	if (local.unique_row_ids.size() == local.requests.size()) {
+		Vector row_ids(LogicalType::ROW_TYPE, data_ptr_cast(local.unique_row_ids.data()), local.unique_row_ids.size());
+		storage.Fetch(transaction, output, global.column_ids, row_ids, local.unique_row_ids.size(), local.fetch_state);
+		count = output.size();
+	} else {
+		// Deduplicated fetch: decode each unique row_id once, then scatter to duplicate input rows.
+		vector<LogicalType> fetched_types;
+		fetched_types.reserve(global.column_ids.size());
+		for (idx_t column = 0; column < global.column_ids.size(); column++) {
+			fetched_types.push_back(output.data[column].GetType());
+		}
+		DataChunk unique_out;
+		unique_out.Initialize(Allocator::Get(context.client), fetched_types);
+		Vector row_ids(LogicalType::ROW_TYPE, data_ptr_cast(local.unique_row_ids.data()), local.unique_row_ids.size());
+		storage.Fetch(transaction, unique_out, global.column_ids, row_ids, local.unique_row_ids.size(),
+		              local.fetch_state);
+		if (unique_out.size() == local.unique_row_ids.size()) {
+			SelectionVector scatter_sel(local.requests.size());
+			for (idx_t index = 0; index < local.requests.size(); index++) {
+				scatter_sel.set_index(index, NumericCast<sel_t>(local.request_to_unique[index]));
+			}
+			for (idx_t column = 0; column < fetched_types.size(); column++) {
+				VectorOperations::Copy(unique_out.data[column], output.data[column], scatter_sel, local.requests.size(),
+				                       0, 0);
+			}
+			count = local.requests.size();
+		} else {
+			count = 0;
+		}
+	}
+	if (count != local.requests.size() && !bind.passthrough_input.empty()) {
 		// Fetch packs its result when a row is invisible to this transaction, which
 		// loses the row-to-seed alignment. Recover it by fetching rows individually.
 		vector<LogicalType> fetched_types;
@@ -2694,9 +4569,9 @@ static OperatorResultType ElementFetchFunction(ExecutionContext &context, TableF
 		DataChunk single;
 		single.Initialize(Allocator::Get(context.client), fetched_types);
 		count = 0;
-		for (idx_t index = 0; index < local.row_ids.size(); index++) {
+		for (idx_t index = 0; index < local.requests.size(); index++) {
 			single.Reset();
-			Vector single_row_id(LogicalType::ROW_TYPE, data_ptr_cast(&local.row_ids[index]), 1);
+			Vector single_row_id(LogicalType::ROW_TYPE, data_ptr_cast(&local.requests[index].first), 1);
 			storage.Fetch(transaction, single, global.column_ids, single_row_id, 1, local.fetch_state);
 			if (single.size() == 0) {
 				continue;
@@ -2734,7 +4609,50 @@ struct CsrShortestLocalState : LocalTableFunctionState {
 	optional_idx targeted_start;
 	optional_idx distances_start;
 	unordered_map<idx_t, uint32_t> distances;
+	//! Reusable L1-cache-friendly generation arrays for homogeneous typed CSR slices.
+	vector<uint32_t> typed_settled_gen;
+	vector<uint32_t> typed_level_gen;
+	vector<uint32_t> typed_bwd_gen;
+	uint32_t typed_gen = 0;
+	vector<uint32_t> typed_fwd_frontier;
+	vector<uint32_t> typed_bwd_frontier;
+	vector<uint32_t> typed_next;
 };
+
+static const GqlTypedCsrSlice *TryGetHomogeneousTypedSlice(const GqlCsrSnapshot &snapshot, const GqlCsrDelta *delta,
+                                                           uint32_t label_id) {
+	if (!snapshot.partitioned_managed || !snapshot.vertex_partitions_disjoint || snapshot.typed_csr_slices.empty()) {
+		return nullptr;
+	}
+	if (delta && (delta->HasDeletedVertices() || delta->HasDeletedEdges() || !delta->outgoing.empty() ||
+	              !delta->incoming.empty())) {
+		return nullptr;
+	}
+	auto slice_it = snapshot.typed_csr_by_edge_label.find(label_id);
+	if (slice_it == snapshot.typed_csr_by_edge_label.end() || slice_it->second.size() != 1) {
+		return nullptr;
+	}
+	idx_t non_empty_parts = 0;
+	for (const auto &ep : snapshot.edge_partitions) {
+		if (ep.row_count == 0) {
+			continue;
+		}
+		for (const auto lid : ep.static_label_ids) {
+			if (lid == label_id) {
+				non_empty_parts++;
+				break;
+			}
+		}
+	}
+	if (non_empty_parts != 1) {
+		return nullptr;
+	}
+	const auto &slice = snapshot.typed_csr_slices[slice_it->second[0]];
+	if (slice.src_vpart_idx != slice.dst_vpart_idx || slice.out_offsets.empty() || slice.src_count == 0) {
+		return nullptr;
+	}
+	return &slice;
+}
 
 static unique_ptr<FunctionData> CsrShortestBind(ClientContext &, TableFunctionBindInput &,
                                                 vector<LogicalType> &return_types, vector<Identifier> &names) {
@@ -2854,6 +4772,138 @@ static void SearchCsrShortest(ExecutionContext &context, DataChunk &input, CsrEx
 		has_target = false;
 	}
 	state.targeted_start = start;
+	if (const auto *slice = TryGetHomogeneousTypedSlice(snapshot, delta, label->second)) {
+		const auto base_ord = slice->src_base_ordinal;
+		const auto n = NumericCast<idx_t>(slice->src_count);
+		if (start < base_ord || start >= base_ord + n) {
+			return;
+		}
+		if (has_target && (target < base_ord || target >= base_ord + n)) {
+			return;
+		}
+		const auto &fwd_offsets = state.outgoing ? slice->out_offsets : slice->in_offsets;
+		const auto &fwd_nbrs = state.outgoing ? slice->out_neighbors : slice->in_neighbors;
+		const auto &rev_offsets = state.outgoing ? slice->in_offsets : slice->out_offsets;
+		const auto &rev_nbrs = state.outgoing ? slice->in_neighbors : slice->out_neighbors;
+		if (!fwd_offsets.empty()) {
+			const auto start_l = NumericCast<uint32_t>(start - base_ord);
+			const auto target_l = has_target ? NumericCast<uint32_t>(target - base_ord) : uint32_t(0);
+			if (state.typed_settled_gen.size() < n) {
+				state.typed_settled_gen.assign(n, 0);
+				state.typed_level_gen.assign(n, 0);
+				state.typed_bwd_gen.assign(n, 0);
+				state.typed_gen = 0;
+			}
+			// Bidirectional BFS when searching for a single distinct target with minimum == 1.
+			if (has_target && minimum == 1 && start != target && !rev_offsets.empty()) {
+				if (state.typed_gen >= std::numeric_limits<uint32_t>::max() - 4) {
+					std::fill(state.typed_settled_gen.begin(), state.typed_settled_gen.end(), 0);
+					std::fill(state.typed_bwd_gen.begin(), state.typed_bwd_gen.end(), 0);
+					state.typed_gen = 0;
+				}
+				const auto gen = ++state.typed_gen;
+				state.typed_settled_gen[start_l] = gen;
+				state.typed_bwd_gen[target_l] = gen;
+				state.typed_fwd_frontier.clear();
+				state.typed_bwd_frontier.clear();
+				state.typed_fwd_frontier.push_back(start_l);
+				state.typed_bwd_frontier.push_back(target_l);
+				uint64_t depth_f = 0;
+				uint64_t depth_b = 0;
+				while (!state.typed_fwd_frontier.empty() && !state.typed_bwd_frontier.empty() &&
+				       (unbounded || depth_f + depth_b < maximum)) {
+					context.client.InterruptCheck();
+					state.typed_next.clear();
+					if (state.typed_fwd_frontier.size() <= state.typed_bwd_frontier.size()) {
+						depth_f++;
+						for (const auto v : state.typed_fwd_frontier) {
+							for (auto pos = fwd_offsets[v]; pos < fwd_offsets[v + 1]; pos++) {
+								const auto nb = fwd_nbrs[pos];
+								if (state.typed_bwd_gen[nb] == gen) {
+									state.reached.emplace_back(target, NumericCast<uint32_t>(depth_f + depth_b));
+									return;
+								}
+								if (state.typed_settled_gen[nb] != gen) {
+									state.typed_settled_gen[nb] = gen;
+									state.typed_next.push_back(nb);
+								}
+							}
+						}
+						state.typed_fwd_frontier.swap(state.typed_next);
+					} else {
+						depth_b++;
+						for (const auto v : state.typed_bwd_frontier) {
+							for (auto pos = rev_offsets[v]; pos < rev_offsets[v + 1]; pos++) {
+								const auto nb = rev_nbrs[pos];
+								if (state.typed_settled_gen[nb] == gen) {
+									state.reached.emplace_back(target, NumericCast<uint32_t>(depth_f + depth_b));
+									return;
+								}
+								if (state.typed_bwd_gen[nb] != gen) {
+									state.typed_bwd_gen[nb] = gen;
+									state.typed_next.push_back(nb);
+								}
+							}
+						}
+						state.typed_bwd_frontier.swap(state.typed_next);
+					}
+				}
+				return;
+			}
+			// Flat-array unidirectional BFS for bounded/multi-target searches.
+			if (state.typed_gen >= std::numeric_limits<uint32_t>::max() - 64) {
+				std::fill(state.typed_settled_gen.begin(), state.typed_settled_gen.end(), 0);
+				std::fill(state.typed_level_gen.begin(), state.typed_level_gen.end(), 0);
+				state.typed_gen = 0;
+			}
+			const auto settled_gen = ++state.typed_gen;
+			state.typed_fwd_frontier.clear();
+			state.typed_fwd_frontier.push_back(start_l);
+			for (uint64_t depth = 1; !state.typed_fwd_frontier.empty() && (unbounded || depth <= maximum); depth++) {
+				context.client.InterruptCheck();
+				state.typed_next.clear();
+				const auto lvl_gen = ++state.typed_gen;
+				bool found = false;
+				for (const auto v : state.typed_fwd_frontier) {
+					for (auto pos = fwd_offsets[v]; pos < fwd_offsets[v + 1]; pos++) {
+						const auto nb = fwd_nbrs[pos];
+						if (state.typed_settled_gen[nb] == settled_gen || state.typed_level_gen[nb] == lvl_gen) {
+							continue;
+						}
+						state.typed_level_gen[nb] = lvl_gen;
+						state.typed_next.push_back(nb);
+						if (depth >= minimum && (!has_target || nb == target_l)) {
+							state.reached.emplace_back(base_ord + nb, NumericCast<uint32_t>(depth));
+							if (has_target) {
+								found = true;
+								break;
+							}
+						}
+					}
+					if (found) {
+						return;
+					}
+				}
+				if (depth >= minimum) {
+					for (const auto nb : state.typed_next) {
+						state.typed_settled_gen[nb] = settled_gen;
+					}
+				}
+				state.typed_fwd_frontier.swap(state.typed_next);
+			}
+			if (wanted_target && !has_target) {
+				state.distances.clear();
+				state.distances.insert(state.reached.begin(), state.reached.end());
+				state.distances_start = start;
+				state.reached.clear();
+				auto entry = state.distances.find(target);
+				if (entry != state.distances.end()) {
+					state.reached.emplace_back(target, entry->second);
+				}
+			}
+			return;
+		}
+	}
 	const auto vertex_count = snapshot.vertex_ids.size() + (delta ? delta->vertex_ids.size() : 0);
 	CsrVisitedSet settled(vertex_count);
 	CsrVisitedSet level(vertex_count);
@@ -2937,19 +4987,29 @@ struct CsrAllShortestBindData : TableFunctionData {
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto result = make_uniq<CsrAllShortestBindData>(table);
+		result->has_value = has_value;
 		result->value_column = value_column;
 		result->value_type = value_type;
+		result->partitioned = partitioned;
+		result->partition_tables = partition_tables;
+		result->partition_value_columns = partition_value_columns;
 		return std::move(result);
 	}
 
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<CsrAllShortestBindData>();
-		return table == other.table && value_column == other.value_column;
+		return table == other.table && has_value == other.has_value && value_column == other.value_column &&
+		       partitioned == other.partitioned && partition_tables == other.partition_tables &&
+		       partition_value_columns == other.partition_value_columns;
 	}
 
 	TableCatalogEntry *table;
+	bool has_value = false;
 	optional_idx value_column;
 	LogicalType value_type;
+	bool partitioned = false;
+	vector<TableCatalogEntry *> partition_tables;
+	vector<optional_idx> partition_value_columns;
 };
 
 struct CsrAllShortestStep {
@@ -2997,13 +5057,43 @@ static unique_ptr<FunctionData> CsrAllShortestBind(ClientContext &context, Table
 	    !StringUtil::CIEquals(binding.vertex.ownership, "MANAGED")) {
 		throw NotImplementedException("GQL path node values require a managed graph");
 	}
+	const auto column_name = StructType::GetChildTypes(fields[9].second)[0].first;
+	if (binding.vertex.IsPartitionedManaged()) {
+		auto result = make_uniq<CsrAllShortestBindData>(nullptr);
+		result->partitioned = true;
+		result->has_value = true;
+		bool found_col = false;
+		for (const auto &vp : binding.vertex.managed_partitions) {
+			auto &vp_catalog = Catalog::GetCatalog(context, Identifier(vp.catalog_name));
+			auto vp_entry = vp_catalog.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(vp.schema_name),
+			                                    Identifier(vp.table_name), OnEntryNotFound::THROW_EXCEPTION);
+			auto &vp_table = vp_entry->Cast<TableCatalogEntry>();
+			result->partition_tables.push_back(&vp_table);
+			if (vp_table.ColumnExists(Identifier(column_name))) {
+				auto &col = vp_table.GetColumn(Identifier(column_name));
+				result->partition_value_columns.push_back(col.Logical().index);
+				if (!found_col) {
+					result->value_type = col.Type();
+					found_col = true;
+				}
+			} else {
+				result->partition_value_columns.emplace_back();
+			}
+		}
+		if (!found_col) {
+			throw BinderException("Unknown GQL path node property '%s'", column_name);
+		}
+		names.emplace_back("__gql_node_values");
+		return_types.push_back(LogicalType::LIST(result->value_type));
+		return std::move(result);
+	}
 	auto &catalog = Catalog::GetCatalog(context, Identifier(binding.vertex.catalog_name));
 	auto entry = catalog.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(binding.vertex.schema_name),
 	                              Identifier(binding.vertex.table_name), OnEntryNotFound::THROW_EXCEPTION);
 	auto &table = entry->Cast<TableCatalogEntry>();
 	auto result = make_uniq<CsrAllShortestBindData>(&table);
-	const auto column_name = StructType::GetChildTypes(fields[9].second)[0].first;
 	auto &column = table.GetColumn(column_name);
+	result->has_value = true;
 	result->value_column = column.Logical().index;
 	result->value_type = column.Type();
 	names.emplace_back("__gql_node_values");
@@ -3049,106 +5139,283 @@ static void SearchCsrAllShortest(ExecutionContext &context, DataChunk &input, co
 	    !CsrTryGetOrdinal(snapshot, delta, fields[2].GetValue<uint64_t>(), target)) {
 		return;
 	}
-	// The start is not settled, so that it can be its own target through a cycle.
-	unordered_map<idx_t, vector<CsrAllShortestStep>> predecessors;
-	vector<idx_t> frontier {start};
-	uint64_t depth = 0;
-	bool found = false;
-	while (!found && !frontier.empty() && (unbounded || depth < maximum)) {
-		context.client.InterruptCheck();
-		depth++;
-		unordered_map<idx_t, vector<CsrAllShortestStep>> level;
-		for (const auto vertex : frontier) {
-			CsrForEachEdge(snapshot, delta, vertex, outgoing, label->second, [&](idx_t neighbor, uint64_t edge_id) {
-				if (predecessors.count(neighbor) == 0) {
-					level[neighbor].push_back({vertex, neighbor, edge_id});
-				}
-			});
-		}
-		frontier.clear();
-		for (auto &entry : level) {
-			found = found || entry.first == target;
-			frontier.push_back(entry.first);
-			predecessors.emplace(entry.first, std::move(entry.second));
-		}
-	}
-	if (!found) {
-		return;
-	}
-	state.length = depth;
-	// Walks back from the target. A start reached again above level zero has no paths
-	// through it, because anything it could reach was settled at level one.
-	vector<CsrAllShortestStep> path(depth);
+	// Fast flat-array typed-slice BFS for homogeneous partitions when start != target.
 	vector<vector<idx_t>> node_paths;
-	idx_t path_index = 0;
-	std::function<void(idx_t, uint64_t)> walk = [&](idx_t vertex, uint64_t level) {
-		if ((path_index & 1023) == 0) {
-			context.client.InterruptCheck();
+	const auto *typed_slice = start != target ? TryGetHomogeneousTypedSlice(snapshot, delta, label->second) : nullptr;
+	const bool use_typed_all =
+	    typed_slice != nullptr && !typed_slice->in_offsets.empty() &&
+	    (!per_step || !(outgoing ? typed_slice->in_edge_ids.empty() : typed_slice->out_edge_ids.empty()));
+	if (use_typed_all) {
+		const auto base_ord = typed_slice->src_base_ordinal;
+		const auto n = NumericCast<idx_t>(typed_slice->src_count);
+		if (start < base_ord || start >= base_ord + n || target < base_ord || target >= base_ord + n) {
+			return;
 		}
-		if (level == 0) {
-			if (vertex != start) {
+		const auto start_l = NumericCast<uint32_t>(start - base_ord);
+		const auto target_l = NumericCast<uint32_t>(target - base_ord);
+		const auto &fwd_offsets = outgoing ? typed_slice->out_offsets : typed_slice->in_offsets;
+		const auto &fwd_nbrs = outgoing ? typed_slice->out_neighbors : typed_slice->in_neighbors;
+		const auto &rev_offsets = outgoing ? typed_slice->in_offsets : typed_slice->out_offsets;
+		const auto &rev_nbrs = outgoing ? typed_slice->in_neighbors : typed_slice->out_neighbors;
+		const auto &rev_eids = outgoing ? typed_slice->in_edge_ids : typed_slice->out_edge_ids;
+		const bool has_eids = !rev_eids.empty();
+
+		vector<int32_t> dist(n, -1);
+		dist[start_l] = 0;
+		vector<uint32_t> frontier {start_l};
+		vector<uint32_t> next;
+		uint64_t depth = 0;
+		bool found = false;
+		while (!found && !frontier.empty() && (unbounded || depth < maximum)) {
+			context.client.InterruptCheck();
+			depth++;
+			const auto next_d = NumericCast<int32_t>(depth);
+			next.clear();
+			for (const auto v : frontier) {
+				for (auto pos = fwd_offsets[v]; pos < fwd_offsets[v + 1]; pos++) {
+					const auto nb = fwd_nbrs[pos];
+					if (dist[nb] == -1) {
+						dist[nb] = next_d;
+						if (nb == target_l) {
+							found = true;
+						}
+						next.push_back(nb);
+					}
+				}
+			}
+			frontier.swap(next);
+		}
+		if (!found) {
+			return;
+		}
+		state.length = depth;
+		vector<CsrAllShortestStep> path(depth);
+		idx_t path_index = 0;
+		std::function<void(uint32_t, uint64_t)> walk_typed = [&](uint32_t v_l, uint64_t level) {
+			if ((path_index & 1023) == 0) {
+				context.client.InterruptCheck();
+			}
+			if (level == 0) {
+				if (v_l != start_l) {
+					return;
+				}
+				vector<idx_t> nodes {start};
+				for (const auto &step : path) {
+					nodes.push_back(step.neighbor);
+				}
+				if (!from_left) {
+					std::reverse(nodes.begin(), nodes.end());
+				}
+				if (bind.has_value) {
+					node_paths.push_back(std::move(nodes));
+				}
+				if (!per_step) {
+					state.rows.push_back(
+					    {0, CsrVertexId(snapshot, delta, start), CsrVertexId(snapshot, delta, target), path_index});
+				} else {
+					for (const auto &step : path) {
+						const auto from = CsrVertexId(snapshot, delta, step.vertex);
+						const auto to = CsrVertexId(snapshot, delta, step.neighbor);
+						state.rows.push_back({step.edge_id, outgoing ? from : to, outgoing ? to : from, path_index});
+					}
+				}
+				path_index++;
 				return;
 			}
-			vector<idx_t> nodes {start};
-			for (const auto &step : path) {
-				nodes.push_back(step.neighbor);
-			}
-			if (!from_left) {
-				std::reverse(nodes.begin(), nodes.end());
-			}
-			if (bind.value_column.IsValid()) {
-				node_paths.push_back(std::move(nodes));
-			}
-			if (!per_step) {
-				state.rows.push_back(
-				    {0, CsrVertexId(snapshot, delta, start), CsrVertexId(snapshot, delta, target), path_index});
-			} else {
-				for (const auto &step : path) {
-					const auto from = CsrVertexId(snapshot, delta, step.vertex);
-					const auto to = CsrVertexId(snapshot, delta, step.neighbor);
-					state.rows.push_back({step.edge_id, outgoing ? from : to, outgoing ? to : from, path_index});
+			const auto want_d = NumericCast<int32_t>(level - 1);
+			for (auto pos = rev_offsets[v_l]; pos < rev_offsets[v_l + 1]; pos++) {
+				const auto prev_l = rev_nbrs[pos];
+				if (dist[prev_l] == want_d) {
+					path[level - 1] = {base_ord + prev_l, base_ord + v_l, has_eids ? rev_eids[pos] : uint64_t(0)};
+					walk_typed(prev_l, level - 1);
 				}
 			}
-			path_index++;
+		};
+		walk_typed(target_l, depth);
+	} else {
+		// The start is not settled, so that it can be its own target through a cycle.
+		unordered_map<idx_t, vector<CsrAllShortestStep>> predecessors;
+		vector<idx_t> frontier {start};
+		uint64_t depth = 0;
+		bool found = false;
+		while (!found && !frontier.empty() && (unbounded || depth < maximum)) {
+			context.client.InterruptCheck();
+			depth++;
+			unordered_map<idx_t, vector<CsrAllShortestStep>> level;
+			for (const auto vertex : frontier) {
+				CsrForEachEdge(snapshot, delta, vertex, outgoing, label->second, [&](idx_t neighbor, uint64_t edge_id) {
+					if (predecessors.count(neighbor) == 0) {
+						level[neighbor].push_back({vertex, neighbor, edge_id});
+					}
+				});
+			}
+			frontier.clear();
+			for (auto &entry : level) {
+				found = found || entry.first == target;
+				frontier.push_back(entry.first);
+				predecessors.emplace(entry.first, std::move(entry.second));
+			}
+		}
+		if (!found) {
 			return;
 		}
-		auto entry = predecessors.find(vertex);
-		if (entry == predecessors.end()) {
-			return;
-		}
-		for (const auto &step : entry->second) {
-			path[level - 1] = step;
-			walk(step.vertex, level - 1);
-		}
-	};
-	walk(target, depth);
-	if (!bind.value_column.IsValid()) {
+		state.length = depth;
+		// Walks back from the target. A start reached again above level zero has no paths
+		// through it, because anything it could reach was settled at level one.
+		vector<CsrAllShortestStep> path(depth);
+		idx_t path_index = 0;
+		std::function<void(idx_t, uint64_t)> walk = [&](idx_t vertex, uint64_t level) {
+			if ((path_index & 1023) == 0) {
+				context.client.InterruptCheck();
+			}
+			if (level == 0) {
+				if (vertex != start) {
+					return;
+				}
+				vector<idx_t> nodes {start};
+				for (const auto &step : path) {
+					nodes.push_back(step.neighbor);
+				}
+				if (!from_left) {
+					std::reverse(nodes.begin(), nodes.end());
+				}
+				if (bind.has_value) {
+					node_paths.push_back(std::move(nodes));
+				}
+				if (!per_step) {
+					state.rows.push_back(
+					    {0, CsrVertexId(snapshot, delta, start), CsrVertexId(snapshot, delta, target), path_index});
+				} else {
+					for (const auto &step : path) {
+						const auto from = CsrVertexId(snapshot, delta, step.vertex);
+						const auto to = CsrVertexId(snapshot, delta, step.neighbor);
+						state.rows.push_back({step.edge_id, outgoing ? from : to, outgoing ? to : from, path_index});
+					}
+				}
+				path_index++;
+				return;
+			}
+			auto entry = predecessors.find(vertex);
+			if (entry == predecessors.end()) {
+				return;
+			}
+			for (const auto &step : entry->second) {
+				path[level - 1] = step;
+				walk(step.vertex, level - 1);
+			}
+		};
+		walk(target, depth);
+	}
+	if (!bind.has_value) {
 		return;
 	}
 	// Each vertex's value is fetched once, however many paths it lies on.
-	vector<pair<row_t, idx_t>> requests;
 	unordered_map<idx_t, Value> value_by_vertex;
-	for (const auto &nodes : node_paths) {
-		for (const auto node : nodes) {
-			if (value_by_vertex.emplace(node, Value(bind.value_type)).second) {
-				const auto row_id = CsrVertexRowId(snapshot, delta, node);
-				requests.emplace_back(NumericCast<row_t>(row_id), node);
+	if (bind.partitioned) {
+		struct PartNodeRequest {
+			idx_t part_idx;
+			row_t row_id;
+			idx_t node;
+			bool operator<(const PartNodeRequest &o) const {
+				return part_idx != o.part_idx ? part_idx < o.part_idx : row_id < o.row_id;
+			}
+		};
+		vector<PartNodeRequest> part_requests;
+		for (const auto &nodes : node_paths) {
+			for (const auto node : nodes) {
+				if (!value_by_vertex.emplace(node, Value(bind.value_type)).second) {
+					continue;
+				}
+				const auto canonical_id = CsrVertexId(snapshot, delta, node);
+				idx_t part_idx = 0;
+				uint64_t local_row_id = 0;
+				bool found = false;
+				if (delta && !delta->updated_vertex_row_ids.empty()) {
+					auto uit = delta->updated_vertex_row_ids.find(canonical_id);
+					if (uit != delta->updated_vertex_row_ids.end()) {
+						part_idx = uit->second.first;
+						local_row_id = uit->second.second;
+						found = true;
+					}
+				}
+				if (!found && snapshot.vertex_partitions_disjoint &&
+				    snapshot.TryFindVertexPartition(canonical_id, part_idx) &&
+				    snapshot.vertex_partitions[part_idx].ids_match_rowids) {
+					local_row_id = canonical_id - snapshot.vertex_partitions[part_idx].min_id;
+					found = true;
+				}
+				if (!found && !snapshot.noncontiguous_vertex_row_ids.empty()) {
+					auto nit = snapshot.noncontiguous_vertex_row_ids.find(canonical_id);
+					if (nit != snapshot.noncontiguous_vertex_row_ids.end()) {
+						part_idx = nit->second.first;
+						local_row_id = nit->second.second;
+						found = true;
+					}
+				}
+				if (!found && delta && node >= snapshot.vertex_ids.size()) {
+					const auto delta_idx = node - snapshot.vertex_ids.size();
+					if (delta_idx < delta->vertex_partition_indices.size()) {
+						part_idx = delta->vertex_partition_indices[delta_idx];
+						local_row_id = delta->vertex_row_ids[delta_idx];
+						found = true;
+					}
+				}
+				if (found && part_idx < bind.partition_tables.size() &&
+				    bind.partition_value_columns[part_idx].IsValid()) {
+					part_requests.push_back({part_idx, NumericCast<row_t>(local_row_id), node});
+				}
 			}
 		}
-	}
-	std::sort(requests.begin(), requests.end());
-	auto &table = bind.table->Cast<DuckTableEntry>();
-	auto &transaction = DuckTransaction::Get(context.client, table.catalog);
-	vector<StorageIndex> column_ids {table.GetStorageIndex(ColumnIndex(bind.value_column.GetIndex()))};
-	DataChunk fetched;
-	fetched.Initialize(Allocator::Get(context.client), {bind.value_type});
-	for (idx_t index = 0; index < requests.size(); index++) {
-		fetched.Reset();
-		auto row_id = requests[index].first;
-		Vector row_ids(LogicalType::ROW_TYPE, data_ptr_cast(&row_id), 1);
-		table.GetStorage().Fetch(transaction, fetched, column_ids, row_ids, 1, state.fetch_state);
-		if (fetched.size() == 1) {
-			value_by_vertex[requests[index].second] = fetched.GetValue(0, 0);
+		std::sort(part_requests.begin(), part_requests.end());
+		DataChunk fetched;
+		fetched.Initialize(Allocator::Get(context.client), {bind.value_type});
+		idx_t pos = 0;
+		while (pos < part_requests.size()) {
+			const auto p = part_requests[pos].part_idx;
+			idx_t end = pos + 1;
+			while (end < part_requests.size() && part_requests[end].part_idx == p) {
+				end++;
+			}
+			auto &tbl = bind.partition_tables[p]->Cast<DuckTableEntry>();
+			auto &transaction = DuckTransaction::Get(context.client, tbl.catalog);
+			vector<StorageIndex> column_ids {
+			    tbl.GetStorageIndex(ColumnIndex(bind.partition_value_columns[p].GetIndex()))};
+			ColumnFetchState part_fetch_state;
+			for (idx_t i = pos; i < end; i++) {
+				fetched.Reset();
+				auto row_id = part_requests[i].row_id;
+				Vector row_ids(LogicalType::ROW_TYPE, data_ptr_cast(&row_id), 1);
+				tbl.GetStorage().Fetch(transaction, fetched, column_ids, row_ids, 1, part_fetch_state);
+				if (fetched.size() == 1) {
+					value_by_vertex[part_requests[i].node] = fetched.GetValue(0, 0);
+				}
+			}
+			pos = end;
+		}
+	} else {
+		vector<pair<row_t, idx_t>> requests;
+		for (const auto &nodes : node_paths) {
+			for (const auto node : nodes) {
+				if (value_by_vertex.emplace(node, Value(bind.value_type)).second) {
+					const auto row_id = CsrVertexRowId(snapshot, delta, node);
+					requests.emplace_back(NumericCast<row_t>(row_id), node);
+				}
+			}
+		}
+		std::sort(requests.begin(), requests.end());
+		auto &table = bind.table->Cast<DuckTableEntry>();
+		auto &transaction = DuckTransaction::Get(context.client, table.catalog);
+		vector<StorageIndex> column_ids {table.GetStorageIndex(ColumnIndex(bind.value_column.GetIndex()))};
+		DataChunk fetched;
+		fetched.Initialize(Allocator::Get(context.client), {bind.value_type});
+		for (idx_t index = 0; index < requests.size(); index++) {
+			fetched.Reset();
+			auto row_id = requests[index].first;
+			Vector row_ids(LogicalType::ROW_TYPE, data_ptr_cast(&row_id), 1);
+			table.GetStorage().Fetch(transaction, fetched, column_ids, row_ids, 1, state.fetch_state);
+			if (fetched.size() == 1) {
+				value_by_vertex[requests[index].second] = fetched.GetValue(0, 0);
+			}
 		}
 	}
 	for (const auto &nodes : node_paths) {
@@ -3185,7 +5452,7 @@ static OperatorResultType CsrAllShortestFunction(ExecutionContext &context, Tabl
 		sources[index] = row.source_id;
 		targets[index] = row.target_id;
 		lengths[index] = state.length;
-		if (bind.value_column.IsValid()) {
+		if (bind.has_value) {
 			output.data[5].SetValue(index, state.values[row.path]);
 		}
 	}
@@ -3201,6 +5468,11 @@ struct VertexLookupBindData : ElementFetchBindData {
 		auto result = make_uniq<VertexLookupBindData>(graph_name, element_kind, table);
 		result->column_ids = column_ids;
 		result->projected = projected;
+		result->partitioned = partitioned;
+		result->partition_tables = partition_tables;
+		result->partition_column_ids = partition_column_ids;
+		result->partition_label_values = partition_label_values;
+		result->output_types = output_types;
 		result->index_column = index_column;
 		return std::move(result);
 	}
@@ -3221,6 +5493,83 @@ static unique_ptr<FunctionData> VertexLookupBind(ClientContext &context, TableFu
 	    !StringUtil::CIEquals(binding.vertex.ownership, "MANAGED")) {
 		throw BinderException("GQL vertex lookup requires a managed graph");
 	}
+	if (input.input_table_types.size() != 1 || input.input_table_types[0].id() != LogicalTypeId::STRUCT) {
+		throw BinderException("GQL vertex lookup requires a value, index, and column-schema struct");
+	}
+	const auto &fields = StructType::GetChildTypes(input.input_table_types[0]);
+	if ((fields.size() != 3 && fields.size() != 4) || fields[0].first != "value" || fields[1].first != "index" ||
+	    fields[1].second.id() != LogicalTypeId::STRUCT || fields[2].first != "columns" ||
+	    fields[2].second.id() != LogicalTypeId::STRUCT) {
+		throw BinderException("GQL vertex lookup requires value, index STRUCT, and columns STRUCT");
+	}
+	string index_column = StructType::GetChildTypes(fields[1].second)[0].first.GetIdentifierName();
+	string label_spec;
+	if (fields.size() == 4 && fields[3].first == "labels" && fields[3].second.id() == LogicalTypeId::STRUCT &&
+	    !StructType::GetChildTypes(fields[3].second).empty()) {
+		label_spec = StructType::GetChildTypes(fields[3].second)[0].first.GetIdentifierName();
+	}
+	vector<string> requested_order;
+	unordered_set<string> requested;
+	for (const auto &field : StructType::GetChildTypes(fields[2].second)) {
+		auto nm = field.first.GetIdentifierName();
+		if (requested.insert(StringUtil::Lower(nm)).second) {
+			requested_order.push_back(std::move(nm));
+		}
+	}
+
+	if (binding.vertex.IsPartitionedManaged()) {
+		auto matched = binding.vertex.MatchingManagedPartitions(label_spec);
+		auto result = make_uniq<VertexLookupBindData>(std::move(graph_name), "vertex", nullptr);
+		result->projected = true;
+		result->partitioned = true;
+		result->index_column = std::move(index_column);
+		unordered_map<string, LogicalType> col_types;
+		col_types.emplace("__gql_id", LogicalType::UBIGINT);
+		col_types.emplace("__gql_label", LogicalType::LIST(LogicalType::VARCHAR));
+		for (const auto *part : matched) {
+			auto &catalog = Catalog::GetCatalog(context, Identifier(part->catalog_name));
+			auto entry = catalog.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(part->schema_name),
+			                              Identifier(part->table_name), OnEntryNotFound::THROW_EXCEPTION);
+			auto &tbl = entry->Cast<TableCatalogEntry>();
+			if (!tbl.IsDuckTable()) {
+				throw BinderException("GQL vertex lookup requires native DuckDB table storage");
+			}
+			for (const auto &column : tbl.GetColumns().Logical()) {
+				col_types.emplace(StringUtil::Lower(column.Name().GetIdentifierName()), column.Type());
+			}
+			if (tbl.ColumnExists(Identifier(result->index_column))) {
+				result->partition_tables.push_back(&tbl);
+				result->partition_label_values.push_back(MakePartitionStaticLabelValue(part->static_labels, true));
+			}
+		}
+		for (const auto &cname : requested_order) {
+			auto it = col_types.find(StringUtil::Lower(cname));
+			if (it == col_types.end()) {
+				throw BinderException("Unknown GQL vertex lookup column '%s'", cname);
+			}
+			names.push_back(Identifier(cname));
+			return_types.push_back(it->second);
+			result->output_types.push_back(it->second);
+		}
+		result->partition_column_ids.resize(result->partition_tables.size());
+		for (idx_t p = 0; p < result->partition_tables.size(); p++) {
+			auto *tbl = result->partition_tables[p];
+			auto &pcols = result->partition_column_ids[p];
+			pcols.reserve(names.size());
+			for (const auto &out_name : names) {
+				const auto &nm = out_name.GetIdentifierName();
+				if (StringUtil::CIEquals(nm, "__gql_label")) {
+					pcols.push_back(GQL_FETCH_COL_STATIC_LABEL);
+				} else if (tbl->ColumnExists(Identifier(nm))) {
+					pcols.push_back(tbl->GetColumn(Identifier(nm)).Logical().index);
+				} else {
+					pcols.push_back(GQL_FETCH_COL_ABSENT);
+				}
+			}
+		}
+		return std::move(result);
+	}
+
 	auto &catalog = Catalog::GetCatalog(context, Identifier(binding.vertex.catalog_name));
 	auto entry = catalog.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(binding.vertex.schema_name),
 	                              Identifier(binding.vertex.table_name), OnEntryNotFound::THROW_EXCEPTION);
@@ -3228,28 +5577,16 @@ static unique_ptr<FunctionData> VertexLookupBind(ClientContext &context, TableFu
 	if (!table.IsDuckTable()) {
 		throw BinderException("GQL vertex lookup requires native DuckDB table storage");
 	}
-	if (input.input_table_types.size() != 1 || input.input_table_types[0].id() != LogicalTypeId::STRUCT) {
-		throw BinderException("GQL vertex lookup requires a value, index, and column-schema struct");
-	}
-	const auto &fields = StructType::GetChildTypes(input.input_table_types[0]);
-	if (fields.size() != 3 || fields[0].first != "value" || fields[1].first != "index" ||
-	    fields[1].second.id() != LogicalTypeId::STRUCT || fields[2].first != "columns" ||
-	    fields[2].second.id() != LogicalTypeId::STRUCT) {
-		throw BinderException("GQL vertex lookup requires value, index STRUCT, and columns STRUCT");
-	}
-	auto result = make_uniq<VertexLookupBindData>(std::move(graph_name), "vertex", table);
+	auto result = make_uniq<VertexLookupBindData>(std::move(graph_name), "vertex", &table);
 	result->projected = true;
-	result->index_column = StructType::GetChildTypes(fields[1].second)[0].first.GetIdentifierName();
-	unordered_set<string> requested;
-	for (const auto &field : StructType::GetChildTypes(fields[2].second)) {
-		requested.insert(StringUtil::Lower(field.first.GetIdentifierName()));
-	}
+	result->index_column = std::move(index_column);
 	for (const auto &column : table.GetColumns().Logical()) {
 		if (requested.erase(StringUtil::Lower(column.Name().GetIdentifierName())) == 0) {
 			continue;
 		}
 		names.push_back(column.Name());
 		return_types.push_back(column.Type());
+		result->output_types.push_back(column.Type());
 		result->column_ids.push_back(column.Logical().index);
 	}
 	if (!requested.empty()) {
@@ -3261,12 +5598,40 @@ static unique_ptr<FunctionData> VertexLookupBind(ClientContext &context, TableFu
 static unique_ptr<GlobalTableFunctionState> VertexLookupGlobalInit(ClientContext &, TableFunctionInitInput &input) {
 	auto &data = input.bind_data->Cast<VertexLookupBindData>();
 	auto result = make_uniq<ElementFetchGlobalState>(data.table);
+	if (data.partitioned) {
+		result->active_output_indices.reserve(input.column_indexes.size());
+		for (const auto &column : input.column_indexes) {
+			if (column.IsVirtualColumn()) {
+				throw NotImplementedException("GQL vertex lookup does not expose virtual columns");
+			}
+			result->active_output_indices.push_back(column.GetPrimaryIndex());
+		}
+		const auto pcount = data.partition_tables.size();
+		result->partition_storage_ids.resize(pcount);
+		result->partition_out_positions.resize(pcount);
+		result->partition_fetch_types.resize(pcount);
+		for (idx_t p = 0; p < pcount; p++) {
+			auto *tbl = data.partition_tables[p];
+			for (idx_t out_pos = 0; out_pos < result->active_output_indices.size(); out_pos++) {
+				const auto logical_out = result->active_output_indices[out_pos];
+				const auto pcol = data.partition_column_ids[p][logical_out];
+				if (pcol == GQL_FETCH_COL_ABSENT || pcol == GQL_FETCH_COL_STATIC_LABEL ||
+				    pcol == GQL_FETCH_COL_CANONICAL_ID) {
+					continue;
+				}
+				result->partition_storage_ids[p].push_back(tbl->GetStorageIndex(ColumnIndex(pcol)));
+				result->partition_out_positions[p].push_back(out_pos);
+				result->partition_fetch_types[p].push_back(data.output_types[logical_out]);
+			}
+		}
+		return std::move(result);
+	}
 	for (const auto &column : input.column_indexes) {
 		if (column.IsVirtualColumn()) {
 			throw NotImplementedException("GQL vertex lookup does not expose virtual columns");
 		}
 		auto mapped = ColumnIndex(data.column_ids.at(column.GetPrimaryIndex()), column.GetChildIndexes());
-		result->column_ids.push_back(data.table.GetStorageIndex(mapped));
+		result->column_ids.push_back(data.table->GetStorageIndex(mapped));
 	}
 	return std::move(result);
 }
@@ -3274,6 +5639,7 @@ static unique_ptr<GlobalTableFunctionState> VertexLookupGlobalInit(ClientContext
 struct VertexLookupLocalState : LocalTableFunctionState {
 	ColumnFetchState fetch_state;
 	vector<row_t> row_ids;
+	vector<pair<uint32_t, row_t>> part_row_ids;
 	idx_t cursor = 0;
 	bool probed = false;
 };
@@ -3289,7 +5655,90 @@ static OperatorResultType VertexLookupFunction(ExecutionContext &context, TableF
 	auto &local = data_p.local_state->Cast<VertexLookupLocalState>();
 	auto &bind = data_p.bind_data->Cast<VertexLookupBindData>();
 	auto &global = data_p.global_state->Cast<ElementFetchGlobalState>();
-	auto &table = global.table.Cast<DuckTableEntry>();
+	if (bind.partitioned) {
+		if (!local.probed) {
+			local.probed = true;
+			local.part_row_ids.clear();
+			local.cursor = 0;
+			input.data[0].Flatten();
+			const auto &values = StructVector::GetEntries(input.data[0])[0];
+			vector<idx_t> matches;
+			for (idx_t p = 0; p < bind.partition_tables.size(); p++) {
+				auto &tbl = bind.partition_tables[p]->Cast<DuckTableEntry>();
+				for (idx_t row = 0; row < input.size(); row++) {
+					auto value = values.GetValue(row);
+					if (value.IsNull()) {
+						continue;
+					}
+					matches.clear();
+					if (!GqlProbePropertyIndex(context.client, tbl, bind.index_column, value,
+					                           NumericLimits<idx_t>::Maximum(), matches)) {
+						throw InvalidInputException(
+						    "GQL property index on '%s' is unavailable; prepare the statement again", bind.index_column);
+					}
+					for (const auto match : matches) {
+						local.part_row_ids.emplace_back(NumericCast<uint32_t>(p), NumericCast<row_t>(match));
+					}
+				}
+			}
+			std::sort(local.part_row_ids.begin(), local.part_row_ids.end());
+			local.part_row_ids.erase(std::unique(local.part_row_ids.begin(), local.part_row_ids.end()),
+			                         local.part_row_ids.end());
+		}
+		while (local.cursor < local.part_row_ids.size()) {
+			const auto p = local.part_row_ids[local.cursor].first;
+			idx_t end = local.cursor + 1;
+			while (end < local.part_row_ids.size() && local.part_row_ids[end].first == p &&
+			       end - local.cursor < STANDARD_VECTOR_SIZE) {
+				end++;
+			}
+			const auto count = end - local.cursor;
+			local.row_ids.resize(count);
+			for (idx_t i = 0; i < count; i++) {
+				local.row_ids[i] = local.part_row_ids[local.cursor + i].second;
+			}
+			local.cursor = end;
+			auto &tbl = bind.partition_tables[p]->Cast<DuckTableEntry>();
+			auto &transaction = DuckTransaction::Get(context.client, tbl.catalog);
+			const auto &p_storage_ids = global.partition_storage_ids[p];
+			const auto &p_out_pos = global.partition_out_positions[p];
+			const auto &p_types = global.partition_fetch_types[p];
+			idx_t emitted = count;
+			if (!p_storage_ids.empty()) {
+				DataChunk fetched;
+				fetched.Initialize(Allocator::Get(context.client), p_types);
+				Vector rids(LogicalType::ROW_TYPE, data_ptr_cast(local.row_ids.data()), count);
+				ColumnFetchState pstate;
+				tbl.GetStorage().Fetch(transaction, fetched, p_storage_ids, rids, count, pstate);
+				emitted = fetched.size();
+				if (emitted == 0) {
+					continue;
+				}
+				for (idx_t c = 0; c < p_out_pos.size(); c++) {
+					VectorOperations::Copy(fetched.data[c], output.data[p_out_pos[c]], emitted, 0, 0);
+				}
+			}
+			for (idx_t out_c = 0; out_c < global.active_output_indices.size(); out_c++) {
+				const auto logical_out = global.active_output_indices[out_c];
+				const auto pcol = bind.partition_column_ids[p][logical_out];
+				if (pcol == GQL_FETCH_COL_ABSENT) {
+					for (idx_t i = 0; i < emitted; i++) {
+						FlatVector::SetNull(output.data[out_c], i, true);
+					}
+				} else if (pcol == GQL_FETCH_COL_STATIC_LABEL) {
+					for (idx_t i = 0; i < emitted; i++) {
+						output.data[out_c].SetValue(i, bind.partition_label_values[p]);
+					}
+				}
+			}
+			output.SetChildCardinality(emitted);
+			return OperatorResultType::HAVE_MORE_OUTPUT;
+		}
+		local.probed = false;
+		output.SetChildCardinality(0);
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
+	auto &table = global.table->Cast<DuckTableEntry>();
 	if (!local.probed) {
 		local.probed = true;
 		local.row_ids.clear();
@@ -3313,6 +5762,7 @@ static OperatorResultType VertexLookupFunction(ExecutionContext &context, TableF
 			}
 		}
 		std::sort(local.row_ids.begin(), local.row_ids.end());
+		local.row_ids.erase(std::unique(local.row_ids.begin(), local.row_ids.end()), local.row_ids.end());
 	}
 	// Each call that emits rows is followed by another, which ends this input when empty.
 	while (local.cursor < local.row_ids.size()) {
@@ -3490,6 +5940,11 @@ static bool NextCsrPath(CsrPathExpandLocalState &state) {
 			continue;
 		}
 		auto edge_id = in_base ? edge_ids[edge_offset] : delta_edge->edge_id;
+		idx_t neighbor = in_base ? neighbors[edge_offset] : delta_edge->neighbor;
+		if (state.delta && (state.delta->IsEdgeDeleted(edge_id) ||
+		                    state.delta->IsVertexDeleted(CsrVertexId(*state.snapshot, state.delta.get(), neighbor)))) {
+			continue;
+		}
 		static constexpr idx_t EDGE_MEMBERSHIP_THRESHOLD = 64;
 		if (!state.indexed_edges && state.edge_ids.size() >= EDGE_MEMBERSHIP_THRESHOLD) {
 			state.active_edge_ids.insert(state.edge_ids.begin(), state.edge_ids.end());
@@ -3504,7 +5959,6 @@ static bool NextCsrPath(CsrPathExpandLocalState &state) {
 				continue;
 			}
 		}
-		idx_t neighbor = in_base ? neighbors[edge_offset] : delta_edge->neighbor;
 		state.edge_ids.push_back(edge_id);
 		auto depth = state.edge_ids.size();
 		auto descend = state.unbounded || depth < state.maximum_repetitions;
@@ -3692,11 +6146,18 @@ static void CsrStatsFunction(ClientContext &context, TableFunctionInput &input, 
 	auto build_count = ReadCsrBuildCount(*storage);
 	const idx_t delta_vertices = delta ? delta->vertex_ids.size() : 0;
 	const idx_t delta_edges = delta ? delta->edge_count : 0;
+	const idx_t deleted_vertices = delta ? delta->deleted_vertex_ids.size() : 0;
+	const idx_t deleted_edges = delta ? delta->deleted_edge_ids.size() : 0;
+	const idx_t live_vertices = snapshot->vertex_ids.size() + delta_vertices >= deleted_vertices
+	                                ? snapshot->vertex_ids.size() + delta_vertices - deleted_vertices
+	                                : 0;
+	const idx_t live_edges =
+	    snapshot->edge_count + delta_edges >= deleted_edges ? snapshot->edge_count + delta_edges - deleted_edges : 0;
 	output.SetChildCardinality(1);
 	output.data[0].SetValue(0, Value(data.graph_name));
 	output.data[1].SetValue(0, Value::UBIGINT(snapshot->graph_version));
-	output.data[2].SetValue(0, Value::UBIGINT(snapshot->vertex_ids.size() + delta_vertices));
-	output.data[3].SetValue(0, Value::UBIGINT(snapshot->edge_count + delta_edges));
+	output.data[2].SetValue(0, Value::UBIGINT(live_vertices));
+	output.data[3].SetValue(0, Value::UBIGINT(live_edges));
 	output.data[4].SetValue(0, Value::UBIGINT(snapshot->memory_bytes));
 	output.data[5].SetValue(0, Value::UBIGINT(build_count));
 	output.data[6].SetValue(0, Value(true));

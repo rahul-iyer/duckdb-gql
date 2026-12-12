@@ -14,8 +14,8 @@ static constexpr double LABEL_CHECK = 1;
 static constexpr double WALKED_EDGE = 0.5;
 static constexpr double EMITTED_ROW = 0.6;
 static constexpr double JOIN_INPUT_ROW = 2.5;
-static constexpr double FETCH_ROW = 128;
-static constexpr double FETCH_BYTE = 4;
+static constexpr double FETCH_ROW = 512;
+static constexpr double FETCH_BYTE = 16;
 //! Binding graph metadata and initializing a correlated table function, even for one row.
 static constexpr double FUNCTION_STARTUP = 8192;
 

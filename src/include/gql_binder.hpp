@@ -4,11 +4,24 @@
 
 namespace duckdb {
 
+struct GqlPartitionVertexSchema {
+	uint64_t table_id = 0;
+	vector<string> static_labels;
+};
+
+struct GqlPartitionEdgeEndpoints {
+	uint64_t source_table_id = 0;
+	uint64_t target_table_id = 0;
+};
+
 //! The edge types of the graph a query reads. In a typed graph each edge label names one edge type, which is
 //! directed or undirected; a graph without a type has only directed edges.
 struct GqlEdgeTypes {
 	//! Whether each edge label's type is undirected, by label.
 	case_insensitive_map_t<bool> undirected;
+	//! Structural partition schema for partitioned managed graphs (empty for unpartitioned/referenced).
+	vector<GqlPartitionVertexSchema> vertex_partitions;
+	case_insensitive_map_t<vector<GqlPartitionEdgeEndpoints>> edge_partition_endpoints;
 };
 
 class GqlBinder {

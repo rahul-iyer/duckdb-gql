@@ -2680,7 +2680,28 @@ static unique_ptr<SelectStatement> AsSelectStatement(unique_ptr<QueryNode> node)
 static GqlEdgeTypes ReadEdgeTypes(ParserOptions &options) {
 	GqlEdgeTypes result;
 	if (options.context) {
-		result.undirected = GqlEdgeTypeDirections(*options.context, GqlGetSelectedGraph(*options.context));
+		auto graph_name = GqlGetSelectedGraph(*options.context);
+		result.undirected = GqlEdgeTypeDirections(*options.context, graph_name);
+		if (!graph_name.empty()) {
+			try {
+				GqlTableGraphBinding binding;
+				if (GqlTryLoadTableGraph(*options.context, graph_name, binding) &&
+				    binding.vertex.IsPartitionedManaged() && binding.edge.IsPartitionedManaged()) {
+					result.vertex_partitions.reserve(binding.vertex.managed_partitions.size());
+					for (const auto &vp : binding.vertex.managed_partitions) {
+						result.vertex_partitions.push_back({vp.element_table_id, vp.static_labels});
+					}
+					for (const auto &ep : binding.edge.managed_partitions) {
+						if (ep.static_labels.size() == 1 && ep.source_table_id != 0 && ep.target_table_id != 0) {
+							result.edge_partition_endpoints[ep.static_labels[0]].push_back(
+							    {ep.source_table_id, ep.target_table_id});
+						}
+					}
+				}
+			} catch (...) {
+				// Leave partition metadata empty when the catalog or graph is not yet available.
+			}
+		}
 	}
 	return result;
 }
@@ -3096,13 +3117,18 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 		                     gql_ptr->statement->Cast<GqlMatchStatement>().has_mutation);
 		const bool referenced_write =
 		    writes && options.context && GqlLoadReferencedWriteGraph(*options.context, referenced_graph);
+		GqlTableGraphBinding partitioned_graph;
+		const bool partitioned_write =
+		    !referenced_write && writes && options.context &&
+		    GqlLoadPartitionedWriteGraph(*options.context, partitioned_graph);
 		if (referenced_write && gql_ptr->statement->type == GqlStatementType::MERGE) {
 			throw NotImplementedException("MERGE is not supported for referenced graphs");
 		}
 		if (gql_ptr->statement->type == GqlStatementType::INSERT) {
 			auto &insert = gql_ptr->statement->Cast<GqlInsertStatement>();
-			auto statements =
-			    referenced_write ? GqlLowerReferencedInsert(referenced_graph, insert) : GqlLowerInsert(insert);
+			auto statements = referenced_write    ? GqlLowerReferencedInsert(referenced_graph, insert)
+			                  : partitioned_write ? GqlLowerPartitionedInsert(partitioned_graph, insert)
+			                                      : GqlLowerInsert(insert);
 			for (auto &statement : statements) {
 				statement->query = query;
 				statement->stmt_location = QueryLocation(0, query.size());
@@ -3110,7 +3136,9 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 			return focus(std::move(statements));
 		}
 		if (gql_ptr->statement->type == GqlStatementType::MERGE) {
-			auto statements = GqlLowerMerge(gql_ptr->statement->Cast<GqlMergeStatement>());
+			auto &merge = gql_ptr->statement->Cast<GqlMergeStatement>();
+			auto statements =
+			    partitioned_write ? GqlLowerPartitionedMerge(partitioned_graph, merge) : GqlLowerMerge(merge);
 			for (auto &statement : statements) {
 				statement->query = query;
 				statement->stmt_location = QueryLocation(0, query.size());
@@ -3176,6 +3204,9 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 			if (referenced_write) {
 				statements = match.insertion ? GqlLowerReferencedMatchInsert(referenced_graph, plans)
 				                             : GqlLowerReferencedMutation(referenced_graph, plans);
+			} else if (partitioned_write) {
+				statements = match.insertion ? GqlLowerPartitionedMatchInsert(partitioned_graph, plans)
+				                             : GqlLowerPartitionedMutation(partitioned_graph, plans);
 			} else {
 				statements = match.insertion ? GqlLowerMatchInsert(plans) : GqlLowerMutation(plans);
 			}

@@ -3,13 +3,17 @@
 #include "gql_catalog.hpp"
 #include "gql_sql_utils.hpp"
 
-#include "duckdb/main/attached_database.hpp"
-#include "duckdb/main/database_manager.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/sequence_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/execution/expression_executor_state.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/query_result.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -692,11 +696,115 @@ static string TypedPropertyColumns(const vector<TypedPhysicalProperty> &properti
 }
 
 static void MaterializeTypedGraph(Connection &connection, uint64_t graph_id, const string &graph_name,
-                                  const vector<GraphSchemaElement> &elements) {
-	auto vertex_properties = CollectTypedProperties(elements, "NODE");
-	auto edge_properties = CollectTypedProperties(elements, "EDGE");
+                                  const vector<GraphSchemaElement> &elements, bool partitioned = false) {
 	GqlQuery(connection, "CREATE SCHEMA IF NOT EXISTS gql_data");
 	auto current_catalog = GqlQuery(connection, "SELECT current_database()")->GetValue(0, 0).GetValue<string>();
+	if (partitioned) {
+		vector<GqlManagedPartitionSpec> vertex_specs;
+		vector<GqlManagedPartitionSpec> edge_specs;
+		unordered_map<string, idx_t> node_alias_index;
+		idx_t v_idx = 0;
+		for (const auto &element : elements) {
+			if (element.kind != "NODE") {
+				continue;
+			}
+			auto table_name = "graph_" + to_string(graph_id) + "_v_" + to_string(v_idx);
+			auto qualified = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(table_name);
+			string cols = GqlQuoteIdentifier("__gql_id") + " UBIGINT PRIMARY KEY";
+			for (const auto &prop : element.properties) {
+				cols += ", " + GqlQuoteIdentifier(prop.name) + " " + GqlTypedPropertyDuckType(prop.gql_type) +
+				        (prop.nullable ? "" : " NOT NULL");
+			}
+			GqlQuery(connection, "CREATE TABLE " + qualified + " (" + cols + ")");
+			if (!element.local_alias.empty()) {
+				node_alias_index[StringUtil::Lower(element.local_alias)] = v_idx;
+			}
+			if (!element.type_name.empty()) {
+				node_alias_index[StringUtil::Lower(element.type_name)] = v_idx;
+			}
+			vertex_specs.push_back({qualified, "__gql_id", element.labels, "", "", 0, 0});
+			v_idx++;
+		}
+		if (vertex_specs.empty()) {
+			auto table_name = "graph_" + to_string(graph_id) + "_v_0";
+			auto qualified = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(table_name);
+			GqlQuery(connection, "CREATE TABLE " + qualified + " (\"__gql_id\" UBIGINT PRIMARY KEY, CHECK (false))");
+			vertex_specs.push_back({qualified, "__gql_id", {}, "", "", 0, 0});
+		}
+		idx_t e_idx = 0;
+		for (const auto &element : elements) {
+			if (element.kind != "EDGE") {
+				continue;
+			}
+			auto table_name = "graph_" + to_string(graph_id) + "_e_" + to_string(e_idx);
+			auto qualified = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(table_name);
+			string cols = GqlQuoteIdentifier("__gql_edge_id") + " UBIGINT PRIMARY KEY, " +
+			              GqlQuoteIdentifier("__gql_source_id") + " UBIGINT NOT NULL, " +
+			              GqlQuoteIdentifier("__gql_target_id") + " UBIGINT NOT NULL";
+			for (const auto &prop : element.properties) {
+				cols += ", " + GqlQuoteIdentifier(prop.name) + " " + GqlTypedPropertyDuckType(prop.gql_type) +
+				        (prop.nullable ? "" : " NOT NULL");
+			}
+			GqlQuery(connection, "CREATE TABLE " + qualified + " (" + cols + ")");
+			idx_t src_idx = 0;
+			idx_t dst_idx = 0;
+			auto src_it = node_alias_index.find(StringUtil::Lower(element.source_alias));
+			if (src_it != node_alias_index.end()) {
+				src_idx = src_it->second;
+			}
+			auto dst_it = node_alias_index.find(StringUtil::Lower(element.target_alias));
+			if (dst_it != node_alias_index.end()) {
+				dst_idx = dst_it->second;
+			}
+			edge_specs.push_back(
+			    {qualified, "__gql_edge_id", element.labels, "__gql_source_id", "__gql_target_id", src_idx, dst_idx});
+			e_idx++;
+		}
+		if (edge_specs.empty()) {
+			auto table_name = "graph_" + to_string(graph_id) + "_e_0";
+			auto qualified = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(table_name);
+			GqlQuery(connection, "CREATE TABLE " + qualified +
+			                         " (\"__gql_edge_id\" UBIGINT PRIMARY KEY, \"__gql_source_id\" UBIGINT NOT NULL, "
+			                         "\"__gql_target_id\" UBIGINT NOT NULL, CHECK (false))");
+			edge_specs.push_back({qualified, "__gql_edge_id", {}, "__gql_source_id", "__gql_target_id", 0, 0});
+		}
+		uint64_t next_v_slab = 1;
+		vector<pair<string, pair<uint64_t, uint64_t>>> v_seqs;
+		for (idx_t i = 0; i < vertex_specs.size(); i++) {
+			const auto slab_start = next_v_slab;
+			const auto slab_size = GqlPartitionSlabSize(0);
+			const auto slab_end = slab_start + slab_size - 1;
+			auto tname = "graph_" + to_string(graph_id) + "_v_" + to_string(i);
+			v_seqs.push_back({tname, {slab_start, slab_end}});
+			next_v_slab = slab_end + 1;
+		}
+		uint64_t next_e_slab = 1;
+		vector<pair<string, pair<uint64_t, uint64_t>>> e_seqs;
+		for (idx_t i = 0; i < edge_specs.size(); i++) {
+			const auto slab_start = next_e_slab;
+			const auto slab_size = GqlPartitionSlabSize(0);
+			const auto slab_end = slab_start + slab_size - 1;
+			auto tname = "graph_" + to_string(graph_id) + "_e_" + to_string(i);
+			e_seqs.push_back({tname, {slab_start, slab_end}});
+			next_e_slab = slab_end + 1;
+		}
+		for (const auto &entry : v_seqs) {
+			GqlCreatePartitionSequence(connection, entry.first, entry.second.first, entry.second.second);
+		}
+		for (const auto &entry : e_seqs) {
+			GqlCreatePartitionSequence(connection, entry.first, entry.second.first, entry.second.second);
+		}
+		GqlQuery(connection, "CREATE SEQUENCE gql_internal." +
+		                         GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_vertex_id_seq") + " START " +
+		                         to_string(next_v_slab));
+		GqlQuery(connection, "CREATE SEQUENCE gql_internal." +
+		                         GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_edge_id_seq") + " START " +
+		                         to_string(next_e_slab));
+		GqlAttachPartitionedManagedGraphTables(connection, graph_name, vertex_specs, edge_specs);
+		return;
+	}
+	auto vertex_properties = CollectTypedProperties(elements, "NODE");
+	auto edge_properties = CollectTypedProperties(elements, "EDGE");
 	auto vertex_table = "graph_" + to_string(graph_id) + "_vertices";
 	auto edge_table = "graph_" + to_string(graph_id) + "_edges";
 	auto qualified_vertex = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(vertex_table);
@@ -1489,10 +1597,12 @@ static void DropGraphInTransaction(Connection &connection, uint64_t graph_id) {
 	                         "gql_internal.graph_element_tables WHERE ownership = 'MANAGED' AND graph_id = " +
 	                             id + " ORDER BY element_kind");
 	for (idx_t row = 0; row < managed->RowCount(); row++) {
+		auto tbl_name = managed->GetValue(2, row).GetValue<string>();
 		auto table = GqlQuoteIdentifier(managed->GetValue(0, row).GetValue<string>()) + "." +
 		             GqlQuoteIdentifier(managed->GetValue(1, row).GetValue<string>()) + "." +
-		             GqlQuoteIdentifier(managed->GetValue(2, row).GetValue<string>());
+		             GqlQuoteIdentifier(tbl_name);
 		GqlQuery(connection, "DROP TABLE IF EXISTS " + table);
+		GqlQuery(connection, "DROP SEQUENCE IF EXISTS gql_internal." + GqlQuoteIdentifier(tbl_name + "_seq"));
 	}
 	GqlQuery(connection,
 	         "DELETE FROM gql_internal.graph_property_mappings WHERE element_table_id IN " + element_tables);
@@ -1729,7 +1839,10 @@ static void CreateGraph(ClientContext &context, TableFunctionInput &input, DataC
 		if (data.referenced) {
 			GqlAttachReferencedGraphTables(connection, data.graph_name, data.referenced_mapping);
 		} else if (typed) {
-			MaterializeTypedGraph(connection, graph_id, data.graph_name, elements);
+			string managed_storage = "wide";
+			context.TryGetCurrentSetting("gql_managed_storage", managed_storage);
+			MaterializeTypedGraph(connection, graph_id, data.graph_name, elements,
+			                      !copy_data && managed_storage == "partitioned");
 		}
 		if (copy_data) {
 			CopyGraphData(connection, copy_binding, graph_id, data.graph_name, typed, elements);
@@ -2167,8 +2280,8 @@ struct PropertyIndexTarget {
 	string ownership;
 };
 
-static PropertyIndexTarget ResolvePropertyIndexTarget(Connection &connection, const string &graph_name,
-                                                      const string &property_name) {
+static vector<PropertyIndexTarget> ResolvePropertyIndexTargets(Connection &connection, const string &graph_name,
+                                                               const string &property_name) {
 	auto target = GqlQuery(connection, "SELECT g.graph_id, et.element_table_id, pm.property_name, pm.column_name, "
 	                                   "et.catalog_name, et.schema_name, et.table_name, et.ownership "
 	                                   "FROM gql_internal.graphs g "
@@ -2179,7 +2292,7 @@ static PropertyIndexTarget ResolvePropertyIndexTarget(Connection &connection, co
 	                                       GqlQuoteLiteral(graph_name) +
 	                                       " AND gs.storage_mode = 'TABLE_BACKED' AND et.element_kind = 'VERTEX' AND "
 	                                       "lower(pm.property_name) = lower(" +
-	                                       GqlQuoteLiteral(property_name) + ")");
+	                                       GqlQuoteLiteral(property_name) + ") ORDER BY et.element_table_id");
 	if (target->RowCount() == 0) {
 		auto graph = GqlQuery(connection, "SELECT count(*) FROM gql_internal.graphs WHERE graph_name = " +
 		                                      GqlQuoteLiteral(graph_name));
@@ -2188,13 +2301,15 @@ static PropertyIndexTarget ResolvePropertyIndexTarget(Connection &connection, co
 		}
 		throw InvalidInputException("Graph '%s' has no vertex property '%s'", graph_name, property_name);
 	}
-	if (target->RowCount() != 1) {
-		throw InternalException("Graph vertex property mapping is ambiguous");
+	vector<PropertyIndexTarget> results;
+	results.reserve(target->RowCount());
+	for (idx_t row = 0; row < target->RowCount(); row++) {
+		results.push_back({target->GetValue(0, row).GetValue<uint64_t>(), target->GetValue(1, row).GetValue<uint64_t>(),
+		                   target->GetValue(2, row).GetValue<string>(),   target->GetValue(3, row).GetValue<string>(),
+		                   target->GetValue(4, row).GetValue<string>(),   target->GetValue(5, row).GetValue<string>(),
+		                   target->GetValue(6, row).GetValue<string>(),   target->GetValue(7, row).GetValue<string>()});
 	}
-	return {target->GetValue(0, 0).GetValue<uint64_t>(), target->GetValue(1, 0).GetValue<uint64_t>(),
-	        target->GetValue(2, 0).GetValue<string>(),   target->GetValue(3, 0).GetValue<string>(),
-	        target->GetValue(4, 0).GetValue<string>(),   target->GetValue(5, 0).GetValue<string>(),
-	        target->GetValue(6, 0).GetValue<string>(),   target->GetValue(7, 0).GetValue<string>()};
+	return results;
 }
 
 static bool PhysicalIndexExists(Connection &connection, const PropertyIndexTarget &target, const string &index_name) {
@@ -2227,43 +2342,56 @@ static void CreatePropertyIndex(ClientContext &context, TableFunctionInput &inpu
 	auto &data = input.bind_data->Cast<PropertyIndexBindData>();
 	Connection connection(*context.db);
 	GqlEnsureStorage(connection);
-	auto target = ResolvePropertyIndexTarget(connection, data.graph_name, data.property_name);
-	if (!StringUtil::CIEquals(target.ownership, "MANAGED")) {
-		throw InvalidInputException("Graph '%s' is a referenced graph; property indexes are not supported",
-		                            data.graph_name);
-	}
-	auto existing = GqlQuery(connection, "SELECT index_name FROM gql_internal.graph_property_indexes WHERE "
-	                                     "element_table_id = " +
-	                                         to_string(target.element_table_id) +
-	                                         " AND property_name = " + GqlQuoteLiteral(target.property_name));
-	if (existing->RowCount() == 1) {
-		auto index_name = existing->GetValue(0, 0).GetValue<string>();
-		if (PhysicalIndexExists(connection, target, index_name)) {
-			EmitPropertyIndexResult(output, state, data, target.property_name, index_name);
-			return;
+	auto targets = ResolvePropertyIndexTargets(connection, data.graph_name, data.property_name);
+	for (const auto &target : targets) {
+		if (!StringUtil::CIEquals(target.ownership, "MANAGED")) {
+			throw InvalidInputException("Graph '%s' is a referenced graph; property indexes are not supported",
+			                            data.graph_name);
 		}
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_property_indexes WHERE element_table_id = " +
-		                         to_string(target.element_table_id) +
-		                         " AND property_name = " + GqlQuoteLiteral(target.property_name));
 	}
 
+	string first_index_name;
 	connection.BeginTransaction();
 	try {
-		auto property_index_id = GqlQuery(connection, "SELECT nextval('gql_internal.property_index_id_seq')::UBIGINT")
-		                             ->GetValue(0, 0)
-		                             .GetValue<uint64_t>();
-		auto index_name = "gql_property_index_" + to_string(property_index_id);
-		auto qualified_table = GqlQuoteIdentifier(target.catalog_name) + "." + GqlQuoteIdentifier(target.schema_name) +
-		                       "." + GqlQuoteIdentifier(target.table_name);
-		GqlQuery(connection, "CREATE INDEX " + GqlQuoteIdentifier(index_name) + " ON " + qualified_table + " (" +
-		                         GqlQuoteIdentifier(target.column_name) + ")");
-		GqlQuery(connection, "INSERT INTO gql_internal.graph_property_indexes "
-		                     "(property_index_id, element_table_id, property_name, column_name, index_name) VALUES (" +
-		                         to_string(property_index_id) + ", " + to_string(target.element_table_id) + ", " +
-		                         GqlQuoteLiteral(target.property_name) + ", " + GqlQuoteLiteral(target.column_name) +
-		                         ", " + GqlQuoteLiteral(index_name) + ")");
+		for (const auto &target : targets) {
+			auto existing = GqlQuery(connection, "SELECT index_name FROM gql_internal.graph_property_indexes WHERE "
+			                                     "element_table_id = " +
+			                                         to_string(target.element_table_id) +
+			                                         " AND property_name = " + GqlQuoteLiteral(target.property_name));
+			if (existing->RowCount() == 1) {
+				auto index_name = existing->GetValue(0, 0).GetValue<string>();
+				if (PhysicalIndexExists(connection, target, index_name)) {
+					if (first_index_name.empty()) {
+						first_index_name = index_name;
+					}
+					continue;
+				}
+				GqlQuery(connection, "DELETE FROM gql_internal.graph_property_indexes WHERE element_table_id = " +
+				                         to_string(target.element_table_id) +
+				                         " AND property_name = " + GqlQuoteLiteral(target.property_name));
+			}
+			auto property_index_id = GqlQuery(connection, "SELECT nextval('gql_internal.property_index_id_seq')::UBIGINT")
+			                             ->GetValue(0, 0)
+			                             .GetValue<uint64_t>();
+			auto index_name = "gql_property_index_" + to_string(property_index_id);
+			auto qualified_table = GqlQuoteIdentifier(target.catalog_name) + "." +
+			                       GqlQuoteIdentifier(target.schema_name) + "." +
+			                       GqlQuoteIdentifier(target.table_name);
+			GqlQuery(connection, "CREATE INDEX " + GqlQuoteIdentifier(index_name) + " ON " + qualified_table + " (" +
+			                         GqlQuoteIdentifier(target.column_name) + ")");
+			GqlQuery(connection,
+			         "INSERT INTO gql_internal.graph_property_indexes "
+			         "(property_index_id, element_table_id, property_name, column_name, index_name) VALUES (" +
+			             to_string(property_index_id) + ", " + to_string(target.element_table_id) + ", " +
+			             GqlQuoteLiteral(target.property_name) + ", " + GqlQuoteLiteral(target.column_name) + ", " +
+			             GqlQuoteLiteral(index_name) + ")");
+			if (first_index_name.empty()) {
+				first_index_name = index_name;
+			}
+		}
 		connection.Commit();
-		EmitPropertyIndexResult(output, state, data, target.property_name, index_name);
+		GqlInvalidateTableGraphCache(context);
+		EmitPropertyIndexResult(output, state, data, targets[0].property_name, first_index_name);
 	} catch (...) {
 		if (connection.HasActiveTransaction()) {
 			connection.Rollback();
@@ -2283,26 +2411,32 @@ static void DropPropertyIndex(ClientContext &context, TableFunctionInput &input,
 	auto &data = input.bind_data->Cast<PropertyIndexBindData>();
 	Connection connection(*context.db);
 	GqlEnsureStorage(connection);
-	auto target = ResolvePropertyIndexTarget(connection, data.graph_name, data.property_name);
-	auto existing = GqlQuery(connection, "SELECT index_name FROM gql_internal.graph_property_indexes WHERE "
-	                                     "element_table_id = " +
-	                                         to_string(target.element_table_id) +
-	                                         " AND property_name = " + GqlQuoteLiteral(target.property_name));
-	if (existing->RowCount() == 0) {
-		EmitPropertyIndexResult(output, state, data, target.property_name, string());
-		return;
-	}
-	auto index_name = existing->GetValue(0, 0).GetValue<string>();
+	auto targets = ResolvePropertyIndexTargets(connection, data.graph_name, data.property_name);
+	string first_index_name;
 	connection.BeginTransaction();
 	try {
-		auto qualified_index = GqlQuoteIdentifier(target.catalog_name) + "." + GqlQuoteIdentifier(target.schema_name) +
-		                       "." + GqlQuoteIdentifier(index_name);
-		GqlQuery(connection, "DROP INDEX IF EXISTS " + qualified_index);
-		GqlQuery(connection, "DELETE FROM gql_internal.graph_property_indexes WHERE element_table_id = " +
-		                         to_string(target.element_table_id) +
-		                         " AND property_name = " + GqlQuoteLiteral(target.property_name));
+		for (const auto &target : targets) {
+			auto existing = GqlQuery(connection, "SELECT index_name FROM gql_internal.graph_property_indexes WHERE "
+			                                     "element_table_id = " +
+			                                         to_string(target.element_table_id) +
+			                                         " AND property_name = " + GqlQuoteLiteral(target.property_name));
+			if (existing->RowCount() == 0) {
+				continue;
+			}
+			auto index_name = existing->GetValue(0, 0).GetValue<string>();
+			if (first_index_name.empty()) {
+				first_index_name = index_name;
+			}
+			auto qualified_index = GqlQuoteIdentifier(target.catalog_name) + "." +
+			                       GqlQuoteIdentifier(target.schema_name) + "." + GqlQuoteIdentifier(index_name);
+			GqlQuery(connection, "DROP INDEX IF EXISTS " + qualified_index);
+			GqlQuery(connection, "DELETE FROM gql_internal.graph_property_indexes WHERE element_table_id = " +
+			                         to_string(target.element_table_id) +
+			                         " AND property_name = " + GqlQuoteLiteral(target.property_name));
+		}
 		connection.Commit();
-		EmitPropertyIndexResult(output, state, data, target.property_name, index_name);
+		GqlInvalidateTableGraphCache(context);
+		EmitPropertyIndexResult(output, state, data, targets[0].property_name, first_index_name);
 	} catch (...) {
 		if (connection.HasActiveTransaction()) {
 			connection.Rollback();
@@ -2773,6 +2907,311 @@ TableFunction GqlPropertyIndexesFunction() {
 TableFunction GqlMutationControlFunction() {
 	TableFunction function("gql_mutation_control", {LogicalType::VARCHAR, LogicalType::BOOLEAN}, MutationControl);
 	function.bind = MutationControlBind;
+	function.init_global = SingleRowInit;
+	return function;
+}
+
+uint64_t GqlPartitionSlabSize(uint64_t row_count) {
+	// Compact headroom slab: >= 2x initial rows and >= 16384, rounded to power-of-2.
+	// Keeps small partitions within USMALLINT (< 65536) and multi-partition unions within UINTEGER (< 2^32)
+	// so live appends preserve disjoint ranges, PerfectHashJoin, and ids_match_rowids without widening keys.
+	const uint64_t target = MaxValue<uint64_t>(row_count * 2, uint64_t(16384));
+	uint64_t slab = 16384;
+	while (slab < target && slab < (uint64_t(1) << 31)) {
+		slab <<= 1;
+	}
+	return MaxValue<uint64_t>(slab, row_count + 16384);
+}
+
+void GqlCreatePartitionSequence(Connection &connection, const string &table_name, uint64_t start_id, uint64_t max_id) {
+	auto seq_name = GqlQuoteIdentifier(table_name + "_seq");
+	GqlQuery(connection, "DROP SEQUENCE IF EXISTS gql_internal." + seq_name);
+	if (start_id <= max_id) {
+		GqlQuery(connection, "CREATE SEQUENCE gql_internal." + seq_name + " START " + to_string(start_id) +
+		                         " MINVALUE " + to_string(start_id) + " MAXVALUE " + to_string(max_id) + " NO CYCLE");
+	}
+}
+
+static void NextPartitionIdExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	UnifiedVectorFormat part_fmt;
+	UnifiedVectorFormat fallback_fmt;
+	args.data[0].ToUnifiedFormat(args.size(), part_fmt);
+	args.data[1].ToUnifiedFormat(args.size(), fallback_fmt);
+	const auto part_strs = UnifiedVectorFormat::GetData<string_t>(part_fmt);
+	const auto fallback_strs = UnifiedVectorFormat::GetData<string_t>(fallback_fmt);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<uint64_t>(result);
+
+	string cached_part_name;
+	optional_ptr<SequenceCatalogEntry> cached_part_seq;
+	string cached_fb_name;
+	optional_ptr<SequenceCatalogEntry> cached_fb_seq;
+
+	auto lookup_seq = [&](const string &seq_name) -> optional_ptr<SequenceCatalogEntry> {
+		auto &catalog = Catalog::GetCatalog(context, Identifier(INVALID_CATALOG));
+		auto entry = catalog.GetEntry(context, CatalogType::SEQUENCE_ENTRY, Identifier("gql_internal"),
+		                              Identifier(seq_name), OnEntryNotFound::RETURN_NULL);
+		if (!entry) {
+			return nullptr;
+		}
+		return &entry->Cast<SequenceCatalogEntry>();
+	};
+
+	for (idx_t row = 0; row < args.size(); row++) {
+		const auto p_idx = part_fmt.sel->get_index(row);
+		const auto f_idx = fallback_fmt.sel->get_index(row);
+		auto p_name = part_strs[p_idx].GetString();
+		auto f_name = fallback_strs[f_idx].GetString();
+		if (p_name != cached_part_name) {
+			cached_part_name = p_name;
+			cached_part_seq = lookup_seq(p_name);
+		}
+		bool allocated = false;
+		if (cached_part_seq) {
+			auto &tx = DuckTransaction::Get(context, cached_part_seq->catalog);
+			try {
+				out[row] = NumericCast<uint64_t>(cached_part_seq->NextValue(tx));
+				allocated = true;
+			} catch (const SequenceException &) {
+				// Partition headroom slab exhausted; fall back to global high-water sequence.
+				cached_part_seq = nullptr;
+			}
+		}
+		if (!allocated) {
+			if (f_name != cached_fb_name) {
+				cached_fb_name = f_name;
+				cached_fb_seq = lookup_seq(f_name);
+			}
+			if (!cached_fb_seq) {
+				throw CatalogException("GQL ID sequence 'gql_internal.%s' does not exist", f_name);
+			}
+			auto &tx = DuckTransaction::Get(context, cached_fb_seq->catalog);
+			out[row] = NumericCast<uint64_t>(cached_fb_seq->NextValue(tx));
+		}
+	}
+}
+
+ScalarFunction GqlNextPartitionIdFunction() {
+	ScalarFunction fn("gql_next_partition_id", {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::UBIGINT,
+	                  NextPartitionIdExecute);
+	fn.SetVolatile();
+	return fn;
+}
+
+struct CompactGraphBindData : TableFunctionData {
+	string graph_name;
+};
+
+static unique_ptr<FunctionData> CompactGraphBind(ClientContext &, TableFunctionBindInput &input,
+                                                 vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto result = make_uniq<CompactGraphBindData>();
+	result->graph_name = input.inputs[0].GetValue<string>();
+	names = {"graph_name", "vertices_compacted", "edges_compacted", "csr_rebuilt"};
+	return_types = {LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::BOOLEAN};
+	return std::move(result);
+}
+
+static void CompactGraphExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	auto &state = data_p.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	state.done = true;
+	const auto &graph_name = data_p.bind_data->Cast<CompactGraphBindData>().graph_name;
+	GqlTableGraphBinding binding;
+	if (!GqlTryLoadTableGraph(context, graph_name, binding)) {
+		throw InvalidInputException("Graph '%s' does not exist or has no table storage", graph_name);
+	}
+	if (!binding.vertex.IsPartitionedManaged() || !binding.edge.IsPartitionedManaged()) {
+		throw InvalidInputException("gql_compact_graph currently supports partitioned managed graphs");
+	}
+
+	Connection connection(*context.db);
+	// Check whether any vertex partition is non-contiguous or overlapping; only remap vertex IDs if needed.
+	bool need_vertex_remap = false;
+	struct VInfo {
+		const GqlManagedPartition *part;
+		uint64_t count = 0;
+		uint64_t min_id = 0;
+		uint64_t max_id = 0;
+		bool contiguous = true;
+	};
+	vector<VInfo> vinfos;
+	vinfos.reserve(binding.vertex.managed_partitions.size());
+	uint64_t total_vertices = 0;
+	for (const auto &vp : binding.vertex.managed_partitions) {
+		auto qual = GqlQuoteIdentifier(vp.schema_name) + "." + GqlQuoteIdentifier(vp.table_name);
+		auto key = GqlQuoteIdentifier(vp.key_column);
+		auto r = GqlQuery(connection, "SELECT count(*)::UBIGINT, coalesce(min(" + key + "), 0)::UBIGINT, "
+		                              "coalesce(max(" + key + "), 0)::UBIGINT, "
+		                              "coalesce(bool_and(" + key + "::UBIGINT = min_id + rowid::UBIGINT), true) "
+		                              "FROM (SELECT " + key + ", rowid, min(" + key +
+		                              "::UBIGINT) OVER () AS min_id FROM " + qual + ")");
+		VInfo info;
+		info.part = &vp;
+		info.count = r->GetValue(0, 0).GetValue<uint64_t>();
+		info.min_id = r->GetValue(1, 0).GetValue<uint64_t>();
+		info.max_id = r->GetValue(2, 0).GetValue<uint64_t>();
+		info.contiguous = info.count == 0 || (r->GetValue(3, 0).GetValue<bool>() &&
+		                                      info.max_id - info.min_id + 1 == info.count);
+		total_vertices += info.count;
+		if (!info.contiguous) {
+			need_vertex_remap = true;
+		}
+		vinfos.push_back(info);
+	}
+	// Check pairwise disjointness of non-empty vertex partitions.
+	vector<pair<uint64_t, uint64_t>> ranges;
+	for (const auto &vi : vinfos) {
+		if (vi.count > 0) {
+			ranges.emplace_back(vi.min_id, vi.max_id);
+		}
+	}
+	std::sort(ranges.begin(), ranges.end());
+	for (idx_t i = 1; i < ranges.size(); i++) {
+		if (ranges[i].first <= ranges[i - 1].second) {
+			need_vertex_remap = true;
+			break;
+		}
+	}
+
+	// Collect existing property indexes on this graph so we can recreate them after rewriting tables.
+	auto idx_rows = GqlQuery(connection,
+	                         "SELECT DISTINCT gpi.property_name FROM gql_internal.graph_property_indexes gpi "
+	                         "JOIN gql_internal.graph_element_tables get ON gpi.element_table_id = get.element_table_id "
+	                         "WHERE get.graph_id = " + to_string(binding.graph_id));
+	vector<string> indexed_props;
+	for (idx_t row = 0; row < idx_rows->RowCount(); row++) {
+		indexed_props.push_back(idx_rows->GetValue(0, row).GetValue<string>());
+	}
+
+	// Drop existing property indexes cleanly before rewriting partition tables.
+	for (const auto &prop : indexed_props) {
+		GqlQuery(connection,
+		         "CALL gql_drop_property_index(" + GqlQuoteLiteral(graph_name) + ", " + GqlQuoteLiteral(prop) + ")");
+	}
+
+	uint64_t next_v_slab = 1;
+	if (need_vertex_remap) {
+		GqlQuery(connection, "CREATE TEMP TABLE gql_compact_vmap (__old_id UBIGINT, __new_id UBIGINT)");
+		for (const auto &vi : vinfos) {
+			const auto &vp = *vi.part;
+			const auto slab_start = next_v_slab;
+			const auto slab_size = GqlPartitionSlabSize(vi.count);
+			const auto slab_end = slab_start + slab_size - 1;
+			next_v_slab = slab_end + 1;
+			auto qual = GqlQuoteIdentifier(vp.schema_name) + "." + GqlQuoteIdentifier(vp.table_name);
+			auto tmp = GqlQuoteIdentifier(vp.schema_name) + "." + GqlQuoteIdentifier(vp.table_name + "__compact_tmp");
+			auto key = GqlQuoteIdentifier(vp.key_column);
+			string prop_cols;
+			for (const auto &entry : vp.property_columns) {
+				prop_cols += ", t." + GqlQuoteIdentifier(entry.second);
+			}
+			GqlQuery(connection, "CREATE TEMP TABLE gql_compact_vpart AS SELECT t." + key + " AS __old_id, (" +
+			                         to_string(slab_start - 1) + "::UBIGINT + row_number() OVER (ORDER BY t." + key +
+			                         ")::UBIGINT) AS __new_id FROM " + qual + " t");
+			GqlQuery(connection, "INSERT INTO gql_compact_vmap SELECT __old_id, __new_id FROM gql_compact_vpart");
+			GqlQuery(connection, "CREATE TABLE " + tmp + " AS SELECT m.__new_id AS " + key + prop_cols +
+			                         " FROM gql_compact_vpart m JOIN " + qual + " t ON m.__old_id = t." + key +
+			                         " ORDER BY m.__new_id");
+			GqlQuery(connection, "DROP TABLE " + qual);
+			GqlQuery(connection, "ALTER TABLE " + tmp + " RENAME TO " + GqlQuoteIdentifier(vp.table_name));
+			GqlQuery(connection, "DROP TABLE gql_compact_vpart");
+			GqlCreatePartitionSequence(connection, vp.table_name, slab_start + vi.count, slab_end);
+		}
+		GqlQuery(connection, "DROP SEQUENCE IF EXISTS gql_internal." +
+		                         GqlQuoteIdentifier("graph_" + to_string(binding.graph_id) + "_vertex_id_seq"));
+		GqlQuery(connection, "CREATE SEQUENCE gql_internal." +
+		                         GqlQuoteIdentifier("graph_" + to_string(binding.graph_id) + "_vertex_id_seq") +
+		                         " START " + to_string(next_v_slab));
+	}
+
+	uint64_t total_edges = 0;
+	uint64_t next_e_slab = 1;
+	for (const auto &ep : binding.edge.managed_partitions) {
+		auto qual = GqlQuoteIdentifier(ep.schema_name) + "." + GqlQuoteIdentifier(ep.table_name);
+		auto tmp = GqlQuoteIdentifier(ep.schema_name) + "." + GqlQuoteIdentifier(ep.table_name + "__compact_tmp");
+		auto key = GqlQuoteIdentifier(ep.key_column);
+		auto src = GqlQuoteIdentifier(ep.source_column);
+		auto dst = GqlQuoteIdentifier(ep.target_column);
+		auto stats = GqlQuery(connection, "SELECT count(*)::UBIGINT, approx_count_distinct(" + src +
+		                                      ")::UBIGINT, approx_count_distinct(" + dst + ")::UBIGINT FROM " + qual);
+		const auto cnt = stats->GetValue(0, 0).GetValue<uint64_t>();
+		const auto d_src = stats->GetValue(1, 0).GetValue<uint64_t>();
+		const auto d_dst = stats->GetValue(2, 0).GetValue<uint64_t>();
+		total_edges += cnt;
+		const auto slab_start = next_e_slab;
+		const auto slab_size = GqlPartitionSlabSize(cnt);
+		const auto slab_end = slab_start + slab_size - 1;
+		next_e_slab = slab_end + 1;
+		const bool sort_target_first = d_dst > d_src * 2;
+		const string sort_expr = sort_target_first ? "sub." + dst + ", sub." + src : "sub." + src + ", sub." + dst;
+		string prop_cols;
+		string raw_prop_cols;
+		for (const auto &entry : ep.property_columns) {
+			prop_cols += ", sub." + GqlQuoteIdentifier(entry.second);
+			raw_prop_cols += ", e." + GqlQuoteIdentifier(entry.second);
+		}
+		string sub_sql;
+		if (need_vertex_remap) {
+			sub_sql = "SELECT ms.__new_id AS " + src + ", mt.__new_id AS " + dst + raw_prop_cols + " FROM " + qual +
+			          " e JOIN gql_compact_vmap ms ON e." + src + " = ms.__old_id "
+			          "JOIN gql_compact_vmap mt ON e." + dst + " = mt.__old_id";
+		} else {
+			sub_sql = "SELECT e." + src + ", e." + dst + raw_prop_cols + " FROM " + qual + " e";
+		}
+		GqlQuery(connection, "CREATE TABLE " + tmp + " AS SELECT (" + to_string(slab_start - 1) +
+		                         "::UBIGINT + row_number() OVER (ORDER BY " + sort_expr + ")::UBIGINT) AS " + key +
+		                         ", sub." + src + ", sub." + dst + prop_cols + " FROM (" + sub_sql +
+		                         ") sub ORDER BY " + key);
+		GqlQuery(connection, "DROP TABLE " + qual);
+		GqlQuery(connection, "ALTER TABLE " + tmp + " RENAME TO " + GqlQuoteIdentifier(ep.table_name));
+		GqlCreatePartitionSequence(connection, ep.table_name, slab_start + cnt, slab_end);
+	}
+	if (need_vertex_remap) {
+		GqlQuery(connection, "DROP TABLE IF EXISTS gql_compact_vmap");
+	}
+	GqlQuery(connection, "DROP SEQUENCE IF EXISTS gql_internal." +
+	                         GqlQuoteIdentifier("graph_" + to_string(binding.graph_id) + "_edge_id_seq"));
+	GqlQuery(connection, "CREATE SEQUENCE gql_internal." +
+	                         GqlQuoteIdentifier("graph_" + to_string(binding.graph_id) + "_edge_id_seq") + " START " +
+	                         to_string(next_e_slab));
+
+	// Recreate property indexes and ANALYZE all compacted tables.
+	for (const auto &prop : indexed_props) {
+		GqlQuery(connection,
+		         "CALL gql_create_property_index(" + GqlQuoteLiteral(graph_name) + ", " + GqlQuoteLiteral(prop) + ")");
+	}
+	for (const auto &vp : binding.vertex.managed_partitions) {
+		GqlQuery(connection, "ANALYZE " + GqlQuoteIdentifier(vp.schema_name) + "." + GqlQuoteIdentifier(vp.table_name));
+	}
+	for (const auto &ep : binding.edge.managed_partitions) {
+		GqlQuery(connection, "ANALYZE " + GqlQuoteIdentifier(ep.schema_name) + "." + GqlQuoteIdentifier(ep.table_name));
+	}
+	GqlQuery(connection, "UPDATE gql_internal.graphs SET graph_version = graph_version + 1 WHERE graph_id = " +
+	                         to_string(binding.graph_id));
+
+	// Rebuild persisted CSR snapshot if one existed for this graph.
+	bool csr_rebuilt = false;
+	auto has_csr = GqlQuery(connection,
+	                        "SELECT count(*) FROM gql_internal.csr_snapshots WHERE graph_id = " +
+	                            to_string(binding.graph_id));
+	if (has_csr->RowCount() == 1 && has_csr->GetValue(0, 0).GetValue<int64_t>() > 0) {
+		GqlQuery(connection, "CALL gql_build_csr(" + GqlQuoteLiteral(graph_name) + ")");
+		csr_rebuilt = true;
+	}
+
+	output.data[0].SetValue(0, Value(graph_name));
+	output.data[1].SetValue(0, Value::UBIGINT(total_vertices));
+	output.data[2].SetValue(0, Value::UBIGINT(total_edges));
+	output.data[3].SetValue(0, Value::BOOLEAN(csr_rebuilt));
+	output.SetChildCardinality(1);
+}
+
+TableFunction GqlCompactGraphFunction() {
+	TableFunction function("gql_compact_graph", {LogicalType::VARCHAR}, CompactGraphExecute);
+	function.bind = CompactGraphBind;
 	function.init_global = SingleRowInit;
 	return function;
 }

@@ -433,8 +433,8 @@ static idx_t AnalyzeGraphTables(Connection &connection, const string &graph_name
 	if (graph->RowCount() == 0) {
 		throw InvalidInputException("Graph '%s' does not exist", graph_name);
 	}
-	auto tables = GqlQuery(connection, "SELECT DISTINCT catalog_name, schema_name, table_name, ownership, element_kind "
-	                                   "FROM gql_internal.graph_element_tables WHERE graph_id = " +
+	auto tables = GqlQuery(connection, "SELECT DISTINCT catalog_name, schema_name, table_name, ownership, element_kind, "
+	                                   "element_table_id FROM gql_internal.graph_element_tables WHERE graph_id = " +
 	                                       graph->GetValue(0, 0).ToString());
 	for (idx_t row = 0; row < tables->RowCount(); row++) {
 		if (tables->GetValue(3, row).GetValue<string>() == "REFERENCED") {
@@ -449,6 +449,7 @@ static idx_t AnalyzeGraphTables(Connection &connection, const string &graph_name
 	}
 	auto graph_id = graph->GetValue(0, 0).ToString();
 	GqlQuery(connection, "DELETE FROM gql_internal.graph_fanout_statistics WHERE graph_id = " + graph_id);
+	vector<string> edge_unions;
 	for (idx_t row = 0; row < tables->RowCount(); row++) {
 		if (tables->GetValue(4, row).GetValue<string>() != "EDGE") {
 			continue;
@@ -456,16 +457,30 @@ static idx_t AnalyzeGraphTables(Connection &connection, const string &graph_name
 		auto table = GqlQuoteIdentifier(tables->GetValue(0, row).GetValue<string>()) + "." +
 		             GqlQuoteIdentifier(tables->GetValue(1, row).GetValue<string>()) + "." +
 		             GqlQuoteIdentifier(tables->GetValue(2, row).GetValue<string>());
+		auto element_table_id = tables->GetValue(5, row).ToString();
+		auto label_meta = GqlQuery(connection, "SELECT mapping_kind, column_name, label_name FROM "
+		                                       "gql_internal.graph_label_mappings WHERE element_table_id = " +
+		                                           element_table_id);
+		string label_expr = "__gql_type";
+		if (label_meta->RowCount() == 1 && label_meta->GetValue(0, 0).GetValue<string>() == "STATIC") {
+			label_expr = GqlQuoteLiteral(label_meta->GetValue(2, 0).GetValue<string>());
+		} else if (label_meta->RowCount() == 1 && !label_meta->GetValue(1, 0).IsNull()) {
+			label_expr = GqlQuoteIdentifier(label_meta->GetValue(1, 0).GetValue<string>());
+		}
+		edge_unions.push_back("SELECT " + label_expr + " AS label, __gql_source_id, __gql_target_id FROM " + table);
+	}
+	if (!edge_unions.empty()) {
+		auto all_edges = "(" + StringUtil::Join(edge_unions, " UNION ALL ") + ")";
 		// Aggregate each direction independently: no adjacency build and no
 		// source/target cross product. Parallel edges and self loops count.
 		GqlQuery(
 		    connection,
 		    "INSERT INTO gql_internal.graph_fanout_statistics "
-		    "WITH outgoing AS (SELECT __gql_type AS label, __gql_source_id, count(*) AS degree FROM " +
-		        table +
-		        " GROUP BY 1, 2), incoming AS (SELECT __gql_type AS label, __gql_target_id, count(*) AS degree FROM " +
-		        table +
-		        " GROUP BY 1, 2), o AS (SELECT label, sum(degree) AS edges, count(*) AS sources, max(degree) AS "
+		    "WITH all_e AS " +
+		        all_edges +
+		        ", outgoing AS (SELECT label, __gql_source_id, count(*) AS degree FROM all_e "
+		        "GROUP BY 1, 2), incoming AS (SELECT label, __gql_target_id, count(*) AS degree FROM all_e "
+		        "GROUP BY 1, 2), o AS (SELECT label, sum(degree) AS edges, count(*) AS sources, max(degree) AS "
 		        "max_degree "
 		        "FROM outgoing GROUP BY label), i AS (SELECT label, count(*) AS targets, max(degree) AS max_degree "
 		        "FROM incoming GROUP BY label) SELECT " +
@@ -578,20 +593,9 @@ static void CopyGraph(ClientContext &context, TableFunctionInput &input, DataChu
 		}
 
 		GqlQuery(connection, "CREATE SCHEMA IF NOT EXISTS gql_data");
-		auto vertex_table = "graph_" + to_string(graph_id) + "_vertices";
-		auto edge_table = "graph_" + to_string(graph_id) + "_edges";
 		auto current_catalog = GqlQuery(connection, "SELECT current_database()")->GetValue(0, 0).GetValue<string>();
-		qualified_vertex = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(vertex_table);
-		qualified_edge = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(edge_table);
-
-		GqlQuery(connection, "CREATE TABLE " + qualified_vertex + " AS SELECT n." + GqlQuoteIdentifier(IMPORT_ROW_ID) +
-		                         " AS " + GqlQuoteIdentifier("__gql_id") + ", " + NativeLabelExpression(nodes, "n") +
-		                         " AS " + GqlQuoteIdentifier("__gql_label") +
-		                         NativePropertyProjection(nodes.properties, "n") + " FROM gql_copy_nodes n");
-		vertex_count = ScalarCount(connection, "SELECT count(*) FROM " + qualified_vertex);
-		GqlQuery(connection, "CREATE SEQUENCE gql_internal." +
-		                         GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_vertex_id_seq") + " START " +
-		                         to_string(vertex_count + 1));
+		string managed_storage = "wide";
+		context.TryGetCurrentSetting("gql_managed_storage", managed_storage);
 
 		auto start_id = ExternalId("r", edges.start_id);
 		auto end_id = ExternalId("r", edges.end_id);
@@ -602,24 +606,411 @@ static void CopyGraph(ClientContext &context, TableFunctionInput &input, DataChu
 		    ", ';') THEN error('COPY GRAPH relationship :TYPE values must contain exactly one non-empty type') "
 		    "ELSE lower(trim(" +
 		    relationship_type + ")) END";
-		GqlQuery(connection, "CREATE TABLE " + qualified_edge + " AS SELECT row_number() OVER ()::UBIGINT AS " +
-		                         GqlQuoteIdentifier("__gql_edge_id") + ", s." + GqlQuoteIdentifier(IMPORT_ROW_ID) +
-		                         " AS " + GqlQuoteIdentifier("__gql_source_id") + ", t." +
-		                         GqlQuoteIdentifier(IMPORT_ROW_ID) + " AS " + GqlQuoteIdentifier("__gql_target_id") +
-		                         ", " + normalized_relationship_type + " AS " + GqlQuoteIdentifier("__gql_type") +
-		                         NativePropertyProjection(edges.properties, "r") +
-		                         " FROM gql_copy_edges r LEFT JOIN gql_copy_nodes s ON " + start_id + " = " +
-		                         ExternalId("s", nodes.id) + " LEFT JOIN gql_copy_nodes t ON " + end_id + " = " +
-		                         ExternalId("t", nodes.id));
-		edge_count = ScalarCount(connection, "SELECT count(*) FROM " + qualified_edge);
-		GqlQuery(connection, "CREATE SEQUENCE gql_internal." +
-		                         GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_edge_id_seq") + " START " +
-		                         to_string(edge_count + 1));
 
-		GqlAttachManagedGraphTables(connection, data.graph_name, qualified_vertex, "__gql_id", "__gql_label",
-		                            qualified_edge, "__gql_edge_id", "__gql_source_id", "__gql_target_id", "__gql_type",
-		                            false);
-		AnalyzeGraphTables(connection, data.graph_name);
+		if (managed_storage == "partitioned") {
+			auto label_expr = NativeLabelExpression(nodes, "n");
+			auto format_label_list = [](const vector<string> &labels) {
+				string out = "[";
+				for (idx_t i = 0; i < labels.size(); i++) {
+					if (i > 0) {
+						out += ", ";
+					}
+					out += GqlQuoteLiteral(labels[i]);
+				}
+				out += "]::VARCHAR[]";
+				return out;
+			};
+			auto is_temporal_type = [](const LogicalType &type) {
+				switch (type.id()) {
+				case LogicalTypeId::DATE:
+				case LogicalTypeId::TIMESTAMP:
+				case LogicalTypeId::TIMESTAMP_TZ:
+				case LogicalTypeId::TIMESTAMP_MS:
+				case LogicalTypeId::TIMESTAMP_NS:
+				case LogicalTypeId::TIMESTAMP_SEC:
+					return true;
+				default:
+					return false;
+				}
+			};
+			auto pick_temporal_or_numeric_col = [&](const vector<GraphHeaderField> &props, const string &alias,
+			                                        bool allow_numeric) -> string {
+				for (const auto &prop : props) {
+					if (is_temporal_type(prop.source_type)) {
+						return alias + "." + GqlQuoteIdentifier(prop.column_name);
+					}
+				}
+				if (allow_numeric) {
+					for (const auto &prop : props) {
+						if (prop.source_type.IsNumeric()) {
+							return alias + "." + GqlQuoteIdentifier(prop.column_name);
+						}
+					}
+				}
+				return string();
+			};
+
+			// Single-pass discovery of vertex label groups, row counts, and non-null property columns.
+			string node_prop_counts;
+			for (const auto &prop : nodes.properties) {
+				node_prop_counts += ", count(n." + GqlQuoteIdentifier(prop.column_name) + ")::UBIGINT";
+			}
+			// Order smaller partitions first so parent partitions receive contiguous low IDs
+			// (enabling PerfectHashJoin & tighter bitpacking) and are materialized before larger children.
+			auto label_groups =
+			    GqlQuery(connection, "SELECT " + label_expr + " AS labels, count(*)::UBIGINT AS cnt" + node_prop_counts +
+			                             " FROM gql_copy_nodes n GROUP BY 1 ORDER BY cnt ASC, 1 ASC");
+
+			struct VertexPartitionPlan {
+				vector<string> labels;
+				uint64_t row_count = 0;
+				vector<GraphHeaderField> kept_props;
+			};
+			vector<VertexPartitionPlan> vplans;
+			for (idx_t row = 0; row < label_groups->RowCount(); row++) {
+				VertexPartitionPlan plan;
+				auto label_val = label_groups->GetValue(0, row);
+				for (const auto &child : ListValue::GetChildren(label_val)) {
+					if (!child.IsNull()) {
+						plan.labels.push_back(child.GetValue<string>());
+					}
+				}
+				plan.row_count = label_groups->GetValue(1, row).GetValue<uint64_t>();
+				for (idx_t p = 0; p < nodes.properties.size(); p++) {
+					if (label_groups->GetValue(2 + p, row).GetValue<uint64_t>() > 0) {
+						plan.kept_props.push_back(nodes.properties[p]);
+					}
+				}
+				vplans.push_back(std::move(plan));
+			}
+
+			// Map every node's external ID to (orig_row_id, vpart_idx) once, and stage edges with
+			// raw endpoints so we can compute hierarchical vertex clustering + edge triple stats in one pass.
+			string vpart_case = "CASE";
+			for (idx_t idx = 0; idx < vplans.size(); idx++) {
+				vpart_case += " WHEN " + label_expr + " = " + format_label_list(vplans[idx].labels) + " THEN " +
+				              to_string(idx) + "::UBIGINT";
+			}
+			vpart_case += " ELSE 0::UBIGINT END";
+			GqlQuery(connection, "CREATE TEMP TABLE gql_copy_node_parts AS SELECT " + ExternalId("n", nodes.id) +
+			                         " AS __ext_id, n." + GqlQuoteIdentifier(IMPORT_ROW_ID) + " AS __orig_id, " +
+			                         vpart_case + " AS __vpart FROM gql_copy_nodes n");
+			string edge_raw_cols;
+			string edge_prop_counts;
+			for (const auto &prop : edges.properties) {
+				edge_raw_cols += ", r." + GqlQuoteIdentifier(prop.column_name);
+				edge_prop_counts += ", count(r." + GqlQuoteIdentifier(prop.column_name) + ")::UBIGINT";
+			}
+			GqlQuery(connection, "CREATE TEMP TABLE gql_copy_edges_stage AS SELECT s.__orig_id AS __src_orig_id, "
+			                     "s.__vpart AS __src_vpart, t.__orig_id AS __dst_orig_id, t.__vpart AS __dst_vpart, " +
+			                         normalized_relationship_type + " AS __edge_type" + edge_raw_cols +
+			                         " FROM gql_copy_edges r LEFT JOIN gql_copy_node_parts s ON " + start_id +
+			                         " = s.__ext_id LEFT JOIN gql_copy_node_parts t ON " + end_id + " = t.__ext_id");
+
+			auto edge_triples = GqlQuery(
+			    connection,
+			    "SELECT __edge_type, __src_vpart, __dst_vpart, count(*)::UBIGINT, "
+			    "approx_count_distinct(__src_orig_id)::UBIGINT, approx_count_distinct(__dst_orig_id)::UBIGINT" +
+			        edge_prop_counts + " FROM gql_copy_edges_stage r GROUP BY 1, 2, 3 ORDER BY 1, 2, 3");
+
+			struct EdgeTriplePlan {
+				string etype;
+				idx_t src_vpart = 0;
+				idx_t dst_vpart = 0;
+				uint64_t edge_count = 0;
+				uint64_t distinct_src = 0;
+				uint64_t distinct_dst = 0;
+				vector<GraphHeaderField> kept_props;
+			};
+			vector<EdgeTriplePlan> eplans;
+			for (idx_t row = 0; row < edge_triples->RowCount(); row++) {
+				EdgeTriplePlan plan;
+				plan.etype = edge_triples->GetValue(0, row).GetValue<string>();
+				plan.src_vpart = edge_triples->GetValue(1, row).IsNull()
+				                     ? idx_t(0)
+				                     : NumericCast<idx_t>(edge_triples->GetValue(1, row).GetValue<uint64_t>());
+				plan.dst_vpart = edge_triples->GetValue(2, row).IsNull()
+				                     ? idx_t(0)
+				                     : NumericCast<idx_t>(edge_triples->GetValue(2, row).GetValue<uint64_t>());
+				plan.edge_count = edge_triples->GetValue(3, row).GetValue<uint64_t>();
+				plan.distinct_src = edge_triples->GetValue(4, row).GetValue<uint64_t>();
+				plan.distinct_dst = edge_triples->GetValue(5, row).GetValue<uint64_t>();
+				for (idx_t p = 0; p < edges.properties.size(); p++) {
+					if (edge_triples->GetValue(6 + p, row).GetValue<uint64_t>() > 0) {
+						plan.kept_props.push_back(edges.properties[p]);
+					}
+				}
+				eplans.push_back(std::move(plan));
+			}
+
+			// Materialize vertex partitions with contiguous dense IDs (__gql_id = base + rowid)
+			// and hierarchical cache-friendly row clustering:
+			//   1. Functional/many-to-one child partitions co-cluster by (parent __gql_id, temporal col).
+			//   2. Homogeneous self-edge partitions cluster via O(V+E) hub-neighbor locality.
+			//   3. Standalone partitions cluster by temporal/numeric range column.
+			GqlQuery(connection, "CREATE TEMP TABLE gql_copy_node_id_map (__orig_id UBIGINT, __gql_id UBIGINT)");
+			vector<GqlManagedPartitionSpec> vertex_specs;
+			uint64_t next_v_slab = 1;
+			if (vplans.empty()) {
+				auto vtable = "graph_" + to_string(graph_id) + "_v_0";
+				auto qualified = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(vtable);
+				GqlQuery(connection, "CREATE TABLE " + qualified + " AS SELECT n." +
+				                         GqlQuoteIdentifier(IMPORT_ROW_ID) + " AS \"__gql_id\"" +
+				                         NativePropertyProjection(nodes.properties, "n") +
+				                         " FROM gql_copy_nodes n WHERE false");
+				const auto slab_size = GqlPartitionSlabSize(0);
+				GqlCreatePartitionSequence(connection, vtable, next_v_slab, next_v_slab + slab_size - 1);
+				next_v_slab += slab_size;
+				vertex_specs.push_back({qualified, "__gql_id", {}, "", "", 0, 0});
+			} else {
+				for (idx_t vidx = 0; vidx < vplans.size(); vidx++) {
+					const auto &vp = vplans[vidx];
+					const auto slab_start = next_v_slab;
+					const auto slab_size = GqlPartitionSlabSize(vp.row_count);
+					const auto slab_end = slab_start + slab_size - 1;
+					const auto slab_base = slab_start - 1;
+					next_v_slab = slab_end + 1;
+					auto vtable = "graph_" + to_string(graph_id) + "_v_" + to_string(vidx);
+					auto qualified = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(vtable);
+					auto label_filter = label_expr + " = " + format_label_list(vp.labels);
+					auto temporal_col = pick_temporal_or_numeric_col(vp.kept_props, "n", false);
+					auto sort_fallback_col = pick_temporal_or_numeric_col(vp.kept_props, "n", true);
+
+					// Apply parent/self-edge clustering only to compact partitions (<= 1 row group).
+					// Multi-row-group fact/event partitions (e.g. millions of messages/comments) typically
+					// arrive in natural temporal/thread/container order; re-sorting them by a low-cardinality
+					// foreign key scatters multi-hop joins and inflates COPY GRAPH load time.
+					const bool allow_recluster = vp.row_count <= DEFAULT_ROW_GROUP_SIZE;
+					const EdgeTriplePlan *parent_edge = nullptr;
+					if (allow_recluster) {
+						for (const auto &ep : eplans) {
+							if (ep.src_vpart == vidx && ep.dst_vpart < vidx && ep.edge_count > 0 &&
+							    vplans[ep.dst_vpart].row_count * 4 <= vp.row_count &&
+							    ep.edge_count <= vp.row_count + vp.row_count / 5 + 1 &&
+							    ep.distinct_src * 2 >= vp.row_count) {
+								if (!parent_edge || ep.distinct_src > parent_edge->distinct_src ||
+								    (ep.distinct_src == parent_edge->distinct_src &&
+								     vplans[ep.dst_vpart].row_count > vplans[parent_edge->dst_vpart].row_count)) {
+									parent_edge = &ep;
+								}
+							}
+						}
+					}
+					// Otherwise check for a homogeneous self-edge partition (e.g. Person -[:KNOWS]-> Person).
+					const EdgeTriplePlan *self_edge = nullptr;
+					if (allow_recluster && !parent_edge) {
+						for (const auto &ep : eplans) {
+							if (ep.src_vpart == vidx && ep.dst_vpart == vidx && ep.edge_count > 0) {
+								if (!self_edge || ep.edge_count > self_edge->edge_count) {
+									self_edge = &ep;
+								}
+							}
+						}
+					}
+
+					string order_query;
+					if (parent_edge) {
+						string order_cols = "p.__parent_id NULLS LAST";
+						if (!temporal_col.empty()) {
+							order_cols += ", " + temporal_col + " NULLS LAST";
+						}
+						order_cols += ", n." + GqlQuoteIdentifier(IMPORT_ROW_ID);
+						order_query =
+						    "WITH parent_map AS ("
+						    "SELECT e.__src_orig_id AS __orig_id, min(m.__gql_id) AS __parent_id "
+						    "FROM gql_copy_edges_stage e "
+						    "JOIN gql_copy_node_id_map m ON e.__dst_orig_id = m.__orig_id "
+						    "WHERE e.__edge_type = " +
+						    GqlQuoteLiteral(parent_edge->etype) + " AND e.__src_vpart = " + to_string(vidx) +
+						    "::UBIGINT AND e.__dst_vpart = " + to_string(parent_edge->dst_vpart) +
+						    "::UBIGINT GROUP BY 1) "
+						    "SELECT n." +
+						    GqlQuoteIdentifier(IMPORT_ROW_ID) + " AS __orig_id, (" + to_string(slab_base) +
+						    "::UBIGINT + row_number() OVER (ORDER BY " + order_cols +
+						    ")::UBIGINT) AS __gql_id FROM gql_copy_nodes n "
+						    "LEFT JOIN parent_map p ON n." +
+						    GqlQuoteIdentifier(IMPORT_ROW_ID) + " = p.__orig_id WHERE " + label_filter;
+					} else if (self_edge && vp.row_count >= 16) {
+						// Lightweight O(V+E) hub-cluster ordering: assign each vertex to its highest-degree
+						// neighbor's hub rank so communities receive contiguous __gql_id ranges.
+						string edge_where = "e.__edge_type = " + GqlQuoteLiteral(self_edge->etype) +
+						                    " AND e.__src_vpart = " + to_string(vidx) +
+						                    "::UBIGINT AND e.__dst_vpart = " + to_string(vidx) + "::UBIGINT";
+						order_query =
+						    "WITH undir AS ("
+						    "SELECT __src_orig_id AS u, __dst_orig_id AS v FROM gql_copy_edges_stage e WHERE " +
+						    edge_where +
+						    " UNION ALL "
+						    "SELECT __dst_orig_id AS u, __src_orig_id AS v FROM gql_copy_edges_stage e WHERE " +
+						    edge_where +
+						    "), deg AS ("
+						    "SELECT u, count(*)::UBIGINT AS d FROM undir GROUP BY 1"
+						    "), hub_rank AS ("
+						    "SELECT u, d, row_number() OVER (ORDER BY d DESC, u ASC)::UBIGINT AS hrank FROM deg"
+						    "), cluster_key AS ("
+						    "SELECT undir.u, min(hr.hrank) AS ckey FROM undir JOIN hub_rank hr ON undir.v = hr.u "
+						    "GROUP BY 1) "
+						    "SELECT n." +
+						    GqlQuoteIdentifier(IMPORT_ROW_ID) + " AS __orig_id, (" + to_string(slab_base) +
+						    "::UBIGINT + row_number() OVER (ORDER BY ck.ckey NULLS LAST, hr.d DESC NULLS LAST, n." +
+						    GqlQuoteIdentifier(IMPORT_ROW_ID) +
+						    ")::UBIGINT) AS __gql_id FROM gql_copy_nodes n "
+						    "LEFT JOIN cluster_key ck ON n." +
+						    GqlQuoteIdentifier(IMPORT_ROW_ID) +
+						    " = ck.u "
+						    "LEFT JOIN hub_rank hr ON n." +
+						    GqlQuoteIdentifier(IMPORT_ROW_ID) + " = hr.u WHERE " + label_filter;
+					} else {
+						string order_cols;
+						if (allow_recluster && !sort_fallback_col.empty()) {
+							order_cols = sort_fallback_col + " NULLS LAST, ";
+						}
+						order_cols += "n." + GqlQuoteIdentifier(IMPORT_ROW_ID);
+						order_query = "SELECT n." + GqlQuoteIdentifier(IMPORT_ROW_ID) + " AS __orig_id, (" +
+						              to_string(slab_base) + "::UBIGINT + row_number() OVER (ORDER BY " + order_cols +
+						              ")::UBIGINT) AS __gql_id FROM gql_copy_nodes n WHERE " + label_filter;
+					}
+
+					GqlQuery(connection, "CREATE TEMP TABLE gql_copy_vpart_order AS " + order_query);
+					GqlQuery(connection,
+					         "INSERT INTO gql_copy_node_id_map SELECT __orig_id, __gql_id FROM gql_copy_vpart_order");
+					GqlQuery(connection, "CREATE TABLE " + qualified + " AS SELECT o.__gql_id AS \"__gql_id\"" +
+					                         NativePropertyProjection(vp.kept_props, "n") +
+					                         " FROM gql_copy_vpart_order o JOIN gql_copy_nodes n ON o.__orig_id = n." +
+					                         GqlQuoteIdentifier(IMPORT_ROW_ID) + " ORDER BY o.__gql_id");
+					GqlQuery(connection, "DROP TABLE gql_copy_vpart_order");
+					GqlCreatePartitionSequence(connection, vtable, slab_start + vp.row_count, slab_end);
+					vertex_count += vp.row_count;
+					vertex_specs.push_back({qualified, "__gql_id", vp.labels, "", "", 0, 0});
+				}
+			}
+			GqlQuery(connection, "CREATE SEQUENCE gql_internal." +
+			                         GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_vertex_id_seq") + " START " +
+			                         to_string(next_v_slab));
+
+			// Materialize each edge partition sorted by its higher-cardinality endpoint first
+			// via a single pre-mapped, partition-clustered staging pass (1 scan + 2 vertex ID joins total
+			// instead of E full scans and 2E joins) with compact headroom slabs and per-partition sequences.
+			vector<GqlManagedPartitionSpec> edge_specs;
+			uint64_t next_e_slab = 1;
+			if (eplans.empty()) {
+				auto etable = "graph_" + to_string(graph_id) + "_e_0";
+				auto qualified = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(etable);
+				GqlQuery(connection, "CREATE TABLE " + qualified +
+				                         " AS SELECT CAST(NULL AS UBIGINT) AS \"__gql_edge_id\", "
+				                         "CAST(NULL AS UBIGINT) AS \"__gql_source_id\", "
+				                         "CAST(NULL AS UBIGINT) AS \"__gql_target_id\"" +
+				                         NativePropertyProjection(edges.properties, "r") +
+				                         " FROM gql_copy_edges r WHERE false");
+				const auto slab_size = GqlPartitionSlabSize(0);
+				GqlCreatePartitionSequence(connection, etable, next_e_slab, next_e_slab + slab_size - 1);
+				next_e_slab += slab_size;
+				edge_specs.push_back({qualified, "__gql_edge_id", {}, "__gql_source_id", "__gql_target_id", 0, 0});
+			} else {
+				GqlQuery(connection, "CREATE TEMP TABLE gql_copy_epart_plan ("
+				                     "__edge_type VARCHAR, __src_vpart UBIGINT, __dst_vpart UBIGINT, "
+				                     "__epart_idx UINTEGER, __sort_dst_first BOOLEAN)");
+				string plan_values;
+				for (idx_t row = 0; row < eplans.size(); row++) {
+					const auto &ep = eplans[row];
+					const bool sort_target_first = ep.distinct_dst > ep.distinct_src * 2;
+					if (row > 0) {
+						plan_values += ", ";
+					}
+					plan_values += "(" + GqlQuoteLiteral(ep.etype) + ", " + to_string(ep.src_vpart) + "::UBIGINT, " +
+					               to_string(ep.dst_vpart) + "::UBIGINT, " + to_string(row) + "::UINTEGER, " +
+					               (sort_target_first ? "true" : "false") + ")";
+				}
+				GqlQuery(connection, "INSERT INTO gql_copy_epart_plan VALUES " + plan_values);
+
+				string all_raw_edge_props;
+				for (const auto &prop : edges.properties) {
+					all_raw_edge_props += ", r." + GqlQuoteIdentifier(prop.column_name);
+				}
+				GqlQuery(connection,
+				         "CREATE TEMP TABLE gql_copy_edges_mapped AS "
+				         "SELECT p.__epart_idx, ms.__gql_id AS __gql_source_id, mt.__gql_id AS __gql_target_id" +
+				             all_raw_edge_props +
+				             " FROM gql_copy_edges_stage r "
+				             "JOIN gql_copy_epart_plan p ON r.__edge_type = p.__edge_type "
+				             "AND r.__src_vpart IS NOT DISTINCT FROM p.__src_vpart "
+				             "AND r.__dst_vpart IS NOT DISTINCT FROM p.__dst_vpart "
+				             "LEFT JOIN gql_copy_node_id_map ms ON r.__src_orig_id = ms.__orig_id "
+				             "LEFT JOIN gql_copy_node_id_map mt ON r.__dst_orig_id = mt.__orig_id "
+				             "ORDER BY p.__epart_idx, "
+				             "CASE WHEN p.__sort_dst_first THEN mt.__gql_id ELSE ms.__gql_id END, "
+				             "CASE WHEN p.__sort_dst_first THEN ms.__gql_id ELSE mt.__gql_id END");
+				GqlQuery(connection, "DROP TABLE IF EXISTS gql_copy_epart_plan");
+
+				for (idx_t row = 0; row < eplans.size(); row++) {
+					const auto &ep = eplans[row];
+					const auto slab_start = next_e_slab;
+					const auto slab_size = GqlPartitionSlabSize(ep.edge_count);
+					const auto slab_end = slab_start + slab_size - 1;
+					const auto slab_base = slab_start - 1;
+					next_e_slab = slab_end + 1;
+					auto etable = "graph_" + to_string(graph_id) + "_e_" + to_string(row);
+					auto qualified = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(etable);
+					const bool sort_target_first = ep.distinct_dst > ep.distinct_src * 2;
+					const string sort_expr = sort_target_first ? "sub.__gql_target_id, sub.__gql_source_id"
+					                                           : "sub.__gql_source_id, sub.__gql_target_id";
+					GqlQuery(connection,
+					         "CREATE TABLE " + qualified + " AS SELECT (" + to_string(slab_base) +
+					             "::UBIGINT + row_number() OVER (ORDER BY " + sort_expr +
+					             ")::UBIGINT) AS \"__gql_edge_id\", sub.__gql_source_id, sub.__gql_target_id" +
+					             NativePropertyProjection(ep.kept_props, "sub") +
+					             " FROM gql_copy_edges_mapped sub WHERE sub.__epart_idx = " + to_string(row) +
+					             "::UINTEGER ORDER BY \"__gql_edge_id\"");
+					GqlCreatePartitionSequence(connection, etable, slab_start + ep.edge_count, slab_end);
+					edge_count += ep.edge_count;
+					edge_specs.push_back({qualified, "__gql_edge_id", {ep.etype}, "__gql_source_id", "__gql_target_id",
+					                      ep.src_vpart, ep.dst_vpart});
+				}
+				GqlQuery(connection, "DROP TABLE IF EXISTS gql_copy_edges_mapped");
+			}
+			GqlQuery(connection, "DROP TABLE IF EXISTS gql_copy_node_id_map");
+			GqlQuery(connection, "DROP TABLE IF EXISTS gql_copy_edges_stage");
+			GqlQuery(connection, "DROP TABLE IF EXISTS gql_copy_node_parts");
+			GqlQuery(connection, "CREATE SEQUENCE gql_internal." +
+			                         GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_edge_id_seq") + " START " +
+			                         to_string(next_e_slab));
+			GqlAttachPartitionedManagedGraphTables(connection, data.graph_name, vertex_specs, edge_specs);
+			AnalyzeGraphTables(connection, data.graph_name);
+		} else {
+			auto vertex_table = "graph_" + to_string(graph_id) + "_vertices";
+			auto edge_table = "graph_" + to_string(graph_id) + "_edges";
+			qualified_vertex = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(vertex_table);
+			qualified_edge = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(edge_table);
+
+			GqlQuery(connection, "CREATE TABLE " + qualified_vertex + " AS SELECT n." +
+			                         GqlQuoteIdentifier(IMPORT_ROW_ID) + " AS " + GqlQuoteIdentifier("__gql_id") +
+			                         ", " + NativeLabelExpression(nodes, "n") + " AS " +
+			                         GqlQuoteIdentifier("__gql_label") +
+			                         NativePropertyProjection(nodes.properties, "n") + " FROM gql_copy_nodes n");
+			vertex_count = ScalarCount(connection, "SELECT count(*) FROM " + qualified_vertex);
+			GqlQuery(connection, "CREATE SEQUENCE gql_internal." +
+			                         GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_vertex_id_seq") + " START " +
+			                         to_string(vertex_count + 1));
+
+			GqlQuery(connection, "CREATE TABLE " + qualified_edge + " AS SELECT row_number() OVER ()::UBIGINT AS " +
+			                         GqlQuoteIdentifier("__gql_edge_id") + ", s." + GqlQuoteIdentifier(IMPORT_ROW_ID) +
+			                         " AS " + GqlQuoteIdentifier("__gql_source_id") + ", t." +
+			                         GqlQuoteIdentifier(IMPORT_ROW_ID) + " AS " + GqlQuoteIdentifier("__gql_target_id") +
+			                         ", " + normalized_relationship_type + " AS " + GqlQuoteIdentifier("__gql_type") +
+			                         NativePropertyProjection(edges.properties, "r") +
+			                         " FROM gql_copy_edges r LEFT JOIN gql_copy_nodes s ON " + start_id + " = " +
+			                         ExternalId("s", nodes.id) + " LEFT JOIN gql_copy_nodes t ON " + end_id + " = " +
+			                         ExternalId("t", nodes.id));
+			edge_count = ScalarCount(connection, "SELECT count(*) FROM " + qualified_edge);
+			GqlQuery(connection, "CREATE SEQUENCE gql_internal." +
+			                         GqlQuoteIdentifier("graph_" + to_string(graph_id) + "_edge_id_seq") + " START " +
+			                         to_string(edge_count + 1));
+
+			GqlAttachManagedGraphTables(connection, data.graph_name, qualified_vertex, "__gql_id", "__gql_label",
+			                            qualified_edge, "__gql_edge_id", "__gql_source_id", "__gql_target_id",
+			                            "__gql_type", false);
+			AnalyzeGraphTables(connection, data.graph_name);
+		}
 		connection.Commit();
 	} catch (...) {
 		if (connection.HasActiveTransaction()) {

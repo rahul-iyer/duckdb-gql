@@ -11,11 +11,18 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/profiler/profiling_node.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/storage/table/row_group.hpp"
+#include "duckdb/storage/table/row_group_collection.hpp"
+#include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/transaction/local_storage.hpp"
 
 #include <algorithm>
 
@@ -238,17 +245,22 @@ struct GqlLayoutCache : ObjectCacheEntry {
 	unordered_map<uint64_t, Entry> entries;
 };
 
-optional_ptr<DuckTableEntry> NativeTable(ClientContext &context, const GqlElementTableBinding &table) {
-	if (!StringUtil::CIEquals(table.ownership, "MANAGED") || !table.relation_sql.empty()) {
-		return nullptr;
-	}
-	auto &catalog = Catalog::GetCatalog(context, Identifier(table.catalog_name));
-	auto entry = catalog.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(table.schema_name),
-	                              Identifier(table.table_name), OnEntryNotFound::RETURN_NULL);
+optional_ptr<DuckTableEntry> NativeTableByName(ClientContext &context, const string &catalog_name,
+                                               const string &schema_name, const string &table_name) {
+	auto &catalog = Catalog::GetCatalog(context, Identifier(catalog_name));
+	auto entry = catalog.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(schema_name), Identifier(table_name),
+	                              OnEntryNotFound::RETURN_NULL);
 	if (!entry || !entry->Cast<TableCatalogEntry>().IsDuckTable()) {
 		return nullptr;
 	}
 	return &entry->Cast<DuckTableEntry>();
+}
+
+optional_ptr<DuckTableEntry> NativeTable(ClientContext &context, const GqlElementTableBinding &table) {
+	if (!StringUtil::CIEquals(table.ownership, "MANAGED") || !table.relation_sql.empty()) {
+		return nullptr;
+	}
+	return NativeTableByName(context, table.catalog_name, table.schema_name, table.table_name);
 }
 
 bool HasUnsignedColumn(const DuckTableEntry &table, const string &column) {
@@ -405,6 +417,198 @@ shared_ptr<GqlGraphLayout> ReadLayout(Connection &connection, const GqlTableGrap
 	return layout;
 }
 
+shared_ptr<GqlGraphLayout> ReadPartitionedLayout(Connection &connection, const GqlTableGraphBinding &graph) {
+	auto layout = make_shared_ptr<GqlGraphLayout>();
+	if (graph.vertex.managed_partitions.size() > MAX_LABEL_GROUPS) {
+		return nullptr;
+	}
+	unordered_map<uint64_t, uint64_t> vpart_low;
+	unordered_map<uint64_t, uint64_t> vpart_count;
+	for (const auto &vp : graph.vertex.managed_partitions) {
+		auto native = NativeTableByName(*connection.context, vp.catalog_name, vp.schema_name, vp.table_name);
+		// O(1) metadata fast path for DuckGQL-owned managed partition tables (unique __gql_id by construction).
+		bool fast_loaded = false;
+		if (native && vp.schema_name == "gql_data" && vp.key_column == "__gql_id") {
+			const auto count = native->GetStorage().GetTotalRows();
+			if (count == 0) {
+				fast_loaded = true;
+			} else {
+				auto col_idx = native->GetColumn(Identifier(vp.key_column)).Logical().index;
+				auto stats = native->GetStatistics(*connection.context, col_idx);
+				if (stats && NumericStats::HasMinMax(*stats)) {
+					const auto low = NumericStats::GetMin<uint64_t>(*stats);
+					const auto high = NumericStats::GetMax<uint64_t>(*stats);
+					GqlGraphLayout::Group group;
+					group.labels = vp.static_labels;
+					group.low = low;
+					group.high = high;
+					group.count = count;
+					group.dense = (high >= low && count == high - low + 1);
+					vpart_low[vp.element_table_id] = low;
+					vpart_count[vp.element_table_id] = count;
+					layout->vertex_count += count;
+					layout->groups.push_back(std::move(group));
+					fast_loaded = true;
+				}
+			}
+		}
+		if (fast_loaded) {
+			continue;
+		}
+		auto qualified = GqlQuoteIdentifier(vp.catalog_name) + "." + GqlQuoteIdentifier(vp.schema_name) + "." +
+		                 GqlQuoteIdentifier(vp.table_name);
+		auto key = GqlQuoteIdentifier(vp.key_column);
+		auto res = GqlQuery(connection, "SELECT min(" + key + "), max(" + key + "), count(*)::UBIGINT, count(" + key +
+		                                    ") = count(DISTINCT " + key + "), count(*) = max(" + key + ") - min(" +
+		                                    key + ") + 1 AND sum(" + key + "::HUGEINT) * 2 = (min(" + key +
+		                                    ")::HUGEINT + max(" + key + ")::HUGEINT) * count(*) FROM " + qualified);
+		if (res->RowCount() != 1) {
+			return nullptr;
+		}
+		auto count = res->GetValue(2, 0).GetValue<uint64_t>();
+		if (count == 0) {
+			continue;
+		}
+		if (res->GetValue(3, 0).IsNull() || !res->GetValue(3, 0).GetValue<bool>() || res->GetValue(0, 0).IsNull()) {
+			return nullptr;
+		}
+		GqlGraphLayout::Group group;
+		group.labels = vp.static_labels;
+		group.low = res->GetValue(0, 0).GetValue<uint64_t>();
+		group.high = res->GetValue(1, 0).GetValue<uint64_t>();
+		group.count = count;
+		group.dense = !res->GetValue(4, 0).IsNull() && res->GetValue(4, 0).GetValue<bool>();
+		vpart_low[vp.element_table_id] = group.low;
+		vpart_count[vp.element_table_id] = count;
+		layout->vertex_count += count;
+		layout->groups.push_back(std::move(group));
+	}
+	std::sort(layout->groups.begin(), layout->groups.end(),
+	          [](const GqlGraphLayout::Group &a, const GqlGraphLayout::Group &b) { return a.low < b.low; });
+	for (idx_t index = 0; index < layout->groups.size(); index++) {
+		const auto &group = layout->groups[index];
+		if (layout->blocks.empty() || group.low > layout->blocks.back().high) {
+			layout->blocks.push_back({group.low, group.high, 0, false, {}});
+		}
+		auto &block = layout->blocks.back();
+		block.high = MaxValue(block.high, group.high);
+		block.count += group.count;
+		block.groups.push_back(index);
+	}
+	for (auto &block : layout->blocks) {
+		bool dense = block.count == block.high - block.low + 1;
+		if (block.groups.size() == 1) {
+			dense = layout->groups[block.groups[0]].dense;
+		}
+		block.dense = dense;
+	}
+	vector<uint64_t> starts;
+	for (const auto &group : layout->groups) {
+		starts.push_back(group.low);
+		if (group.high != NumericLimits<uint64_t>::Maximum()) {
+			starts.push_back(group.high + 1);
+		}
+	}
+	std::sort(starts.begin(), starts.end());
+	starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+	for (idx_t index = 0; index < starts.size(); index++) {
+		GqlGraphLayout::Segment segment;
+		segment.low = starts[index];
+		segment.high = index + 1 < starts.size() ? starts[index + 1] - 1 : NumericLimits<uint64_t>::Maximum();
+		const auto length = static_cast<double>(segment.high - segment.low) + 1;
+		double total = 0;
+		for (idx_t group_index = 0; group_index < layout->groups.size(); group_index++) {
+			const auto &group = layout->groups[group_index];
+			if (group.low > segment.low) {
+				break;
+			}
+			if (group.high < segment.high) {
+				continue;
+			}
+			if (group.dense) {
+				segment.groups = {group_index};
+				segment.shares = {1};
+				total = 1;
+				break;
+			}
+			const auto share =
+			    static_cast<double>(group.count) * length / (static_cast<double>(group.high - group.low) + 1);
+			segment.groups.push_back(group_index);
+			segment.shares.push_back(share);
+			total += share;
+		}
+		if (segment.groups.empty()) {
+			continue;
+		}
+		for (auto &share : segment.shares) {
+			share /= total;
+		}
+		layout->segments.push_back(std::move(segment));
+	}
+	const auto last = layout->segments.empty() ? 0 : layout->segments.size() - 1;
+	auto find_segment_for_id = [&](uint64_t id) -> int64_t {
+		for (idx_t s = 0; s < layout->segments.size(); s++) {
+			if (id >= layout->segments[s].low && id <= layout->segments[s].high) {
+				return NumericCast<int64_t>(s);
+			}
+		}
+		return -1;
+	};
+	for (const auto &ep : graph.edge.managed_partitions) {
+		if (ep.static_labels.empty()) {
+			continue;
+		}
+		// O(1) metadata fast path when edge partition endpoints map cleanly to dense vertex partitions.
+		auto native = NativeTableByName(*connection.context, ep.catalog_name, ep.schema_name, ep.table_name);
+		auto src_low_it = vpart_low.find(ep.source_table_id);
+		auto dst_low_it = vpart_low.find(ep.target_table_id);
+		if (native && src_low_it != vpart_low.end() && dst_low_it != vpart_low.end()) {
+			const auto src_seg = find_segment_for_id(src_low_it->second);
+			const auto dst_seg = find_segment_for_id(dst_low_it->second);
+			if (src_seg >= 0 && dst_seg >= 0) {
+				const auto cnt = native->GetStorage().GetTotalRows();
+				if (cnt == 0) {
+					continue;
+				}
+				const auto row_groups = (cnt + DEFAULT_ROW_GROUP_SIZE - 1) / DEFAULT_ROW_GROUP_SIZE;
+				auto src_stats =
+				    native->GetStatistics(*connection.context, native->GetColumn(Identifier(ep.source_column)).Logical().index);
+				auto dst_stats =
+				    native->GetStatistics(*connection.context, native->GetColumn(Identifier(ep.target_column)).Logical().index);
+				auto src_ndv = src_stats ? src_stats->GetDistinctCount() : 0;
+				auto dst_ndv = dst_stats ? dst_stats->GetDistinctCount() : 0;
+				const auto src_cap = MinValue<uint64_t>(cnt, vpart_count[ep.source_table_id]);
+				const auto dst_cap = MinValue<uint64_t>(cnt, vpart_count[ep.target_table_id]);
+				const auto distinct_src = src_ndv > 0 ? MinValue<uint64_t>(src_ndv, src_cap) : src_cap;
+				const auto distinct_dst = dst_ndv > 0 ? MinValue<uint64_t>(dst_ndv, dst_cap) : dst_cap;
+				layout->edge_count += cnt;
+				layout->triples[ep.static_labels[0]].push_back(
+				    {src_seg, dst_seg, cnt, distinct_src, distinct_dst, row_groups});
+				continue;
+			}
+		}
+		auto qualified = GqlQuoteIdentifier(ep.catalog_name) + "." + GqlQuoteIdentifier(ep.schema_name) + "." +
+		                 GqlQuoteIdentifier(ep.table_name);
+		auto source = GqlQuoteIdentifier(ep.source_column);
+		auto target = GqlQuoteIdentifier(ep.target_column);
+		auto edges = GqlQuery(connection,
+		                      "SELECT " + SegmentOf(*layout, source, 0, last) + ", " +
+		                          SegmentOf(*layout, target, 0, last) + ", count(*)::UBIGINT, approx_count_distinct(" +
+		                          source + ")::UBIGINT, approx_count_distinct(" + target +
+		                          ")::UBIGINT, approx_count_distinct(rowid // " + to_string(DEFAULT_ROW_GROUP_SIZE) +
+		                          ")::UBIGINT FROM " + qualified + " GROUP BY 1, 2");
+		for (idx_t row = 0; row < edges->RowCount(); row++) {
+			auto cnt = edges->GetValue(2, row).GetValue<uint64_t>();
+			layout->edge_count += cnt;
+			layout->triples[ep.static_labels[0]].push_back(
+			    {edges->GetValue(0, row).GetValue<int64_t>(), edges->GetValue(1, row).GetValue<int64_t>(), cnt,
+			     edges->GetValue(3, row).GetValue<uint64_t>(), edges->GetValue(4, row).GetValue<uint64_t>(),
+			     edges->GetValue(5, row).GetValue<uint64_t>()});
+		}
+	}
+	return layout;
+}
+
 } // namespace
 
 shared_ptr<const GqlGraphLayout> GqlTryGetGraphLayout(ClientContext &context, const GqlTableGraphBinding &graph) {
@@ -413,17 +617,46 @@ shared_ptr<const GqlGraphLayout> GqlTryGetGraphLayout(ClientContext &context, co
 	    !enabled.GetValue<bool>()) {
 		return nullptr;
 	}
+	const bool partitioned = graph.vertex.IsPartitionedManaged() && graph.edge.IsPartitionedManaged();
 	// The tables are read through another connection, which cannot see this transaction's writes.
-	if (!context.transaction.IsAutoCommit() || graph.vertex.label_column.empty() || !graph.vertex.static_labels.empty() ||
-	    graph.edge.label_column.empty() || graph.edge.label_is_list || !graph.edge.static_labels.empty() ||
+	if (!context.transaction.IsAutoCommit() ||
 	    !StringUtil::CIEquals(graph.vertex.catalog_name, graph.edge.catalog_name)) {
 		return nullptr;
 	}
-	auto vertex_table = NativeTable(context, graph.vertex), edge_table = NativeTable(context, graph.edge);
-	if (!vertex_table || !edge_table || !HasUnsignedColumn(*vertex_table, graph.vertex.key_column) ||
-	    !HasUnsignedColumn(*edge_table, graph.edge_source_column) ||
-	    !HasUnsignedColumn(*edge_table, graph.edge_target_column)) {
+	if (!partitioned && (graph.vertex.label_column.empty() || !graph.vertex.static_labels.empty() ||
+	                     graph.edge.label_column.empty() || graph.edge.label_is_list ||
+	                     !graph.edge.static_labels.empty())) {
 		return nullptr;
+	}
+	vector<optional_ptr<DuckTableEntry>> vertex_tables;
+	vector<optional_ptr<DuckTableEntry>> edge_tables;
+	if (partitioned) {
+		for (const auto &vp : graph.vertex.managed_partitions) {
+			auto t = NativeTableByName(context, vp.catalog_name, vp.schema_name, vp.table_name);
+			if (!t || !HasUnsignedColumn(*t, vp.key_column)) {
+				return nullptr;
+			}
+			vertex_tables.push_back(t);
+		}
+		for (const auto &ep : graph.edge.managed_partitions) {
+			auto t = NativeTableByName(context, ep.catalog_name, ep.schema_name, ep.table_name);
+			if (!t || !HasUnsignedColumn(*t, ep.source_column) || !HasUnsignedColumn(*t, ep.target_column)) {
+				return nullptr;
+			}
+			edge_tables.push_back(t);
+		}
+		if (vertex_tables.empty() || edge_tables.empty()) {
+			return nullptr;
+		}
+	} else {
+		auto vertex_table = NativeTable(context, graph.vertex), edge_table = NativeTable(context, graph.edge);
+		if (!vertex_table || !edge_table || !HasUnsignedColumn(*vertex_table, graph.vertex.key_column) ||
+		    !HasUnsignedColumn(*edge_table, graph.edge_source_column) ||
+		    !HasUnsignedColumn(*edge_table, graph.edge_target_column)) {
+			return nullptr;
+		}
+		vertex_tables.push_back(vertex_table);
+		edge_tables.push_back(edge_table);
 	}
 	auto database = DatabaseManager::Get(context).GetDatabase(context, Identifier(graph.vertex.catalog_name));
 	if (!database || !database->GetCatalog().IsDuckCatalog()) {
@@ -433,10 +666,14 @@ shared_ptr<const GqlGraphLayout> GqlTryGetGraphLayout(ClientContext &context, co
 		LayoutKey key;
 		key.graph_version = graph.graph_version;
 		key.writes = GqlReadGraphWriteToken(context, graph);
-		key.vertex_oid = vertex_table->oid;
-		key.edge_oid = edge_table->oid;
-		key.vertex_rows = vertex_table->GetStorage().GetTotalRows();
-		key.edge_rows = edge_table->GetStorage().GetTotalRows();
+		for (auto t : vertex_tables) {
+			key.vertex_oid = (key.vertex_oid * 1315423911ULL) ^ t->oid;
+			key.vertex_rows += t->GetStorage().GetTotalRows();
+		}
+		for (auto t : edge_tables) {
+			key.edge_oid = (key.edge_oid * 1315423911ULL) ^ t->oid;
+			key.edge_rows += t->GetStorage().GetTotalRows();
+		}
 		return key;
 	};
 	const auto key = read_key();
@@ -458,12 +695,14 @@ shared_ptr<const GqlGraphLayout> GqlTryGetGraphLayout(ClientContext &context, co
 			entry.uses++;
 			return entry.layout;
 		}
-		if (!(entry.stale_key == key)) {
-			entry.stale_key = key;
-			entry.stale_binds = 0;
-		}
-		if (++entry.stale_binds < entry.backoff) {
-			return nullptr;
+		if (!partitioned) {
+			if (!(entry.stale_key == key)) {
+				entry.stale_key = key;
+				entry.stale_binds = 0;
+			}
+			if (++entry.stale_binds < entry.backoff) {
+				return nullptr;
+			}
 		}
 	}
 	shared_ptr<GqlGraphLayout> layout;
@@ -471,7 +710,7 @@ shared_ptr<const GqlGraphLayout> GqlTryGetGraphLayout(ClientContext &context, co
 	{
 		Connection connection(*context.db);
 		connection.BeginTransaction();
-		layout = ReadLayout(connection, graph);
+		layout = partitioned ? ReadPartitionedLayout(connection, graph) : ReadLayout(connection, graph);
 		snapshot_start = DuckTransaction::Get(*connection.context, *database).start_time;
 		connection.Commit();
 	}
@@ -482,8 +721,9 @@ shared_ptr<const GqlGraphLayout> GqlTryGetGraphLayout(ClientContext &context, co
 	lock_guard<mutex> guard(cache->lock);
 	auto &entry = cache->entries[graph.graph_id];
 	if (entry.read) {
-		entry.backoff = entry.uses < 4 * entry.backoff ? MinValue(entry.backoff * 2, MAX_RECOMPUTE_BACKOFF)
-		                                               : MaxValue<idx_t>(entry.backoff / 2, 1);
+		entry.backoff = partitioned ? 1
+		                            : (entry.uses < 4 * entry.backoff ? MinValue(entry.backoff * 2, MAX_RECOMPUTE_BACKOFF)
+		                                                              : MaxValue<idx_t>(entry.backoff / 2, 1));
 	}
 	entry.layout = layout;
 	entry.read = true;
@@ -574,25 +814,229 @@ unique_ptr<BaseStatistics> ElementScanStatistics(ClientContext &context, TableFu
 	return result;
 }
 
+// Fine-grained morsel-driven parallel scan for partitioned tables whose compact row-group
+// count is smaller than the thread pool (e.g. a 226K-row KNOWS table has only 2 DuckDB
+// 122,880-row groups, which would otherwise starve 4+ threads on heavy downstream joins).
+constexpr idx_t ELEMENT_SCAN_MORSEL_ROWS = 16384; // 8 * STANDARD_VECTOR_SIZE
+
+struct ElementScanMorsel {
+	SegmentNode<RowGroup> *rg_node = nullptr;
+	idx_t start_vector = 0;
+	idx_t end_row = 0;
+};
+
+struct ElementScanGlobalState : GlobalTableFunctionState {
+	bool use_morsels = false;
+	unique_ptr<GlobalTableFunctionState> native_global;
+	shared_ptr<RowGroupCollection> collection;
+	shared_ptr<RowGroupSegmentTree> row_groups;
+	vector<StorageIndex> storage_ids;
+	vector<idx_t> projection_ids;
+	vector<LogicalType> scanned_types;
+	optional_ptr<TableFilterSet> filters;
+	idx_t total_rows = 0;
+	idx_t max_threads = 1;
+	vector<ElementScanMorsel> morsels;
+	atomic<idx_t> next_morsel {0};
+	atomic<idx_t> scanned_rows {0};
+
+	idx_t MaxThreads() const override {
+		return use_morsels ? max_threads : native_global->MaxThreads();
+	}
+};
+
+struct ElementScanLocalState : LocalTableFunctionState {
+	unique_ptr<LocalTableFunctionState> native_local;
+	TableScanState scan_state;
+	DataChunk all_columns;
+	bool has_active_morsel = false;
+	idx_t batch_index = 0;
+	idx_t rows_scanned = 0;
+};
+
+unique_ptr<GlobalTableFunctionState> ElementScanGlobalInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto result = make_uniq<ElementScanGlobalState>();
+	auto &bind_data = input.bind_data->Cast<ElementScanBindData>();
+	auto &duck_table = bind_data.table.Cast<DuckTableEntry>();
+	auto &storage = duck_table.GetStorage();
+	const auto available_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	const auto total_rows = storage.GetTotalRows();
+	const auto rg_count = storage.GetRowGroupCount();
+	bool eligible = available_threads > 1 && total_rows >= ELEMENT_SCAN_MORSEL_ROWS &&
+	                rg_count < available_threads * 2 && !bind_data.is_index_scan && !bind_data.order_options &&
+	                !bind_data.partitions_to_scan && !input.sample_options &&
+	                !LocalStorage::Get(context, duck_table.catalog).GetStorage(storage);
+	if (eligible) {
+		for (const auto &col : input.column_indexes) {
+			if (col.IsVirtualColumn()) {
+				eligible = false;
+				break;
+			}
+		}
+	}
+	if (eligible) {
+		result->collection = storage.GetRowGroupCollection();
+		result->row_groups = result->collection->GetRowGroups();
+		for (auto rg = result->row_groups->GetRootSegment(); rg; rg = result->row_groups->GetNextSegment(*rg)) {
+			const auto rg_start = rg->GetRowStart();
+			const auto rg_end = rg_start + rg->GetNode().count;
+			for (idx_t pos = rg_start; pos < rg_end; pos += ELEMENT_SCAN_MORSEL_ROWS) {
+				const auto start_vec = (pos - rg_start) / STANDARD_VECTOR_SIZE;
+				const auto end_row = MinValue<idx_t>(pos + ELEMENT_SCAN_MORSEL_ROWS, rg_end);
+				result->morsels.push_back({rg.get(), start_vec, end_row});
+			}
+		}
+		if (result->morsels.size() > rg_count) {
+			result->use_morsels = true;
+			result->total_rows = total_rows;
+			result->filters = input.filters;
+			result->projection_ids = input.projection_ids;
+			result->storage_ids.reserve(input.column_indexes.size());
+			const auto &table_types = result->collection->GetTypes();
+			for (const auto &col : input.column_indexes) {
+				auto sid = bind_data.table.GetStorageIndex(col);
+				result->storage_ids.push_back(sid);
+				result->scanned_types.push_back(table_types[sid.GetPrimaryIndex()]);
+			}
+			result->max_threads = MinValue<idx_t>(available_threads, result->morsels.size());
+			return std::move(result);
+		}
+	}
+	auto native = TableScanFunction::GetFunction();
+	result->native_global = native.init_global(context, input);
+	return std::move(result);
+}
+
+unique_ptr<LocalTableFunctionState> ElementScanLocalInit(ExecutionContext &context, TableFunctionInitInput &input,
+                                                         GlobalTableFunctionState *global_p) {
+	auto &global = global_p->Cast<ElementScanGlobalState>();
+	auto local = make_uniq<ElementScanLocalState>();
+	if (!global.use_morsels) {
+		auto native = TableScanFunction::GetFunction();
+		local->native_local = native.init_local(context, input, global.native_global.get());
+		return std::move(local);
+	}
+	local->scan_state.Initialize(global.storage_ids, context.client, global.filters, nullptr, global.total_rows);
+	local->scan_state.table_state.row_groups = global.row_groups;
+	if (!global.projection_ids.empty()) {
+		local->all_columns.Initialize(context.client, global.scanned_types);
+	}
+	return std::move(local);
+}
+
+void ElementScanFunc(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	auto &global = data_p.global_state->Cast<ElementScanGlobalState>();
+	auto &local = data_p.local_state->Cast<ElementScanLocalState>();
+	if (!global.use_morsels) {
+		TableFunctionInput native_input(data_p.bind_data, local.native_local.get(), global.native_global.get());
+		TableScanFunction::GetFunction().function(context, native_input, output);
+		return;
+	}
+	auto &bind_data = data_p.bind_data->Cast<ElementScanBindData>();
+	auto &duck_table = bind_data.table.Cast<DuckTableEntry>();
+	auto &tx = DuckTransaction::Get(context, duck_table.catalog);
+	const bool remove_filters = !global.projection_ids.empty();
+	while (true) {
+		if (!local.has_active_morsel) {
+			const auto morsel_idx = global.next_morsel.fetch_add(1, std::memory_order_relaxed);
+			if (morsel_idx >= global.morsels.size()) {
+				return;
+			}
+			const auto &morsel = global.morsels[morsel_idx];
+			local.batch_index = morsel_idx;
+			local.scan_state.table_state.batch_index = morsel_idx;
+			if (!RowGroupCollection::InitializeScanInRowGroup(context, local.scan_state.table_state, *global.collection,
+			                                                  *morsel.rg_node, morsel.start_vector, morsel.end_row)) {
+				continue;
+			}
+			local.has_active_morsel = true;
+		}
+		const auto prev_scanned = local.scan_state.table_state.rows_scanned;
+		if (remove_filters) {
+			local.all_columns.Reset();
+			local.scan_state.table_state.Scan(tx, local.all_columns);
+			if (local.all_columns.size() > 0) {
+				output.ReferenceColumns(local.all_columns, global.projection_ids);
+				const auto delta = local.scan_state.table_state.rows_scanned - prev_scanned;
+				local.rows_scanned += delta;
+				global.scanned_rows.fetch_add(delta, std::memory_order_relaxed);
+				return;
+			}
+		} else {
+			local.scan_state.table_state.Scan(tx, output);
+			if (output.size() > 0) {
+				const auto delta = local.scan_state.table_state.rows_scanned - prev_scanned;
+				local.rows_scanned += delta;
+				global.scanned_rows.fetch_add(delta, std::memory_order_relaxed);
+				return;
+			}
+		}
+		const auto delta = local.scan_state.table_state.rows_scanned - prev_scanned;
+		local.rows_scanned += delta;
+		global.scanned_rows.fetch_add(delta, std::memory_order_relaxed);
+		local.scan_state.table_state.ReleasePins();
+		local.has_active_morsel = false;
+	}
+}
+
+double ElementScanProgress(ClientContext &context, const FunctionData *bind_data,
+                           const GlobalTableFunctionState *global_p) {
+	auto &global = global_p->Cast<ElementScanGlobalState>();
+	if (!global.use_morsels) {
+		return TableScanFunction::GetFunction().table_scan_progress(context, bind_data, global.native_global.get());
+	}
+	if (global.total_rows == 0) {
+		return 100.0;
+	}
+	return MinValue<double>(100.0, 100.0 * static_cast<double>(global.scanned_rows.load()) /
+	                                   static_cast<double>(global.total_rows));
+}
+
+void ElementScanGetMetrics(TableFunctionGetMetricsInput &input) {
+	auto &global = input.global_state->Cast<ElementScanGlobalState>();
+	auto &local = input.local_state->Cast<ElementScanLocalState>();
+	if (!global.use_morsels) {
+		TableFunctionGetMetricsInput native_input(input.context, input.bind_data, local.native_local.get(),
+		                                          global.native_global.get(), input.operator_metrics);
+		TableScanFunction::GetFunction().get_metrics(native_input);
+		return;
+	}
+	input.operator_metrics.rows_scanned = local.rows_scanned;
+	input.operator_metrics.row_groups_scanned = 0;
+	input.operator_metrics.total_row_groups_to_scan = global.morsels.size();
+}
+
+OperatorPartitionData ElementScanGetPartitionData(ClientContext &context, TableFunctionGetPartitionInput &input) {
+	auto &global = input.global_state->Cast<ElementScanGlobalState>();
+	auto &local = input.local_state->Cast<ElementScanLocalState>();
+	if (!global.use_morsels) {
+		TableFunctionGetPartitionInput native_input(input.bind_data, local.native_local.get(),
+		                                            global.native_global.get(), input.partition_info);
+		return TableScanFunction::GetFunction().get_partition_data(context, native_input);
+	}
+	return OperatorPartitionData(local.batch_index);
+}
+
 } // namespace
 
 TableFunction GqlElementScanFunction() {
-	// DuckDB's own table scan under another name: only what it tells the planner differs.
+	// DuckDB's own table scan under another name: custom planner stats plus fine-grained
+	// morsel-driven parallel scanning when compact partitioned tables have fewer row groups than threads.
 	auto native = TableScanFunction::GetFunction();
 	TableFunction result("gql_element_scan",
 	                     {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::DOUBLE,
 	                      LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::DOUBLE)},
-	                     native.function, ElementScanBind, native.init_global, native.init_local);
+	                     ElementScanFunc, ElementScanBind, ElementScanGlobalInit, ElementScanLocalInit);
 	result.statistics_extended = ElementScanStatistics;
 	result.cardinality = ElementScanCardinality;
 	// A plan with this scan is not one DuckDB can write down and read back, which also keeps its
 	// common subplan optimizer from sharing a scan between joins on different columns of it.
 	result.verify_serialization = false;
 	result.dependency = native.dependency;
-	result.get_metrics = native.get_metrics;
+	result.get_metrics = ElementScanGetMetrics;
 	result.to_string = native.to_string;
-	result.table_scan_progress = native.table_scan_progress;
-	result.get_partition_data = native.get_partition_data;
+	result.table_scan_progress = ElementScanProgress;
+	result.get_partition_data = ElementScanGetPartitionData;
 	result.get_partition_stats = native.get_partition_stats;
 	result.get_table_entry = native.get_table_entry;
 	result.projection_pushdown = true;

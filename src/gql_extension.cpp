@@ -13,10 +13,13 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_execute.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "gql_algorithms.hpp"
@@ -35,9 +38,76 @@
 
 namespace duckdb {
 
-static void ObserveTableWrite(ClientContext &context, TableCatalogEntry &table, bool inserts_only) {
+static void ObserveTableWrite(ClientContext &context, TableCatalogEntry &table, bool inserts_only,
+                              bool topology_update = false) {
 	GqlNotifyCsrTableWritePlanned(context, table.catalog.GetName().GetIdentifierName(),
-	                              table.schema.name.GetIdentifierName(), table.name.GetIdentifierName(), inserts_only);
+	                              table.schema.name.GetIdentifierName(), table.name.GetIdentifierName(), inserts_only,
+	                              topology_update);
+}
+
+static const LogicalGet *FindTableGet(const LogicalOperator &op, TableIndex table_index) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		const auto &get = op.Cast<LogicalGet>();
+		if (get.table_index == table_index) {
+			return &get;
+		}
+	}
+	for (const auto &child : op.children) {
+		if (const auto *found = FindTableGet(*child, table_index)) {
+			return found;
+		}
+	}
+	return nullptr;
+}
+
+static bool IsUnmodifiedPassThroughColumn(const LogicalUpdate &update, idx_t col_pos, idx_t logical_col_idx) {
+	if (!update.update_is_del_and_insert || col_pos >= update.expressions.size() || update.children.empty() ||
+	    update.children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return false;
+	}
+	const auto &proj = update.children[0]->Cast<LogicalProjection>();
+	const auto &expr = *update.expressions[col_pos];
+	if (expr.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return false;
+	}
+	const auto &ref_binding = expr.Cast<BoundColumnRefExpression>().Binding();
+	if (ref_binding.table_index != proj.table_index || ref_binding.column_index >= proj.expressions.size()) {
+		return false;
+	}
+	const auto &pexpr = *proj.expressions[ref_binding.column_index];
+	if (pexpr.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return false;
+	}
+	const auto &pref_binding = pexpr.Cast<BoundColumnRefExpression>().Binding();
+	const auto *get = FindTableGet(proj, pref_binding.table_index);
+	if (!get) {
+		return false;
+	}
+	const auto &get_cols = get->GetColumnIds();
+	if (pref_binding.column_index >= get_cols.size()) {
+		return false;
+	}
+	return !get_cols[pref_binding.column_index].IsVirtualColumn() &&
+	       get_cols[pref_binding.column_index].GetPrimaryIndex() == logical_col_idx;
+}
+
+static bool UpdateModifiesTopologyColumns(const LogicalUpdate &update) {
+	if (!StringUtil::CIEquals(update.table.schema.name.GetIdentifierName(), "gql_data")) {
+		return true;
+	}
+	const auto &cols = update.table.GetColumns();
+	for (idx_t i = 0; i < update.columns.size(); i++) {
+		const auto &col = cols.GetColumn(update.columns[i]);
+		const auto &col_name = col.Name().GetIdentifierName();
+		if (StringUtil::CIEquals(col_name, "__gql_id") || StringUtil::CIEquals(col_name, "__gql_edge_id") ||
+		    StringUtil::CIEquals(col_name, "__gql_source_id") || StringUtil::CIEquals(col_name, "__gql_target_id") ||
+		    StringUtil::CIEquals(col_name, "__gql_label") || StringUtil::CIEquals(col_name, "__gql_type")) {
+			if (!IsUnmodifiedPassThroughColumn(update, i, col.Logical().index)) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 static bool MergeOnlyInserts(const LogicalMergeInto &merge) {
@@ -57,19 +127,22 @@ static void ObserveWrites(ClientContext &context, const LogicalOperator &operati
 	case LogicalOperatorType::LOGICAL_INSERT: {
 		const auto &insert = operation.Cast<LogicalInsert>();
 		const auto conflict = insert.on_conflict_info.action_type;
-		ObserveTableWrite(context, insert.table,
-		                  conflict == OnConflictAction::THROW || conflict == OnConflictAction::NOTHING);
+		const bool inserts_only = conflict == OnConflictAction::THROW || conflict == OnConflictAction::NOTHING;
+		ObserveTableWrite(context, insert.table, inserts_only, !inserts_only);
 		break;
 	}
 	case LogicalOperatorType::LOGICAL_DELETE:
-		ObserveTableWrite(context, operation.Cast<LogicalDelete>().table, false);
+		ObserveTableWrite(context, operation.Cast<LogicalDelete>().table, false, false);
 		break;
-	case LogicalOperatorType::LOGICAL_UPDATE:
-		ObserveTableWrite(context, operation.Cast<LogicalUpdate>().table, false);
+	case LogicalOperatorType::LOGICAL_UPDATE: {
+		const auto &update = operation.Cast<LogicalUpdate>();
+		ObserveTableWrite(context, update.table, false, UpdateModifiesTopologyColumns(update));
 		break;
+	}
 	case LogicalOperatorType::LOGICAL_MERGE_INTO: {
 		const auto &merge = operation.Cast<LogicalMergeInto>();
-		ObserveTableWrite(context, merge.table, MergeOnlyInserts(merge));
+		const bool inserts_only = MergeOnlyInserts(merge);
+		ObserveTableWrite(context, merge.table, inserts_only, !inserts_only);
 		break;
 	}
 	case LogicalOperatorType::LOGICAL_EXECUTE:
@@ -145,6 +218,17 @@ static void SetGqlOptimizer(ClientContext &, SetScope, Value &parameter) {
 	parameter = Value(mode);
 }
 
+static void SetGqlManagedStorage(ClientContext &, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		throw InvalidInputException("gql_managed_storage must be 'wide' or 'partitioned'");
+	}
+	auto mode = StringUtil::Lower(parameter.GetValue<string>());
+	if (mode != "wide" && mode != "partitioned") {
+		throw InvalidInputException("gql_managed_storage must be 'wide' or 'partitioned'");
+	}
+	parameter = Value(mode);
+}
+
 static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(GqlGraphsFunction());
 	loader.RegisterFunction(GqlSchemasFunction());
@@ -191,9 +275,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(GqlMergeIdFunction());
 	loader.RegisterFunction(GqlEdgeEndpointCheckFunction());
 	loader.RegisterFunction(GqlMutationControlFunction());
+	loader.RegisterFunction(GqlCompactGraphFunction());
+	loader.RegisterFunction(GqlNextPartitionIdFunction());
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	config.AddExtensionOption("gql_optimizer", "Graph access planner: cost-based search (default) or legacy",
 	                          LogicalType::VARCHAR, Value("cost"), SetGqlOptimizer);
+	config.AddExtensionOption("gql_managed_storage",
+	                          "Managed graph physical layout: 'wide' (shared tables) or 'partitioned' (per-label tables)",
+	                          LogicalType::VARCHAR, Value("wide"), SetGqlManagedStorage);
 	config.AddExtensionOption("gql_graph_layout",
 	                          "Test labels by vertex ID range and plan with per-label relationship counts",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
