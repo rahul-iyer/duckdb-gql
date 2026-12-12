@@ -1486,7 +1486,13 @@ bool GqlTransformer::TransformNext(GQLParser::StatementBlockContext &block) {
 			Unsupported(*next, "composite query after NEXT");
 			return false;
 		}
-		auto &match = current->Cast<GqlMatchStatement>();
+		// A query split at its inline calls is a chain whose first stage holds the clauses before
+		// the first call; the rows before NEXT feed that stage, not the last one.
+		auto *head = &current->Cast<GqlMatchStatement>();
+		while (head->previous && head->previous->type == GqlStatementType::MATCH) {
+			head = &head->previous->Cast<GqlMatchStatement>();
+		}
+		auto &match = *head;
 		match.previous = std::move(previous);
 		if (auto yield = next->yieldClause()) {
 			for (auto item : yield->yieldItemList()->yieldItem()) {
@@ -1657,6 +1663,8 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 		}
 		pending_exists.resize(first);
 	};
+	// Set when append_match already placed its MATCH clause ahead of the EXISTS calls its WHERE needs.
+	bool match_clause_pushed = false;
 	auto append_match = [&](GQLParser::SimpleMatchStatementContext &simple_match, bool optional, idx_t optional_stage,
 	                        GqlQueryClause &clause) {
 		auto binding_table = simple_match.graphPatternBindingTable();
@@ -1864,6 +1872,9 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 				return false;
 			}
 			auto source = SourceRange(*where);
+			// The calls read the match's variables, so the match precedes them.
+			match->clauses.push_back(clause);
+			match_clause_pushed = true;
 			add_exists_calls(first_exists, source);
 			GqlQueryClause filter;
 			filter.type = GqlQueryClauseType::FILTER;
@@ -1901,10 +1912,13 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 		}
 		GqlQueryClause clause;
 		clause.source = SourceRange(*match_statement);
+		match_clause_pushed = false;
 		if (!append_match(*simple_match, optional, optional ? optional_stage : 0, clause)) {
 			return fail();
 		}
-		match->clauses.push_back(std::move(clause));
+		if (!match_clause_pushed) {
+			match->clauses.push_back(std::move(clause));
+		}
 	}
 	for (auto filter : filter_statements) {
 		auto condition = filter->searchCondition();

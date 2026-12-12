@@ -63,6 +63,30 @@ MATCH (p:Person) WHERE p.id = 3 AND EXISTS { (p)-[:KNOWS]->() } RETURN * NEXT RE
 ----
 3
 
+# EXISTS in a MATCH after NEXT reads that MATCH's variables and the rows before NEXT.
+query II
+MATCH (q:Person) WHERE q.id = 1 RETURN q NEXT MATCH (p:Person)-[:KNOWS]->(q) WHERE NOT EXISTS { (p)<-[:KNOWS]-() }
+RETURN p.id, q.id
+----
+3	1
+
+query I
+MATCH (q:Person) RETURN q NEXT MATCH (q)-[:KNOWS]->(p:Person) WHERE NOT EXISTS { (p)-[:KNOWS]->() } RETURN q.id
+----
+1
+
+query I
+MATCH (p:Person) RETURN p.id AS pid NEXT MATCH (q:Person) WHERE EXISTS { MATCH (r:Person) WHERE r.id = pid + 2 }
+  AND q.id = pid RETURN q.id ORDER BY q.id
+----
+1
+
+query I
+MATCH (p:Person) RETURN p NEXT YIELD p AS z MATCH (z)-[:KNOWS]->(t:Person) WHERE EXISTS { (t)-[:KNOWS]->() }
+RETURN z.id ORDER BY z.id
+----
+3
+
 statement error
 MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q) WHERE EXISTS { (q)-[:KNOWS]->() } RETURN p.id
 ----
