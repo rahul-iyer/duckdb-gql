@@ -306,7 +306,7 @@ static bool IsCypherDialect(const ParserOptions &options) {
 		return false;
 	}
 	Value setting;
-	if (!options.context->TryGetCurrentSetting(Identifier("gql_dialect"), setting) || setting.IsNull()) {
+	if (!options.context->TryGetCurrentSetting(Identifier("query_dialect"), setting) || setting.IsNull()) {
 		return false;
 	}
 	return StringUtil::CIEquals(setting.GetValue<string>(), "cypher");

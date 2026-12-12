@@ -229,13 +229,13 @@ static void SetGqlManagedStorage(ClientContext &, SetScope, Value &parameter) {
 	parameter = Value(mode);
 }
 
-static void SetGqlDialect(ClientContext &, SetScope, Value &parameter) {
+static void SetQueryDialect(ClientContext &, SetScope, Value &parameter) {
 	if (parameter.IsNull()) {
-		throw InvalidInputException("gql_dialect must be 'gql' or 'cypher'");
+		throw InvalidInputException("query_dialect must be 'gql' or 'cypher'");
 	}
 	auto mode = StringUtil::Lower(parameter.GetValue<string>());
 	if (mode != "gql" && mode != "cypher") {
-		throw InvalidInputException("gql_dialect must be 'gql' or 'cypher'");
+		throw InvalidInputException("query_dialect must be 'gql' or 'cypher'");
 	}
 	parameter = Value(mode);
 }
@@ -294,8 +294,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("gql_managed_storage",
 	                          "Managed graph physical layout: 'wide' (shared tables) or 'partitioned' (per-label tables)",
 	                          LogicalType::VARCHAR, Value("wide"), SetGqlManagedStorage);
-	config.AddExtensionOption("gql_dialect", "Graph query language dialect: 'gql' (default) or 'cypher'",
-	                          LogicalType::VARCHAR, Value("gql"), SetGqlDialect);
+	config.AddExtensionOption("query_dialect", "Graph query language dialect: 'gql' (default) or 'cypher'",
+	                          LogicalType::VARCHAR, Value("gql"), SetQueryDialect);
 	config.AddExtensionOption("gql_graph_layout",
 	                          "Test labels by vertex ID range and plan with per-label relationship counts",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));

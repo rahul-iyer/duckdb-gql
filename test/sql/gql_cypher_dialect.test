@@ -6,14 +6,14 @@ require duckgql
 
 # Verify default dialect is gql and invalid values are rejected.
 query T
-SELECT current_setting('gql_dialect')
+SELECT current_setting('query_dialect')
 ----
 gql
 
 statement error
-SET gql_dialect = 'sparql'
+SET query_dialect = 'sparql'
 ----
-<REGEX>:.*gql_dialect must be 'gql' or 'cypher'.*
+<REGEX>:.*query_dialect must be 'gql' or 'cypher'.*
 
 # Create a typed graph using standard DuckGQL catalog DDL.
 statement ok
@@ -29,10 +29,10 @@ SESSION SET GRAPH social
 
 # Switch to openCypher dialect; SQL and catalog DDL remain available.
 statement ok
-SET gql_dialect = 'cypher'
+SET query_dialect = 'cypher'
 
 query T
-SELECT current_setting('gql_dialect')
+SELECT current_setting('query_dialect')
 ----
 cypher
 
@@ -241,10 +241,10 @@ MATCH (p:Person) RETURN count(p)
 
 # Switch back to ISO GQL mode and verify inline CYPHER prefix works alongside GQL.
 statement ok
-SET gql_dialect = 'gql'
+SET query_dialect = 'gql'
 
 query T
-SELECT current_setting('gql_dialect')
+SELECT current_setting('query_dialect')
 ----
 gql
 
