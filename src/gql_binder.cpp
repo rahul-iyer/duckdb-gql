@@ -2784,21 +2784,20 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 				expression.source = identifier.source;
 				project->projections.push_back({BindExpression(expression), name, identifier.source});
 			}
-			if (project->projections.empty()) {
+			if (project->projections.empty() && statement.projections.empty()) {
 				throw BinderException("GQL RETURN * requires at least one visible variable");
 			}
-		} else {
-			for (const auto &projection : statement.projections) {
-				if (!projection.expression) {
-					throw InternalException("GQL MATCH contains an empty projection");
-				}
-				auto expression = BindExpression(*projection.expression);
-				GqlBoundProjection bound_projection;
-				bound_projection.name = ProjectionName(projection, *expression);
-				bound_projection.expression = std::move(expression);
-				bound_projection.source = projection.source;
-				project->projections.push_back(std::move(bound_projection));
+		}
+		for (const auto &projection : statement.projections) {
+			if (!projection.expression) {
+				throw InternalException("GQL MATCH contains an empty projection");
 			}
+			auto expression = BindExpression(*projection.expression);
+			GqlBoundProjection bound_projection;
+			bound_projection.name = ProjectionName(projection, *expression);
+			bound_projection.expression = std::move(expression);
+			bound_projection.source = projection.source;
+			project->projections.push_back(std::move(bound_projection));
 		}
 	}
 	project->visible_projection_count = project->projections.size();
