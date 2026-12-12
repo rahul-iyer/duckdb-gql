@@ -2749,7 +2749,7 @@ static GqlEdgeTypes ReadEdgeTypes(ParserOptions &options) {
 	return result;
 }
 
-static void CollectReferencedVariables(const shared_ptr<GqlExpression> &expression, case_insensitive_set_t &names) {
+static void CollectReferencedVariables(const shared_ptr<GqlExpression> &expression, unordered_set<string> &names) {
 	if (!expression) {
 		return;
 	}
@@ -2765,8 +2765,8 @@ static void CollectReferencedVariables(const shared_ptr<GqlExpression> &expressi
 
 //! The variables an EXISTS body names in its patterns and predicates. Over-approximates: a body
 //! variable that shadows nothing is harmless because only names of incoming columns are kept.
-static case_insensitive_set_t ExistsBodyVariables(const GqlMatchStatement &body) {
-	case_insensitive_set_t names;
+static unordered_set<string> ExistsBodyVariables(const GqlMatchStatement &body) {
+	unordered_set<string> names;
 	for (const auto &pattern : body.patterns) {
 		if (!pattern.variable.value.empty()) {
 			names.insert(pattern.variable.value);
@@ -2787,8 +2787,9 @@ static case_insensitive_set_t ExistsBodyVariables(const GqlMatchStatement &body)
 	return names;
 }
 
-//! An EXISTS predicate's body: one linear MATCH that returns only its match count (see
-//! GqlTransformer::TransformExists), with nothing a grouped rewrite would change the meaning of.
+//! An EXISTS predicate's body: one linear mandatory MATCH that returns only its match count (see
+//! GqlTransformer::TransformExists), with no OPTIONAL MATCH or quantified/shortest paths that
+//! depend on incoming bindings being pre-anchored.
 static bool IsPlainExistsBody(const GqlInlineCall &call) {
 	if (call.optional || call.has_scope || !call.body || call.body->type != GqlStatementType::MATCH) {
 		return false;
@@ -2800,6 +2801,16 @@ static bool IsPlainExistsBody(const GqlInlineCall &call) {
 	const auto &count = body.projections[0].expression;
 	if (!count || count->type != GqlExpressionType::FUNCTION || !count->aggregate) {
 		return false;
+	}
+	for (const auto &pattern : body.patterns) {
+		if (pattern.optional) {
+			return false;
+		}
+		for (const auto &element : pattern.elements) {
+			if (element.quantified || element.shortest != 0) {
+				return false;
+			}
+		}
 	}
 	return !body.previous && !body.input_call && body.let_bindings.empty() && body.for_items.empty() &&
 	       body.procedure_calls.empty() && body.inline_calls.empty() && body.mutations.empty() && !body.insertion &&
@@ -2814,13 +2825,12 @@ static unique_ptr<ParsedExpression> ElementKey(const string &table, const string
 	return make_uniq<FunctionExpression>("struct_extract", std::move(arguments));
 }
 
-//! EXISTS as a grouped semi/anti join instead of a lateral call per incoming row. The body is
-//! evaluated once for the distinct element ids of the incoming variables it references, counts
-//! its matches per id tuple, and joins back on those ids:
+//! EXISTS as an id-correlated scalar count subquery instead of a lateral call per incoming row.
+//! The body binds the referenced incoming node/edge variables afresh, returns their element ids,
+//! and correlates on those ids alone:
 //!
-//!   WITH outer AS (<previous rows>)
-//!   SELECT outer.*, coalesce(body.count, 0)
-//!   FROM outer LEFT JOIN (<body over DISTINCT ON (ids) keys, GROUP BY keys>) body ON ids
+//!   SELECT outer.*, (SELECT count(*) FROM body WHERE body.k1 = id(outer.k1) AND ...)
+//!   FROM (<previous rows with extracted key ids>) outer
 //!
 //! A lateral call imports every incoming column, so DuckDB decorrelates it on whole rows of
 //! element structs, and NOT EXISTS over a large pattern spends nearly all its time there.
@@ -2841,6 +2851,26 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 		}
 		auto type = outer_columns[column].second.id;
 		if (type != GqlTypeId::NODE && type != GqlTypeId::EDGE) {
+			return nullptr;
+		}
+		// Every pattern occurrence of this variable in the body must have the same element kind
+		// (node vs edge) as the incoming column, and it must actually appear in a pattern.
+		const auto expected_kind = type == GqlTypeId::NODE ? GqlPatternElementType::VERTEX : GqlPatternElementType::EDGE;
+		bool matched_in_pattern = false;
+		for (const auto &pattern : body_match.patterns) {
+			if (pattern.variable.value == name) {
+				return nullptr;
+			}
+			for (const auto &element : pattern.elements) {
+				if (element.variable.value == name) {
+					if (element.type != expected_kind) {
+						return nullptr;
+					}
+					matched_in_pattern = true;
+				}
+			}
+		}
+		if (!matched_in_pattern) {
 			return nullptr;
 		}
 		keys.push_back(column);
@@ -2901,7 +2931,6 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 	counted->select_list.push_back(make_uniq<FunctionExpression>("count_star", vector<unique_ptr<ParsedExpression>>()));
 	unique_ptr<ParsedExpression> condition;
 	for (idx_t index = 0; index < keys.size(); index++) {
-		auto type = outer_columns[keys[index]].second.id;
 		unique_ptr<ParsedExpression> equal = make_uniq<ComparisonExpression>(
 		    ExpressionType::COMPARE_EQUAL,
 		    make_uniq<ColumnRefExpression>(Identifier("__gql_body_" + to_string(index)), Identifier("__gql_exists_body")),
