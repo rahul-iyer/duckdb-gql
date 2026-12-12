@@ -1,0 +1,130 @@
+# name: test/sql/gql_exists_semi_join.test
+# description: EXISTS over incoming nodes and edges runs as a semi/anti join on element ids
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH g {
+    (Person :Person {id INT64 NOT NULL, name STRING}),
+    (Tag :Tag {id INT64 NOT NULL, name STRING}),
+    (Person)-[:KNOWS {since INT64}]->(Person),
+    (Person)-[:LIKES]->(Tag),
+    (Person)-[:HAS_TAG]->(Tag)
+}
+
+statement ok
+SESSION SET GRAPH g
+
+statement ok
+INSERT (a:Person {id: 1, name: 'Ada'}), (b:Person {id: 2, name: 'Bo'}), (c:Person {id: 3, name: 'Cy'}), (d:Person {id: 4}),
+       (t1:Tag {id: 10, name: 'x'}), (t2:Tag {id: 11, name: 'y'}), (t3:Tag {id: 12, name: 'z'})
+INSERT (a)-[:KNOWS {since: 1}]->(b), (a)-[:KNOWS {since: 2}]->(b), (b)-[:KNOWS {since: 3}]->(c),
+       (c)-[:KNOWS {since: 4}]->(c), (d)-[:KNOWS {since: 5}]->(a)
+INSERT (a)-[:LIKES]->(t1), (a)-[:LIKES]->(t2), (b)-[:LIKES]->(t1), (c)-[:LIKES]->(t3)
+INSERT (a)-[:HAS_TAG]->(t1), (b)-[:HAS_TAG]->(t2), (b)-[:HAS_TAG]->(t1)
+
+# Two incoming vertices tested by one edge: LSQB Q8's NOT (comment)-[:HAS_TAG]->(tag) shape.
+query II
+MATCH (p:Person)-[:LIKES]->(t:Tag) WHERE NOT EXISTS { MATCH (p)-[:HAS_TAG]->(t) } RETURN p.id, t.id ORDER BY p.id, t.id
+----
+1	11
+3	12
+
+query II
+MATCH (p:Person)-[:LIKES]->(t:Tag) WHERE EXISTS { MATCH (p)-[:HAS_TAG]->(t) } RETURN p.id, t.id ORDER BY p.id, t.id
+----
+1	10
+2	10
+
+# EXISTS neither drops nor repeats incoming rows: a and b share two parallel KNOWS edges,
+# and the body matches more than once for some of them.
+query III
+MATCH (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (q)-[:KNOWS]->() } RETURN p.id, q.id, k.since ORDER BY k.since
+----
+1	2	1
+1	2	2
+2	3	3
+3	3	4
+4	1	5
+
+# A variable repeated in the body is one vertex, also when only its identity is read.
+query I
+MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(p) } RETURN p.id
+----
+3
+
+query I
+MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(p) } RETURN p.id ORDER BY p.id
+----
+1
+2
+4
+
+query I
+MATCH (p)-[:KNOWS]->(p) RETURN count(*) AS c
+----
+1
+
+# Undirected body edges, and predicates on body variables.
+query I
+MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]-(q:Person) WHERE q.name = 'Ada' } RETURN p.id ORDER BY p.id
+----
+2
+4
+
+# Body predicates may read properties of the incoming variables.
+query I
+MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:LIKES]->(t:Tag) WHERE t.name = p.name }
+  AND EXISTS { MATCH (p)-[:LIKES]->(t:Tag) WHERE t.id > p.id + 9 } RETURN p.id ORDER BY p.id
+----
+1
+
+# An incoming edge variable is matched by its id.
+query I
+MATCH (a:Person)-[e:KNOWS]->(b:Person) WHERE EXISTS { MATCH (x:Person)-[e]->(y:Person) WHERE x.id = 1 } RETURN e.since ORDER BY e.since
+----
+1
+2
+
+# A two-hop pattern minus its closing edges (LSQB Q9's shape).
+query I
+MATCH (p:Person)-[:KNOWS]->(q:Person)-[:KNOWS]->(r:Person)
+WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(r) } AND element_id(p) <> element_id(r)
+RETURN count(*) AS c
+----
+4
+
+# EXISTS as a value in RETURN.
+query ITT
+MATCH (p:Person) RETURN p.id, EXISTS { (p)-[:LIKES]->(:Tag) } AS likes, NOT EXISTS { (p)-[:HAS_TAG]->() } AS untagged
+ORDER BY p.id
+----
+1	true	false
+2	true	false
+3	true	true
+4	false	true
+
+# An incoming vertex that OPTIONAL MATCH left null matches nothing.
+query II
+MATCH (p:Person) OPTIONAL MATCH (p)-[:HAS_TAG]->(t:Tag) WHERE t.id = 11
+RETURN p, t NEXT
+MATCH (p)-[:LIKES]->(:Tag) WHERE NOT EXISTS { MATCH (p)-[:LIKES]->(t) }
+RETURN DISTINCT p.id, t.id ORDER BY p.id
+----
+1	NULL
+2	11
+3	NULL
+
+# Cypher pattern predicates take the same path.
+statement ok
+SET query_dialect = 'cypher'
+
+query II
+MATCH (p:Person)-[:LIKES]->(t:Tag) WHERE NOT (p)-[:HAS_TAG]->(t) RETURN p.id, t.id ORDER BY p.id, t.id
+----
+1	11
+3	12
+
+statement ok
+SET query_dialect = 'gql'

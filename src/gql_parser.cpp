@@ -24,6 +24,14 @@
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/common_table_expression_info.hpp"
+#include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -2741,6 +2749,202 @@ static GqlEdgeTypes ReadEdgeTypes(ParserOptions &options) {
 	return result;
 }
 
+static void CollectReferencedVariables(const shared_ptr<GqlExpression> &expression, case_insensitive_set_t &names) {
+	if (!expression) {
+		return;
+	}
+	if (!expression->variable.value.empty()) {
+		names.insert(expression->variable.value);
+	}
+	CollectReferencedVariables(expression->left, names);
+	CollectReferencedVariables(expression->right, names);
+	for (const auto &argument : expression->arguments) {
+		CollectReferencedVariables(argument, names);
+	}
+}
+
+//! The variables an EXISTS body names in its patterns and predicates. Over-approximates: a body
+//! variable that shadows nothing is harmless because only names of incoming columns are kept.
+static case_insensitive_set_t ExistsBodyVariables(const GqlMatchStatement &body) {
+	case_insensitive_set_t names;
+	for (const auto &pattern : body.patterns) {
+		if (!pattern.variable.value.empty()) {
+			names.insert(pattern.variable.value);
+		}
+		for (const auto &element : pattern.elements) {
+			if (!element.variable.value.empty()) {
+				names.insert(element.variable.value);
+			}
+			CollectReferencedVariables(element.label_expression, names);
+		}
+	}
+	for (const auto &predicate : body.predicates) {
+		CollectReferencedVariables(predicate, names);
+	}
+	for (const auto &projection : body.projections) {
+		CollectReferencedVariables(projection.expression, names);
+	}
+	return names;
+}
+
+//! An EXISTS predicate's body: one linear MATCH that returns only its match count (see
+//! GqlTransformer::TransformExists), with nothing a grouped rewrite would change the meaning of.
+static bool IsPlainExistsBody(const GqlInlineCall &call) {
+	if (call.optional || call.has_scope || !call.body || call.body->type != GqlStatementType::MATCH) {
+		return false;
+	}
+	const auto &body = call.body->Cast<GqlMatchStatement>();
+	if (body.projections.size() != 1 || !StringUtil::StartsWith(body.projections[0].alias.value, "__gql_exists_")) {
+		return false;
+	}
+	const auto &count = body.projections[0].expression;
+	if (!count || count->type != GqlExpressionType::FUNCTION || !count->aggregate) {
+		return false;
+	}
+	return !body.previous && !body.input_call && body.let_bindings.empty() && body.for_items.empty() &&
+	       body.procedure_calls.empty() && body.inline_calls.empty() && body.mutations.empty() && !body.insertion &&
+	       !body.has_mutation && body.order_by.empty() && body.group_by_variables.empty() && !body.distinct &&
+	       !body.has_offset && !body.has_limit && !body.return_all;
+}
+
+static unique_ptr<ParsedExpression> ElementKey(const string &table, const string &column, GqlTypeId type) {
+	vector<unique_ptr<ParsedExpression>> arguments;
+	arguments.push_back(make_uniq<ColumnRefExpression>(Identifier(column), Identifier(table)));
+	arguments.push_back(ConstantExpression::FromValue(Value(type == GqlTypeId::NODE ? "vertex_id" : "edge_id")));
+	return make_uniq<FunctionExpression>("struct_extract", std::move(arguments));
+}
+
+//! EXISTS as a grouped semi/anti join instead of a lateral call per incoming row. The body is
+//! evaluated once for the distinct element ids of the incoming variables it references, counts
+//! its matches per id tuple, and joins back on those ids:
+//!
+//!   WITH outer AS (<previous rows>)
+//!   SELECT outer.*, coalesce(body.count, 0)
+//!   FROM outer LEFT JOIN (<body over DISTINCT ON (ids) keys, GROUP BY keys>) body ON ids
+//!
+//! A lateral call imports every incoming column, so DuckDB decorrelates it on whole rows of
+//! element structs, and NOT EXISTS over a large pattern spends nearly all its time there.
+//! Returns null when the call is not a plain EXISTS over incoming nodes and edges.
+static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, unique_ptr<SQLStatement> &outer,
+                                                   const vector<pair<string, GqlType>> &outer_columns,
+                                                   ParserOptions &options, vector<pair<string, GqlType>> &columns) {
+	if (!outer || !IsPlainExistsBody(call)) {
+		return nullptr;
+	}
+	const auto &body_match = call.body->Cast<GqlMatchStatement>();
+	auto referenced = ExistsBodyVariables(body_match);
+	vector<idx_t> keys;
+	for (idx_t column = 0; column < outer_columns.size(); column++) {
+		const auto &name = outer_columns[column].first;
+		if (StringUtil::StartsWith(name, "__gql_") || referenced.find(name) == referenced.end()) {
+			continue;
+		}
+		auto type = outer_columns[column].second.id;
+		if (type != GqlTypeId::NODE && type != GqlTypeId::EDGE) {
+			return nullptr;
+		}
+		keys.push_back(column);
+	}
+	if (keys.empty()) {
+		return nullptr;
+	}
+
+	const string outer_alias = "__gql_call_outer";
+	auto outer_column = [&](idx_t column) { return "__gql_outer_" + to_string(column); };
+
+	// The body on its own, its key variables bound afresh: RETURN element_id(k1), ... per match.
+	// Matching a key afresh and keeping the matches with its incoming id equals matching it bound,
+	// since an element is its id; label tests and property predicates on it still apply.
+	auto unbound = make_shared_ptr<GqlMatchStatement>(body_match);
+	auto count_projection = unbound->projections[0];
+	unbound->projections.clear();
+	pair<string, GqlType> count_column {count_projection.alias.value, {GqlTypeId::INTEGER, false}};
+	for (idx_t index = 0; index < keys.size(); index++) {
+		GqlProjection projection;
+		projection.expression = make_shared_ptr<GqlExpression>();
+		projection.expression->type = GqlExpressionType::ELEMENT_ID;
+		projection.expression->source = count_projection.source;
+		projection.expression->left = make_shared_ptr<GqlExpression>();
+		projection.expression->left->type = GqlExpressionType::VARIABLE_REFERENCE;
+		projection.expression->left->variable.value = outer_columns[keys[index]].first;
+		projection.expression->left->source = count_projection.source;
+		projection.alias.value = "__gql_exists_key_" + to_string(index);
+		projection.source = count_projection.source;
+		unbound->projections.push_back(std::move(projection));
+	}
+
+	vector<pair<string, GqlType>> body_columns;
+	unique_ptr<SQLStatement> body;
+	try {
+		GqlBinder binder;
+		binder.SetEdgeTypes(ReadEdgeTypes(options));
+		auto plans = binder.BindAlternatives(*unbound);
+		body_columns = GqlBinder::ResultColumns(plans[0]);
+		if (body_columns.size() != keys.size()) {
+			return nullptr;
+		}
+		body = GqlLowerSelect(std::move(plans));
+	} catch (std::exception &) {
+		// This form is an optimization; anything it cannot bind keeps the lateral call.
+		return nullptr;
+	}
+
+	// (SELECT count(*) FROM body WHERE body.k1 = id(outer.k1) AND ...): correlated on ids alone, so
+	// DuckDB decorrelates it with the distinct incoming ids and pushes them into the body's scans.
+	auto body_rows = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(body)),
+	                                        Identifier("__gql_exists_body"));
+	for (idx_t column = 0; column < body_columns.size(); column++) {
+		body_rows->column_name_alias.emplace_back("__gql_body_" + to_string(column));
+	}
+	auto counted = make_uniq<SelectNode>();
+	counted->from_table = std::move(body_rows);
+	counted->select_list.push_back(make_uniq<FunctionExpression>("count_star", vector<unique_ptr<ParsedExpression>>()));
+	unique_ptr<ParsedExpression> condition;
+	for (idx_t index = 0; index < keys.size(); index++) {
+		auto type = outer_columns[keys[index]].second.id;
+		unique_ptr<ParsedExpression> equal = make_uniq<ComparisonExpression>(
+		    ExpressionType::COMPARE_EQUAL,
+		    make_uniq<ColumnRefExpression>(Identifier("__gql_body_" + to_string(index)), Identifier("__gql_exists_body")),
+		    make_uniq<ColumnRefExpression>(Identifier("__gql_exists_id_" + to_string(index)), Identifier(outer_alias)));
+		if (condition) {
+			condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(condition),
+			                                             std::move(equal));
+		} else {
+			condition = std::move(equal);
+		}
+	}
+	counted->where_clause = std::move(condition);
+	auto count = make_uniq<SubqueryExpression>();
+	count->GetSubqueryTypeMutable() = SubqueryType::SCALAR;
+	count->SubqueryMutable() = AsSelectStatement(std::move(counted));
+
+	// The incoming rows with each key's id as a column of its own, which the subquery correlates on.
+	auto with_ids = make_uniq<SelectNode>();
+	with_ids->select_list.push_back(make_uniq<StarExpression>());
+	auto incoming = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(outer)),
+	                                       Identifier("__gql_exists_incoming"));
+	for (idx_t column = 0; column < outer_columns.size(); column++) {
+		incoming->column_name_alias.emplace_back(outer_column(column));
+	}
+	with_ids->from_table = std::move(incoming);
+	for (idx_t index = 0; index < keys.size(); index++) {
+		auto id = ElementKey("__gql_exists_incoming", outer_column(keys[index]), outer_columns[keys[index]].second.id);
+		id->SetAlias(Identifier("__gql_exists_id_" + to_string(index)));
+		with_ids->select_list.push_back(std::move(id));
+	}
+
+	auto joined = make_uniq<SelectNode>();
+	for (idx_t column = 0; column < outer_columns.size(); column++) {
+		joined->select_list.push_back(make_uniq<ColumnRefExpression>(Identifier(outer_column(column)), Identifier(outer_alias)));
+	}
+	joined->select_list.push_back(std::move(count));
+	joined->from_table = make_uniq<SubqueryRef>(AsSelectStatement(std::move(with_ids)), Identifier(outer_alias));
+
+	columns = outer_columns;
+	columns.push_back(count_column);
+	return AsSelectStatement(std::move(joined));
+}
+
 //! The rows a statement after an inline call reads: each previous row joined with the rows
 //! the call's body yields for it. The body sees the imported variables through one
 //! correlated row, so DuckDB runs it as a lateral join.
@@ -2768,6 +2972,10 @@ static unique_ptr<SQLStatement> LowerInlineCallInput(const GqlMatchStatement &ma
 		for (idx_t column = 0; column < outer_columns.size(); column++) {
 			imported.push_back(column);
 		}
+	}
+
+	if (auto exists = TryLowerExistsCall(call, outer, outer_columns, options, columns)) {
+		return exists;
 	}
 
 	vector<pair<string, GqlType>> body_columns;
