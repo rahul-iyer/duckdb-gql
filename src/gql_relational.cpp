@@ -4562,19 +4562,53 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		case GqlLogicalOperatorType::LEFT_APPLY: {
 			auto result = self(self, node.child);
 			const idx_t right_stage_idx = stage_index_of_right(stage_index_of_right, node.right);
+			string left_cte_name;
+			bool push_optional_anchors = false;
 			if (right_stage_idx != DConstants::INVALID_INDEX && right_stage_idx < access_plan.stages.size()) {
 				bool needs_rel_path_seed = false;
-				for (const auto &bpath : access_plan.stages[right_stage_idx].bindings) {
+				idx_t right_introduced_edges = 0;
+				bool right_has_csr = false;
+				const auto &rstage = access_plan.stages[right_stage_idx];
+				for (idx_t b = 0; b < rstage.bindings.size(); b++) {
+					const auto &bpath = rstage.bindings[b];
+					if (bpath.type == GqlBindingAccessPathType::CSR_EXPANSION ||
+					    bpath.type == GqlBindingAccessPathType::CSR_EDGE_PROPERTY_EXPANSION ||
+					    bpath.type == GqlBindingAccessPathType::CSR_PATH_EXPANSION) {
+						right_has_csr = true;
+					}
+					if (rstage.introduced[b] && b < match.binding_types.size() &&
+					    match.binding_types[b] == GqlPatternElementType::EDGE) {
+						right_introduced_edges++;
+					}
 					if (bpath.type == GqlBindingAccessPathType::RELATIONAL_PATH_EXPANSION &&
 					    bpath.maximum_repetitions > 1 && bpath.expansion_vertex_binding < result.available.size() &&
 					    result.available[bpath.expansion_vertex_binding] &&
 					    materialized_seed_ctes.find(bpath.expansion_vertex_binding) == materialized_seed_ctes.end()) {
 						needs_rel_path_seed = true;
-						break;
 					}
 				}
-				if (needs_rel_path_seed && can_materialize_pipeline(result, right_stage_idx)) {
-					materialize_pipeline(result);
+				bool has_selective_outer_anchor = false;
+				for (idx_t s = 0; s < access_plan.stages.size() && !has_selective_outer_anchor; s++) {
+					if (s == right_stage_idx) {
+						continue;
+					}
+					for (idx_t b = 0; b < access_plan.stages[s].bindings.size(); b++) {
+						if (b < result.available.size() && result.available[b] &&
+						    access_plan.stages[s].introduced[b] &&
+						    access_plan.stages[s].bindings[b].cardinality.rows != DConstants::INVALID_INDEX &&
+						    access_plan.stages[s].bindings[b].cardinality.rows <= 4096) {
+							has_selective_outer_anchor = true;
+							break;
+						}
+					}
+				}
+				const bool needs_optional_semijoin =
+				    node.type == GqlLogicalOperatorType::LEFT_APPLY && !right_has_csr &&
+				    (right_introduced_edges >= 3 || (right_introduced_edges >= 2 && has_selective_outer_anchor));
+				if ((needs_rel_path_seed || needs_optional_semijoin) &&
+				    can_materialize_pipeline(result, right_stage_idx)) {
+					left_cte_name = materialize_pipeline(result);
+					push_optional_anchors = needs_optional_semijoin;
 				}
 			}
 			auto stage = build_right_stage(build_right_stage, node.right, result.available);
@@ -4589,6 +4623,66 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					result.filters.push_back(std::move(condition));
 				}
 			} else {
+				// Push DISTINCT anchor semijoins from the materialized left CTE into multi-edge
+				// non-CSR OPTIONAL MATCH subtrees so DuckDB filters the right side to active
+				// outer keys before joining multiple edge tables together.
+				if (push_optional_anchors && !left_cte_name.empty()) {
+					unordered_map<string, vector<pair<string, string>>> anchor_eqs;
+					vector<string> anchor_order;
+					for (const auto &cond : stage.conditions) {
+						if (!cond || cond->GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+							continue;
+						}
+						const auto &cmp = static_cast<const ComparisonExpression &>(*cond);
+						if (cmp.Left().GetExpressionType() != ExpressionType::COLUMN_REF ||
+						    cmp.Right().GetExpressionType() != ExpressionType::COLUMN_REF) {
+							continue;
+						}
+						const auto &lcols = static_cast<const ColumnRefExpression &>(cmp.Left()).ColumnNames();
+						const auto &rcols = static_cast<const ColumnRefExpression &>(cmp.Right()).ColumnNames();
+						if (lcols.size() != 2 || rcols.size() != 2) {
+							continue;
+						}
+						const auto &ltbl_name = lcols[0].GetIdentifierName();
+						const auto &lcol_name = lcols[1].GetIdentifierName();
+						const auto &rtbl_name = rcols[0].GetIdentifierName();
+						const auto &rcol_name = rcols[1].GetIdentifierName();
+						string lcol, rtbl, rcol;
+						if (ltbl_name == left_cte_name && rtbl_name != left_cte_name) {
+							lcol = lcol_name;
+							rtbl = rtbl_name;
+							rcol = rcol_name;
+						} else if (rtbl_name == left_cte_name && ltbl_name != left_cte_name) {
+							lcol = rcol_name;
+							rtbl = ltbl_name;
+							rcol = lcol_name;
+						} else {
+							continue;
+						}
+						if (anchor_eqs.find(lcol) == anchor_eqs.end()) {
+							anchor_order.push_back(lcol);
+						}
+						anchor_eqs[lcol].emplace_back(std::move(rtbl), std::move(rcol));
+					}
+					for (const auto &lcol : anchor_order) {
+						const string anchor_alias = "__gql_opt_anchor_" + to_string(next_cte_tag++);
+						auto anchor_select = make_uniq<SelectNode>();
+						anchor_select->from_table = NamedTable(left_cte_name, "__gql_la");
+						anchor_select->select_list.push_back(Aliased(Column("__gql_la", lcol), "__gql_a"));
+						anchor_select->where_clause =
+						    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL,
+						                                  Column("__gql_la", lcol));
+						anchor_select->modifiers.push_back(make_uniq<DistinctModifier>());
+						auto anchor_stmt = make_uniq<SelectStatement>();
+						anchor_stmt->node = std::move(anchor_select);
+						auto anchor_ref = make_uniq<SubqueryRef>(std::move(anchor_stmt), Identifier(anchor_alias));
+						vector<unique_ptr<ParsedExpression>> semi_conds;
+						for (const auto &rhs : anchor_eqs[lcol]) {
+							semi_conds.push_back(Equal(Column(rhs.first, rhs.second), Column(anchor_alias, "__gql_a")));
+						}
+						AppendJoin(stage.source, std::move(anchor_ref), JoinType::INNER, std::move(semi_conds));
+					}
+				}
 				if (stage.conditions.empty()) {
 					stage.conditions.push_back(Constant(Value(true)));
 				}
