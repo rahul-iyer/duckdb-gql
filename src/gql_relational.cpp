@@ -309,6 +309,8 @@ struct RelationalIdentityAccess {
 	//! For a shortest-path edge: the columns holding the path's length and node values.
 	string length_column = string();
 	string values_column = string();
+	//! True when introduced by a LEFT_APPLY (OPTIONAL MATCH) and thus possibly NULL.
+	bool nullable = false;
 };
 
 using RelationalPropertyMap = unordered_map<string, RelationalPropertyAccess>;
@@ -2233,6 +2235,9 @@ static unique_ptr<ParsedExpression> GraphElementValueAt(const GqlExpressionProgr
 	}
 
 	auto packed = Function("struct_pack", std::move(fields));
+	if (!identities[binding_index].nullable && StringUtil::CIEquals(table.ownership, "MANAGED")) {
+		return packed;
+	}
 	auto result = make_uniq<CaseExpression>();
 	CaseCheck missing;
 	missing.when_expr =
@@ -4699,6 +4704,10 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				           std::move(stage.conditions));
 			}
 			for (idx_t index = 0; index < result.available.size(); index++) {
+				if (node.type == GqlLogicalOperatorType::LEFT_APPLY && !result.available[index] &&
+				    stage.introduced[index] && index < identities.size()) {
+					identities[index].nullable = true;
+				}
 				result.available[index] = result.available[index] || stage.introduced[index];
 			}
 			return result;
