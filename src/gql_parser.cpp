@@ -24,6 +24,7 @@
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
@@ -2825,15 +2826,16 @@ static unique_ptr<ParsedExpression> ElementKey(const string &table, const string
 	return make_uniq<FunctionExpression>("struct_extract", std::move(arguments));
 }
 
-//! EXISTS as an id-correlated scalar count subquery instead of a lateral call per incoming row.
-//! The body binds the referenced incoming node/edge variables afresh, returns their element ids,
-//! and correlates on those ids alone:
+//! EXISTS as a LEFT JOIN against distinct element-id keys instead of a lateral call per incoming
+//! row. The body binds the referenced incoming node/edge variables afresh, returns their distinct
+//! element ids, and left-joins back on those ids:
 //!
-//!   SELECT outer.*, (SELECT count(*) FROM body WHERE body.k1 = id(outer.k1) AND ...)
+//!   SELECT outer.*, CASE WHEN body.__gql_exists_present IS NOT NULL THEN 1 ELSE 0 END
 //!   FROM (<previous rows with extracted key ids>) outer
+//!   LEFT JOIN (SELECT DISTINCT k1, ..., 1 AS __gql_exists_present FROM body) body ON ids
 //!
-//! A lateral call imports every incoming column, so DuckDB decorrelates it on whole rows of
-//! element structs, and NOT EXISTS over a large pattern spends nearly all its time there.
+//! Avoiding both a lateral call over element structs and a correlated scalar count(*) subquery
+//! prevents DuckDB from materializing and grouping the entire outer stream in LEFT_DELIM_JOIN.
 //! Returns null when the call is not a plain EXISTS over incoming nodes and edges.
 static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, unique_ptr<SQLStatement> &outer,
                                                    const vector<pair<string, GqlType>> &outer_columns,
@@ -2919,35 +2921,29 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 		return nullptr;
 	}
 
-	// (SELECT count(*) FROM body WHERE body.k1 = id(outer.k1) AND ...): correlated on ids alone, so
-	// DuckDB decorrelates it with the distinct incoming ids and pushes them into the body's scans.
+	// LEFT JOIN (SELECT DISTINCT k1, ..., 1 AS __gql_exists_present FROM body) ON ids:
+	// avoids LEFT_DELIM_JOIN materializing and grouping the entire outer stream, lets DuckDB
+	// build a compact id hash table on the body, and turns NOT EXISTS / EXISTS filters into
+	// direct ANTI / SEMI hash joins.
 	auto body_rows = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(body)),
-	                                        Identifier("__gql_exists_body"));
+	                                        Identifier("__gql_exists_raw"));
 	for (idx_t column = 0; column < body_columns.size(); column++) {
 		body_rows->column_name_alias.emplace_back("__gql_body_" + to_string(column));
 	}
-	auto counted = make_uniq<SelectNode>();
-	counted->from_table = std::move(body_rows);
-	counted->select_list.push_back(make_uniq<FunctionExpression>("count_star", vector<unique_ptr<ParsedExpression>>()));
-	unique_ptr<ParsedExpression> condition;
+	auto distinct_body = make_uniq<SelectNode>();
+	distinct_body->from_table = std::move(body_rows);
+	distinct_body->modifiers.push_back(make_uniq<DistinctModifier>());
 	for (idx_t index = 0; index < keys.size(); index++) {
-		unique_ptr<ParsedExpression> equal = make_uniq<ComparisonExpression>(
-		    ExpressionType::COMPARE_EQUAL,
-		    make_uniq<ColumnRefExpression>(Identifier("__gql_body_" + to_string(index)), Identifier("__gql_exists_body")),
-		    make_uniq<ColumnRefExpression>(Identifier("__gql_exists_id_" + to_string(index)), Identifier(outer_alias)));
-		if (condition) {
-			condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(condition),
-			                                             std::move(equal));
-		} else {
-			condition = std::move(equal);
-		}
+		distinct_body->select_list.push_back(
+		    make_uniq<ColumnRefExpression>(Identifier("__gql_body_" + to_string(index)), Identifier("__gql_exists_raw")));
 	}
-	counted->where_clause = std::move(condition);
-	auto count = make_uniq<SubqueryExpression>();
-	count->GetSubqueryTypeMutable() = SubqueryType::SCALAR;
-	count->SubqueryMutable() = AsSelectStatement(std::move(counted));
+	auto present_literal = ConstantExpression::FromValue(Value::BIGINT(1));
+	present_literal->SetAlias(Identifier("__gql_exists_present"));
+	distinct_body->select_list.push_back(std::move(present_literal));
 
-	// The incoming rows with each key's id as a column of its own, which the subquery correlates on.
+	auto right_ref = make_uniq<SubqueryRef>(AsSelectStatement(std::move(distinct_body)), Identifier("__gql_exists_body"));
+
+	// The incoming rows with each key's id as a column of its own, which the join correlates on.
 	auto with_ids = make_uniq<SelectNode>();
 	with_ids->select_list.push_back(make_uniq<StarExpression>());
 	auto incoming = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(outer)),
@@ -2962,12 +2958,41 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 		with_ids->select_list.push_back(std::move(id));
 	}
 
+	auto join = make_uniq<JoinRef>(JoinRefType::REGULAR);
+	join->type = JoinType::LEFT;
+	join->left = make_uniq<SubqueryRef>(AsSelectStatement(std::move(with_ids)), Identifier(outer_alias));
+	join->right = std::move(right_ref);
+	unique_ptr<ParsedExpression> condition;
+	for (idx_t index = 0; index < keys.size(); index++) {
+		unique_ptr<ParsedExpression> equal = make_uniq<ComparisonExpression>(
+		    ExpressionType::COMPARE_EQUAL,
+		    make_uniq<ColumnRefExpression>(Identifier("__gql_exists_id_" + to_string(index)), Identifier(outer_alias)),
+		    make_uniq<ColumnRefExpression>(Identifier("__gql_body_" + to_string(index)), Identifier("__gql_exists_body")));
+		if (condition) {
+			condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(condition),
+			                                             std::move(equal));
+		} else {
+			condition = std::move(equal);
+		}
+	}
+	join->condition = std::move(condition);
+
+	auto present_not_null = make_uniq<OperatorExpression>(
+	    ExpressionType::OPERATOR_IS_NOT_NULL,
+	    make_uniq<ColumnRefExpression>(Identifier("__gql_exists_present"), Identifier("__gql_exists_body")));
+	auto count = make_uniq<CaseExpression>();
+	CaseCheck check;
+	check.when_expr = std::move(present_not_null);
+	check.then_expr = ConstantExpression::FromValue(Value::BIGINT(1));
+	count->CaseChecksMutable().push_back(std::move(check));
+	count->ElseMutable() = ConstantExpression::FromValue(Value::BIGINT(0));
+
 	auto joined = make_uniq<SelectNode>();
 	for (idx_t column = 0; column < outer_columns.size(); column++) {
 		joined->select_list.push_back(make_uniq<ColumnRefExpression>(Identifier(outer_column(column)), Identifier(outer_alias)));
 	}
 	joined->select_list.push_back(std::move(count));
-	joined->from_table = make_uniq<SubqueryRef>(AsSelectStatement(std::move(with_ids)), Identifier(outer_alias));
+	joined->from_table = std::move(join);
 
 	columns = outer_columns;
 	columns.push_back(count_column);
