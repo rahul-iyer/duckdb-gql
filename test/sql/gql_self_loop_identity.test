@@ -1,0 +1,42 @@
+# name: test/sql/gql_self_loop_identity.test
+# description: A vertex repeated at both ends of one edge stays one vertex when only its identity is read
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH g { (Person :Person {id INT64 NOT NULL}), (Person)-[:KNOWS]->(Person) }
+
+statement ok
+SESSION SET GRAPH g
+
+statement ok
+INSERT (a:Person {id: 1}), (b:Person {id: 2}), (c:Person {id: 3})
+INSERT (a)-[:KNOWS]->(b), (b)-[:KNOWS]->(c), (c)-[:KNOWS]->(c), (c)-[:KNOWS]->(a)
+
+# Reading a property joins the vertex row; reading only its identity must test both ends too.
+query I
+MATCH (p:Person)-[:KNOWS]->(p) RETURN p.id
+----
+3
+
+query I
+MATCH (p:Person)-[:KNOWS]->(p) RETURN count(*) AS c
+----
+1
+
+query I
+MATCH (p)-[:KNOWS]->(p) RETURN count(*) AS c
+----
+1
+
+query I
+MATCH (p:Person)<-[:KNOWS]-(p) RETURN count(*) AS c
+----
+1
+
+# Distinct endpoints keep the identity-only path.
+query I
+MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN count(*) AS c
+----
+4

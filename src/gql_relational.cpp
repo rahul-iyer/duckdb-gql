@@ -3793,6 +3793,11 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					if (occurrences[edge.binding_index] != 1) {
 						continue;
 					}
+					// (v)-[e]->(v): an identity read from one end would count as joined and skip the
+					// test that the other end is the same vertex, so a self-loop keeps its vertex row.
+					if (pattern.elements[index - 1].binding_index == pattern.elements[index + 1].binding_index) {
+						continue;
+					}
 					for (auto side : {index - 1, index + 1}) {
 						const auto binding = pattern.elements[side].binding_index;
 						const auto &path = stage_plan.bindings[binding];
