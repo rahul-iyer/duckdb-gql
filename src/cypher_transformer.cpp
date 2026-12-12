@@ -670,6 +670,34 @@ private:
 				}
 
 				const idx_t stage_id = optional && has_match_clause ? ++optional_stage_counter : 0;
+
+				vector<GqlPattern> parsed_patterns;
+				vector<shared_ptr<GqlExpression>> inline_predicates;
+				TransformMatchPattern(*match_ctx->oC_Pattern(), optional, stage_id, parsed_patterns, inline_predicates);
+
+				auto has_all_shortest = [](const GqlPattern &pat) {
+					for (const auto &e : pat.elements) {
+						if (e.shortest == GQL_PATH_SEARCH_ALL) {
+							return true;
+						}
+					}
+					return false;
+				};
+
+				bool any_all_shortest = false;
+				bool any_non_all_shortest = false;
+				if (!optional) {
+					for (const auto &pat : parsed_patterns) {
+						if (has_all_shortest(pat)) {
+							any_all_shortest = true;
+						} else {
+							any_non_all_shortest = true;
+						}
+					}
+				}
+				const bool split_all_shortest = !optional && any_all_shortest && any_non_all_shortest;
+
+				vector<GqlPattern> all_shortest_patterns;
 				GqlQueryClause clause;
 				clause.type = GqlQueryClauseType::MATCH;
 				clause.source = match_source;
@@ -677,8 +705,19 @@ private:
 				clause.optional = optional;
 				clause.optional_stage = stage_id;
 
-				vector<shared_ptr<GqlExpression>> inline_predicates;
-				TransformMatchPattern(*match_ctx->oC_Pattern(), optional, stage_id, match->patterns, inline_predicates);
+				if (split_all_shortest) {
+					for (auto &pat : parsed_patterns) {
+						if (has_all_shortest(pat)) {
+							all_shortest_patterns.push_back(std::move(pat));
+						} else {
+							match->patterns.push_back(std::move(pat));
+						}
+					}
+				} else {
+					for (auto &pat : parsed_patterns) {
+						match->patterns.push_back(std::move(pat));
+					}
+				}
 				clause.pattern_count = match->patterns.size() - clause.pattern_begin;
 
 				for (auto &pred : inline_predicates) {
@@ -692,7 +731,7 @@ private:
 				if (auto *where = match_ctx->oC_Where()) {
 					deferred_where_source = SourceRange(*where);
 					auto pred = TransformExpression(*where->oC_Expression());
-					if (pending_exists.size() == first_exists) {
+					if (pending_exists.size() == first_exists && !split_all_shortest) {
 						clause.predicate_indices.push_back(match->predicates.size());
 						match->predicates.push_back(std::move(pred));
 					} else {
@@ -705,6 +744,20 @@ private:
 
 				match->clauses.push_back(std::move(clause));
 				has_match_clause = true;
+
+				if (split_all_shortest) {
+					GqlQueryClause shortest_clause;
+					shortest_clause.type = GqlQueryClauseType::MATCH;
+					shortest_clause.source = match_source;
+					shortest_clause.pattern_begin = match->patterns.size();
+					shortest_clause.optional = false;
+					shortest_clause.optional_stage = 0;
+					for (auto &pat : all_shortest_patterns) {
+						match->patterns.push_back(std::move(pat));
+					}
+					shortest_clause.pattern_count = match->patterns.size() - shortest_clause.pattern_begin;
+					match->clauses.push_back(std::move(shortest_clause));
+				}
 
 				if (deferred_filter) {
 					AddPendingExistsCalls(*match, first_exists, deferred_where_source);
@@ -2041,8 +2094,9 @@ private:
 				throw BinderException("Cypher substring() requires 2 or 3 arguments");
 			}
 			// Cypher substring(s, start[, len]) is 0-based; DuckDB substr is 1-based.
-			auto one = MakeLiteralExpr(GqlLiteralType::INTEGER, "1", args[1]->source);
-			args[1] = MakeBinaryExpr(GqlBinaryOperator::ADD, std::move(args[1]), std::move(one), args[1]->source);
+			auto start_src = args[1]->source;
+			auto one = MakeLiteralExpr(GqlLiteralType::INTEGER, "1", start_src);
+			args[1] = MakeBinaryExpr(GqlBinaryOperator::ADD, std::move(args[1]), std::move(one), start_src);
 			return MakeFuncExpr("substr", std::move(args), src);
 		}
 		if (name == "size") {

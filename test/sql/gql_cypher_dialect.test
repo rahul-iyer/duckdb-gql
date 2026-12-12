@@ -1,0 +1,265 @@
+# name: test/sql/gql_cypher_dialect.test
+# description: openCypher dialect lowered into shared DuckGQL AST, optimizer, and CSR engine
+# group: [gql]
+
+require duckgql
+
+# Verify default dialect is gql and invalid values are rejected.
+query T
+SELECT current_setting('gql_dialect')
+----
+gql
+
+statement error
+SET gql_dialect = 'sparql'
+----
+<REGEX>:.*gql_dialect must be 'gql' or 'cypher'.*
+
+# Create a typed graph using standard DuckGQL catalog DDL.
+statement ok
+CREATE GRAPH social {
+    (Person :Person {id INT64 NOT NULL, name STRING, age INT64, email STRING}),
+    (Company :Company {id INT64 NOT NULL, name STRING}),
+    (Person)-[:KNOWS {since INT64}]->(Person),
+    (Person)-[:WORKS_AT {role STRING}]->(Company)
+}
+
+statement ok
+SESSION SET GRAPH social
+
+# Switch to openCypher dialect; SQL and catalog DDL remain available.
+statement ok
+SET gql_dialect = 'cypher'
+
+query T
+SELECT current_setting('gql_dialect')
+----
+cypher
+
+# SQL WITH CTEs still parse as native SQL in cypher mode.
+query I
+WITH cte AS (SELECT 42 AS v) SELECT v FROM cte
+----
+42
+
+# Cypher CREATE with shared node references across comma-separated patterns.
+statement ok
+CREATE (a:Person {id: 1, name: 'Ada Lovelace', age: 36, email: 'ada@example.org'}),
+       (b:Person {id: 2, name: 'Bob Ross', age: 52, email: 'bob@art.io'}),
+       (c:Person {id: 3, name: 'Cy Lee', age: 29, email: 'cy@example.org'}),
+       (d:Person {id: 4, name: 'Dana Wu', age: 41, email: 'dana@corp.com'}),
+       (co:Company {id: 10, name: 'Analytical Engines'}),
+       (a)-[:KNOWS {since: 2020}]->(b),
+       (b)-[:KNOWS {since: 2021}]->(c),
+       (c)-[:KNOWS {since: 2022}]->(d),
+       (a)-[:WORKS_AT {role: 'Lead'}]->(co),
+       (c)-[:WORKS_AT {role: 'Engineer'}]->(co)
+
+# Cypher MERGE is intentionally unsupported.
+statement error
+MERGE (p:Person {id: 99})
+----
+<REGEX>:.*Cypher MERGE is not supported.*
+
+# Basic MATCH with inline property map, string predicates, IN, chained comparison, and + concatenation.
+query TI
+MATCH (p:Person {id: 1})-[r:KNOWS]->(f:Person)
+WHERE f.name STARTS WITH 'Bob'
+  AND f.email ENDS WITH '.io'
+  AND f.email CONTAINS 'art'
+  AND f.age IN [40, 52, 60]
+  AND 20 <= f.age <= 60
+  AND p <> f
+RETURN p.name + ' -> ' + f.name AS pair, r.since
+----
+Ada Lovelace -> Bob Ross	2020
+
+# Cypher string/math/cast/list functions (toLower, toUpper, substring 0-based, size, range, head, last, pow, modulo).
+query TTIITIII
+RETURN toLower('AbC') AS lo,
+       toUpper('AbC') AS hi,
+       substring('hello', 1, 3) AS sub,
+       size('hello') AS slen,
+       size([10, 20, 30]) AS llen,
+       head(range(5, 8)) AS h,
+       last(range(5, 8)) AS l,
+       toInteger(2 ^ 3) + (10 % 3) AS math
+----
+abc	ABC	ell	5	3	5	8	9
+
+# Relationship type disjunction (:KNOWS|:WORKS_AT) and CASE + label predicate (n:Company).
+query TT
+MATCH (a:Person {id: 1})-[:KNOWS|:WORKS_AT]->(target)
+RETURN target.name,
+       CASE WHEN target:Company THEN 'org' ELSE 'person' END AS kind
+ORDER BY target.name
+----
+Analytical Engines	org
+Bob Ross	person
+
+# Multi-part WITH + aggregation + ORDER BY + SKIP + LIMIT + WHERE.
+query TI
+MATCH (p:Person)-[:KNOWS]->(f:Person)
+WITH p, count(f) AS deg
+WHERE deg >= 1
+RETURN p.name, deg
+ORDER BY p.id ASC
+SKIP 1
+LIMIT 2
+----
+Bob Ross	1
+Cy Lee	1
+
+# WITH followed directly by OPTIONAL MATCH anchored on incoming node variable.
+query TT
+MATCH (p:Person)
+WHERE p.id <= 3
+WITH p
+ORDER BY p.id ASC
+OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company)
+RETURN p.name, coalesce(c.name, 'none') AS company
+ORDER BY p.id ASC
+----
+Ada Lovelace	Analytical Engines
+Bob Ross	none
+Cy Lee	Analytical Engines
+
+# UNWIND + MATCH + collect().
+query T
+UNWIND [1, 3] AS targetId
+MATCH (p:Person {id: targetId})
+RETURN collect(p.name) AS names
+----
+[Ada Lovelace, Cy Lee]
+
+# Cypher pattern predicate (NOT (a)-[:KNOWS]->(b)) and EXISTS { ... }.
+query T
+MATCH (a:Person {id: 1}), (other:Person)
+WHERE a <> other
+  AND NOT (a)-[:KNOWS]->(other)
+  AND EXISTS { (other)-[:WORKS_AT]->(:Company) }
+RETURN other.name
+----
+Cy Lee
+
+# UNION and UNION ALL.
+query T rowsort
+MATCH (p:Person {id: 1}) RETURN p.name AS name
+UNION
+MATCH (p:Person {id: 1}) RETURN p.name AS name
+UNION
+MATCH (p:Person {id: 2}) RETURN p.name AS name
+----
+Ada Lovelace
+Bob Ross
+
+query I
+MATCH (p:Person {id: 1}) RETURN p.id AS id
+UNION ALL
+MATCH (p:Person {id: 1}) RETURN p.id AS id
+----
+1
+1
+
+# Variable-length path (*1..3), shortestPath, allShortestPaths, length(p), and [n IN nodes(p) | n.id].
+query TI
+MATCH (a:Person {id: 1})-[:KNOWS*1..3]->(b:Person)
+RETURN b.name, b.id
+ORDER BY b.id
+----
+Bob Ross	2
+Cy Lee	3
+Dana Wu	4
+
+query I
+MATCH (a:Person {id: 1}), (d:Person {id: 4}),
+      p = shortestPath((a)-[:KNOWS*1..5]->(d))
+RETURN length(p)
+----
+3
+
+query TI
+MATCH (a:Person {id: 1}), (d:Person {id: 4}),
+      p = allShortestPaths((a)-[:KNOWS*1..5]->(d))
+RETURN [n IN nodes(p) | n.id] AS ids, length(p) AS hops
+----
+[1, 2, 3, 4]	3
+
+# Build CSR and verify Cypher queries use the EXACT same CSR + cost optimizer!
+statement ok
+CALL gql_build_csr('social')
+
+query I
+MATCH (a:Person {id: 1}), (d:Person {id: 4}),
+      p = shortestPath((a)-[:KNOWS*1..5]->(d))
+RETURN length(p)
+----
+3
+
+query T
+SELECT count(*) > 0 FROM gql_optimizer_plan() WHERE access_path LIKE 'CSR%'
+----
+true
+
+# MATCH ... CREATE, SET, REMOVE, DETACH DELETE in Cypher dialect.
+statement ok
+MATCH (d:Person {id: 4}), (a:Person {id: 1})
+CREATE (d)-[:KNOWS {since: 2024}]->(a)
+
+query I
+MATCH (d:Person {id: 4})-[r:KNOWS]->(a:Person {id: 1})
+RETURN r.since
+----
+2024
+
+statement ok
+MATCH (d:Person {id: 4})
+SET d.age = d.age + 1
+
+query I
+MATCH (d:Person {id: 4}) RETURN d.age
+----
+42
+
+statement ok
+MATCH (d:Person {id: 4})
+REMOVE d.email
+
+query T
+MATCH (d:Person {id: 4}) RETURN coalesce(d.email, 'removed')
+----
+removed
+
+statement ok
+MATCH (d:Person {id: 4})
+DETACH DELETE d
+
+query I
+MATCH (p:Person) RETURN count(p)
+----
+3
+
+# Switch back to ISO GQL mode and verify inline CYPHER prefix works alongside GQL.
+statement ok
+SET gql_dialect = 'gql'
+
+query T
+SELECT current_setting('gql_dialect')
+----
+gql
+
+query T
+MATCH (p:Person) WHERE p.id = 1 RETURN p.name
+----
+Ada Lovelace
+
+query T
+CYPHER MATCH (p:Person {id: 1})-[:KNOWS]->(f:Person) RETURN f.name
+----
+Bob Ross
+
+# EXPLAIN works on CYPHER-prefixed queries.
+query II
+EXPLAIN CYPHER MATCH (p:Person {id: 1})-[:KNOWS]->(f:Person) RETURN f.name
+----
+physical_plan	<REGEX>:.*
