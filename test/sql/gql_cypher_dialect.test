@@ -334,5 +334,76 @@ RETURN ALL(x IN [2, 4, 6] WHERE x % 2 = 0),
 ----
 true	false	true	true	false	true	true	false
 
+# Math & trig functions.
+query RRRRRRRR
+RETURN round(sin(pi() / 2), 6),
+       round(cos(0), 6),
+       round(tan(radians(45)), 6),
+       round(degrees(asin(1)), 6),
+       round(atan2(1, 1) * 4, 6),
+       log2(8),
+       cbrt(27),
+       round(e(), 4)
+----
+1.0	1.0	1.0	90.0	3.141593	3.0	3.0	2.7183
+
+query TT
+RETURN rand() >= 0.0 AND rand() < 1.0, isnan(0.0)
+----
+true	false
+
+# String, regex, and null helper functions.
+query TTTTITT
+RETURN regexp_matches('Ada Lovelace', '^Ada.*'),
+       regexp_replace('abc-123-def', '[0-9]+', 'NUM'),
+       lpad('42', 5, '0'),
+       rpad('hi', 4, '!'),
+       strpos('hello world', 'world'),
+       repeat('ab', 3),
+       concat('a', '-', 'b')
+----
+true	abc-NUM-def	00042	hi!!	7	ababab	a-b
+
+query II
+RETURN nullif(5, 5), ifnull(NULL, 42)
+----
+NULL	42
+
+# List helpers (tail, list_sort, list_distinct, flatten, list_sum/avg/min/max).
+query TTTTIIII
+RETURN tail([10, 20, 30]),
+       list_sort([3, 1, 2]),
+       list_sort(list_distinct([2, 1, 2, 3, 1])),
+       flatten([[1, 2], [3]]),
+       list_sum([1, 2, 3, 4]),
+       list_min([3, 1, 2]),
+       list_max([3, 1, 2]),
+       toInteger(list_avg([2, 4, 6]))
+----
+[20, 30]	[1, 2, 3]	[1, 2, 3]	[1, 2, 3]	10	1	3	4
+
+# Statistical & general aggregates (stDev, stDevP, percentileCont, percentileDisc, string_agg, bool_and/or).
+query RRRIRTTT
+MATCH (p:Person)
+RETURN round(stDev(p.age), 2),
+       round(stDevP(p.age), 2),
+       percentileCont(p.age, 0.5),
+       percentileDisc(p.age, 0.5),
+       round(avg(p.age), 2),
+       bool_and(p.age > 20),
+       bool_or(p.age > 50),
+       len(string_agg(p.name, ',')) > 10
+----
+11.79	9.63	36.0	36	39.0	true	true	true
+
+# Temporal functions (date, datetime, date_part, date_diff, strftime, make_date).
+query IIIT
+RETURN date_part('year', date('2026-12-13')),
+       date_diff('day', date('2026-12-01'), date('2026-12-13')),
+       date_part('hour', datetime('2026-12-13 15:30:00')),
+       strftime(make_date(2026, 12, 13), '%Y/%m/%d')
+----
+2026	12	15	2026/12/13
+
 statement ok
 SET query_dialect = 'gql'

@@ -564,7 +564,10 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			result->result_type = {name == "__gql_cast_integer"  ? GqlTypeId::INTEGER
 			                       : name == "__gql_cast_float"  ? GqlTypeId::DOUBLE
 			                       : name == "__gql_cast_string" ? GqlTypeId::STRING
-			                                                     : GqlTypeId::BOOLEAN,
+			                       : (name == "__gql_cast_date" || name == "__gql_cast_timestamp" ||
+			                          name == "__gql_cast_time")
+			                           ? GqlTypeId::PROPERTY_VALUE
+			                           : GqlTypeId::BOOLEAN,
 			                       result->arguments[0]->result_type.nullable};
 			return result;
 		}
@@ -613,6 +616,20 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 		}
 		if (name == "count") {
 			result->result_type = {GqlTypeId::INTEGER, false};
+			return result;
+		}
+		if (name == "pi" || name == "random") {
+			if (!result->arguments.empty()) {
+				throw BinderException("GQL function '%s' takes no arguments", expression.function_name);
+			}
+			result->result_type = {GqlTypeId::DOUBLE, false};
+			return result;
+		}
+		if (name == "current_date" || name == "current_timestamp" || name == "now") {
+			if (!result->arguments.empty()) {
+				throw BinderException("GQL function '%s' takes no arguments", expression.function_name);
+			}
+			result->result_type = {GqlTypeId::PROPERTY_VALUE, false};
 			return result;
 		}
 		if (result->arguments.empty()) {
@@ -928,20 +945,198 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			result->result_type = {GqlTypeId::INTEGER, result->arguments[0]->result_type.nullable};
 			return result;
 		}
-		if (name == "exp" || name == "ln" || name == "log10") {
+		if (name == "exp" || name == "ln" || name == "log10" || name == "log2" || name == "cbrt" || name == "sin" ||
+		    name == "cos" || name == "tan" || name == "asin" || name == "acos" || name == "atan" || name == "cot" ||
+		    name == "radians" || name == "degrees") {
 			if (result->arguments.size() != 1 || !IsNumeric(result->arguments[0]->result_type.id)) {
 				throw BinderException("GQL function '%s' requires one numeric argument", expression.function_name);
 			}
 			result->result_type = {GqlTypeId::DOUBLE, result->arguments[0]->result_type.nullable};
 			return result;
 		}
-		if (name == "pow") {
+		if (name == "isnan" || name == "isinf") {
+			if (result->arguments.size() != 1 || !IsNumeric(result->arguments[0]->result_type.id)) {
+				throw BinderException("GQL function '%s' requires one numeric argument", expression.function_name);
+			}
+			result->result_type = {GqlTypeId::BOOLEAN, result->arguments[0]->result_type.nullable};
+			return result;
+		}
+		if (name == "pow" || name == "atan2") {
 			if (result->arguments.size() != 2 || !IsNumeric(result->arguments[0]->result_type.id) ||
 			    !IsNumeric(result->arguments[1]->result_type.id)) {
-				throw BinderException("GQL function 'pow' requires two numeric arguments");
+				throw BinderException("GQL function '%s' requires two numeric arguments", expression.function_name);
 			}
 			result->result_type = {GqlTypeId::DOUBLE,
 			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			return result;
+		}
+		if (name == "regexp_matches") {
+			if (result->arguments.size() < 2 || result->arguments.size() > 3) {
+				throw BinderException("GQL function 'regexp_matches' requires two or three arguments");
+			}
+			result->result_type = {GqlTypeId::BOOLEAN,
+			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			return result;
+		}
+		if (name == "regexp_replace") {
+			if (result->arguments.size() < 3 || result->arguments.size() > 4) {
+				throw BinderException("GQL function 'regexp_replace' requires three or four arguments");
+			}
+			result->result_type = {GqlTypeId::STRING,
+			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			return result;
+		}
+		if (name == "lpad" || name == "rpad") {
+			if (result->arguments.size() != 3 || !IsNumeric(result->arguments[1]->result_type.id)) {
+				throw BinderException("GQL function '%s' requires (string, length, pad)", expression.function_name);
+			}
+			result->result_type = {GqlTypeId::STRING,
+			                       result->arguments[0]->result_type.nullable || result->arguments[2]->result_type.nullable};
+			return result;
+		}
+		if (name == "strpos" || name == "instr") {
+			if (result->arguments.size() != 2) {
+				throw BinderException("GQL function '%s' requires two string arguments", expression.function_name);
+			}
+			result->function_name = "strpos";
+			result->result_type = {GqlTypeId::INTEGER,
+			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			return result;
+		}
+		if (name == "concat") {
+			result->result_type = {GqlTypeId::STRING, false};
+			return result;
+		}
+		if (name == "repeat") {
+			if (result->arguments.size() != 2 || !IsNumeric(result->arguments[1]->result_type.id)) {
+				throw BinderException("GQL function 'repeat' requires (string, count)");
+			}
+			result->result_type = {GqlTypeId::STRING,
+			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			return result;
+		}
+		if (name == "nullif") {
+			if (result->arguments.size() != 2) {
+				throw BinderException("GQL function 'nullif' requires two arguments");
+			}
+			result->result_type = result->arguments[0]->result_type;
+			result->result_type.nullable = true;
+			return result;
+		}
+		if (name == "ifnull") {
+			if (result->arguments.size() != 2) {
+				throw BinderException("GQL function 'ifnull' requires two arguments");
+			}
+			result->function_name = "coalesce";
+			result->result_type = result->arguments[0]->result_type.id == GqlTypeId::NULL_VALUE
+			                          ? result->arguments[1]->result_type
+			                          : result->arguments[0]->result_type;
+			result->result_type.nullable =
+			    result->arguments[0]->result_type.nullable && result->arguments[1]->result_type.nullable;
+			return result;
+		}
+		if (name == "list_sort" || name == "list_distinct" || name == "flatten") {
+			if (result->arguments.size() != 1) {
+				throw BinderException("GQL function '%s' requires one list argument", expression.function_name);
+			}
+			result->result_type = {GqlTypeId::LIST, result->arguments[0]->result_type.nullable};
+			return result;
+		}
+		if (name == "list_sum" || name == "list_avg" || name == "list_min" || name == "list_max") {
+			if (result->arguments.size() != 1) {
+				throw BinderException("GQL function '%s' requires one list argument", expression.function_name);
+			}
+			result->result_type = {GqlTypeId::PROPERTY_VALUE, true};
+			return result;
+		}
+		if (name == "date_part") {
+			if (result->arguments.size() != 2) {
+				throw BinderException("GQL function 'date_part' requires (part, temporal)");
+			}
+			result->result_type = {GqlTypeId::INTEGER, result->arguments[1]->result_type.nullable};
+			return result;
+		}
+		if (name == "date_diff") {
+			if (result->arguments.size() != 3) {
+				throw BinderException("GQL function 'date_diff' requires (part, start, end)");
+			}
+			result->result_type = {GqlTypeId::INTEGER,
+			                       result->arguments[1]->result_type.nullable || result->arguments[2]->result_type.nullable};
+			return result;
+		}
+		if (name == "strftime") {
+			if (result->arguments.size() != 2) {
+				throw BinderException("GQL function 'strftime' requires (temporal, format)");
+			}
+			result->result_type = {GqlTypeId::STRING, result->arguments[0]->result_type.nullable};
+			return result;
+		}
+		if (name == "epoch") {
+			if (result->arguments.size() != 1) {
+				throw BinderException("GQL function 'epoch' requires one temporal argument");
+			}
+			result->result_type = {GqlTypeId::DOUBLE, result->arguments[0]->result_type.nullable};
+			return result;
+		}
+		if (name == "make_date") {
+			if (result->arguments.size() != 3) {
+				throw BinderException("GQL function 'make_date' requires (year, month, day)");
+			}
+			result->result_type = {GqlTypeId::PROPERTY_VALUE, true};
+			return result;
+		}
+		if (name == "to_timestamp") {
+			if (result->arguments.size() != 1 || !IsNumeric(result->arguments[0]->result_type.id)) {
+				throw BinderException("GQL function 'to_timestamp' requires one numeric argument");
+			}
+			result->result_type = {GqlTypeId::PROPERTY_VALUE, result->arguments[0]->result_type.nullable};
+			return result;
+		}
+		if (name == "stddev_samp" || name == "stddev_pop" || name == "stddev" || name == "stdev" || name == "stdevp") {
+			if (result->arguments.size() != 1 || !IsNumeric(result->arguments[0]->result_type.id)) {
+				throw BinderException("GQL aggregate '%s' requires one numeric argument", expression.function_name);
+			}
+			result->function_name = (name == "stddev_pop" || name == "stdevp") ? "stddev_pop" : "stddev_samp";
+			result->aggregate = true;
+			result->result_type = {GqlTypeId::DOUBLE, true};
+			return result;
+		}
+		if (name == "quantile_cont" || name == "quantile_disc" || name == "percentile_cont" || name == "percentile_disc") {
+			if (result->arguments.size() != 2 || !IsNumeric(result->arguments[0]->result_type.id) ||
+			    !IsNumeric(result->arguments[1]->result_type.id)) {
+				throw BinderException("GQL aggregate '%s' requires (numeric, percentile)", expression.function_name);
+			}
+			result->function_name =
+			    (name == "quantile_disc" || name == "percentile_disc") ? "quantile_disc" : "quantile_cont";
+			result->aggregate = true;
+			result->result_type = (result->function_name == "quantile_cont")
+			                          ? GqlType {GqlTypeId::DOUBLE, true}
+			                          : GqlType {result->arguments[0]->result_type.id, true};
+			return result;
+		}
+		if (name == "string_agg") {
+			if (result->arguments.size() != 2) {
+				throw BinderException("GQL aggregate 'string_agg' requires (string, separator)");
+			}
+			result->aggregate = true;
+			result->result_type = {GqlTypeId::STRING, true};
+			return result;
+		}
+		if (name == "bool_and" || name == "bool_or") {
+			if (result->arguments.size() != 1) {
+				throw BinderException("GQL aggregate '%s' requires one boolean argument", expression.function_name);
+			}
+			result->aggregate = true;
+			result->result_type = {GqlTypeId::BOOLEAN, true};
+			return result;
+		}
+		if (name == "any_value") {
+			if (result->arguments.size() != 1 || !IsScalar(result->arguments[0]->result_type.id)) {
+				throw BinderException("GQL aggregate 'any_value' requires one scalar argument");
+			}
+			result->aggregate = true;
+			result->result_type = result->arguments[0]->result_type;
+			result->result_type.nullable = true;
 			return result;
 		}
 		if (name == "abs" || name == "ceil" || name == "floor" || name == "sqrt" || name == "mod" || name == "round" ||

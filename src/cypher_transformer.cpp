@@ -2204,17 +2204,30 @@ private:
 		}
 
 		// Aggregates
-		if (name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max") {
+		if (name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max" ||
+		    name == "string_agg" || name == "bool_and" || name == "bool_or" || name == "any_value") {
 			return MakeFuncExpr(name, std::move(args), src, true, distinct);
 		}
 		if (name == "collect") {
 			return MakeFuncExpr("collect_list", std::move(args), src, true, distinct);
 		}
+		if (name == "stdev" || name == "stddev" || name == "stddev_samp") {
+			return MakeFuncExpr("stddev_samp", std::move(args), src, true, distinct);
+		}
+		if (name == "stdevp" || name == "stddev_pop") {
+			return MakeFuncExpr("stddev_pop", std::move(args), src, true, distinct);
+		}
+		if (name == "percentilecont" || name == "percentile_cont" || name == "quantile_cont") {
+			return MakeFuncExpr("quantile_cont", std::move(args), src, true, distinct);
+		}
+		if (name == "percentiledisc" || name == "percentile_disc" || name == "quantile_disc") {
+			return MakeFuncExpr("quantile_disc", std::move(args), src, true, distinct);
+		}
 		if (distinct) {
 			throw BinderException("Cypher DISTINCT is only valid on aggregate functions");
 		}
 
-		// Type casts
+		// Type casts & temporal constructors
 		if (name == "tointeger" || name == "toint") {
 			return MakeFuncExpr("__gql_cast_integer", std::move(args), src);
 		}
@@ -2226,6 +2239,21 @@ private:
 		}
 		if (name == "toboolean") {
 			return MakeFuncExpr("__gql_cast_boolean", std::move(args), src);
+		}
+		if (name == "date") {
+			if (args.empty()) {
+				return MakeFuncExpr("current_date", {}, src);
+			}
+			return MakeFuncExpr("__gql_cast_date", std::move(args), src);
+		}
+		if (name == "datetime" || name == "localdatetime") {
+			if (args.empty()) {
+				return MakeFuncExpr("current_timestamp", {}, src);
+			}
+			return MakeFuncExpr("__gql_cast_timestamp", std::move(args), src);
+		}
+		if (name == "time" || name == "localtime") {
+			return MakeFuncExpr("__gql_cast_time", std::move(args), src);
 		}
 
 		// String / list / math aliases
@@ -2265,8 +2293,25 @@ private:
 			auto neg_one = MakeUnaryExpr(GqlUnaryOperator::MINUS, MakeLiteralExpr(GqlLiteralType::INTEGER, "1", src), src);
 			return MakeFuncExpr("list_extract", {std::move(args[0]), std::move(neg_one)}, src);
 		}
+		if (name == "tail") {
+			if (args.size() != 1) {
+				throw BinderException("Cypher tail() requires one list argument");
+			}
+			auto two = MakeLiteralExpr(GqlLiteralType::INTEGER, "2", src);
+			auto list_len = MakeFuncExpr("len", {args[0]}, src);
+			return MakeFuncExpr("list_slice", {std::move(args[0]), std::move(two), std::move(list_len)}, src);
+		}
 		if (name == "log") {
 			return MakeFuncExpr("ln", std::move(args), src);
+		}
+		if (name == "rand") {
+			return MakeFuncExpr("random", std::move(args), src);
+		}
+		if (name == "e") {
+			if (!args.empty()) {
+				throw BinderException("Cypher e() takes no arguments");
+			}
+			return MakeFuncExpr("exp", {MakeLiteralExpr(GqlLiteralType::DOUBLE, "1.0", src)}, src);
 		}
 		if (name == "range") {
 			return MakeFuncExpr("generate_series", std::move(args), src);

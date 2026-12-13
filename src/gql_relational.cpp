@@ -1624,9 +1624,12 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 			if (name == "__gql_cast_float") {
 				return Function("gql_cast_float", std::move(arguments));
 			}
-			auto type = name == "__gql_cast_integer"  ? LogicalType::BIGINT
-			            : name == "__gql_cast_string" ? LogicalType::VARCHAR
-			                                           : LogicalType::BOOLEAN;
+			auto type = name == "__gql_cast_integer"     ? LogicalType::BIGINT
+			            : name == "__gql_cast_string"    ? LogicalType::VARCHAR
+			            : name == "__gql_cast_date"      ? LogicalType::DATE
+			            : name == "__gql_cast_timestamp" ? LogicalType::TIMESTAMP
+			            : name == "__gql_cast_time"      ? LogicalType::TIME
+			                                             : LogicalType::BOOLEAN;
 			return make_uniq<CastExpression>(type, std::move(arguments[0]));
 		}
 		if (name == "collect_list") {
@@ -1638,6 +1641,15 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 			coalesce.push_back(std::move(aggregate));
 			coalesce.push_back(Function("list_value", {}));
 			return make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(coalesce));
+		}
+		if ((lowered_name == "round" && arguments.size() == 2) ||
+		    ((lowered_name == "lpad" || lowered_name == "rpad") && arguments.size() == 3)) {
+			arguments[1] = make_uniq<CastExpression>(LogicalType::INTEGER, std::move(arguments[1]));
+		}
+		if (lowered_name == "make_date" && arguments.size() == 3) {
+			for (idx_t idx = 0; idx < 3; idx++) {
+				arguments[idx] = make_uniq<CastExpression>(LogicalType::INTEGER, std::move(arguments[idx]));
+			}
 		}
 		auto result = make_uniq<FunctionExpression>(Identifier(lowered_name), std::move(arguments));
 		result->DistinctMutable() = program.distinct[node];
