@@ -2088,6 +2088,7 @@ static unique_ptr<TableRef> RelationalPathExpansionTable(const GqlTableGraphBind
 		select->select_list.push_back(
 		    Aliased(outgoing ? Column(last_alias, end_column) : Column(vertex_alias, vertex_key), "__gql_target_id"));
 		select->select_list.push_back(Aliased(Constant(Value(path.edge_label)), "__gql_type"));
+		select->select_list.push_back(Aliased(Constant(Value::UBIGINT(depth)), "__gql_length"));
 		branches.push_back(std::move(select));
 	}
 
@@ -2189,6 +2190,7 @@ static unique_ptr<TableRef> RelationalPathExpansionFromSeedCte(
 		select->select_list.push_back(
 		    Aliased(Column("__gql_h", outgoing ? "__gql_end" : "__gql_seed"), "__gql_target_id"));
 		select->select_list.push_back(Aliased(Constant(Value(path.edge_label)), "__gql_type"));
+		select->select_list.push_back(Aliased(Constant(Value::UBIGINT(depth)), "__gql_length"));
 		branches.push_back(std::move(select));
 	}
 
@@ -2420,7 +2422,7 @@ static unique_ptr<ParsedExpression> GraphPathValue(const GqlExpressionProgram &p
                                                    const vector<RelationalIdentityAccess> &identities) {
 	for (const auto binding : program.binding_indices) {
 		if (binding < identities.size() && !identities[binding].length_column.empty()) {
-			throw NotImplementedException("GQL path values of ANY SHORTEST; use PATH_LENGTH");
+			throw NotImplementedException("GQL quantified path value projection; use PATH_LENGTH");
 		}
 	}
 	if (program.node_types.empty() ||
@@ -2636,22 +2638,37 @@ static unique_ptr<TableRef> TableBackedNativeRecursiveMatch(const GqlTableGraphB
 		throw NotImplementedException("Table-backed native paths currently support "
 		                              "at most one scalar edge label");
 	}
-	for (const auto &program : match.projections) {
-		for (const auto binding_index : program.binding_indices) {
-			if (binding_index == match.edge_binding) {
-				throw BinderException("Quantified GQL edge group variables are not supported");
+	auto check_edge_binding_refs = [&](const GqlExpressionProgram &program) {
+		if (!program.result_types.empty() && static_cast<GqlTypeId>(program.result_types[0]) == GqlTypeId::PATH) {
+			throw NotImplementedException("GQL quantified path value projection; use PATH_LENGTH");
+		}
+		for (idx_t n = 0; n < program.binding_indices.size(); n++) {
+			if (program.binding_indices[n] == match.edge_binding) {
+				bool inside_path_length = false;
+				for (idx_t ancestor = 0; ancestor < n; ancestor++) {
+					if (static_cast<GqlExpressionType>(program.node_types[ancestor]) == GqlExpressionType::FUNCTION &&
+					    program.values[ancestor] == "path_length" && GqlExpressionEnd(program, ancestor) > n) {
+						inside_path_length = true;
+						break;
+					}
+				}
+				if (!inside_path_length) {
+					throw BinderException("Quantified GQL edge group variables are not supported");
+				}
 			}
 		}
+	};
+	for (const auto &program : match.projections) {
+		check_edge_binding_refs(program);
 	}
 	for (const auto &program : match.predicates) {
-		for (const auto binding_index : program.binding_indices) {
-			if (binding_index == match.edge_binding) {
-				throw BinderException("Quantified GQL edge group variables are not supported");
-			}
-		}
+		check_edge_binding_refs(program);
 	}
 
 	vector<RelationalIdentityAccess> identities(match.binding_count);
+	for (idx_t idx = 0; idx < match.binding_count; idx++) {
+		identities[idx] = {"gql_path", "depth", "depth"};
+	}
 	identities[match.source_binding] = {"gql_object_" + to_string(match.source_binding), graph.vertex.key_column};
 	identities[match.target_binding] = {"gql_object_" + to_string(match.target_binding), graph.vertex.key_column};
 
@@ -4304,6 +4321,9 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				source = CsrPathExpansionTable(graph_name, identities[path.expansion_vertex_binding].table_alias,
 				                               identities[path.expansion_vertex_binding].column_name, path,
 				                               identities[binding_index].table_alias);
+				if (!path.distinct_endpoints) {
+					identities[binding_index].length_column = "__gql_length";
+				}
 			} else if (path.type == GqlBindingAccessPathType::RELATIONAL_PATH_EXPANSION) {
 				auto seed_it = materialized_seed_ctes.find(path.expansion_vertex_binding);
 				if (path.maximum_repetitions > 1 && seed_it != materialized_seed_ctes.end()) {
@@ -4315,6 +4335,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					                                      identities[path.expansion_vertex_binding].column_name, path,
 					                                      identities[binding_index].table_alias);
 				}
+				identities[binding_index].length_column = "__gql_length";
 			} else if (path.type == GqlBindingAccessPathType::REFERENCED_ELEMENT_FETCH) {
 				if (path.fetch_id_binding >= identities.size() || path.fetch_id_column.empty()) {
 					throw InternalException("Invalid GQL referenced element fetch access path");

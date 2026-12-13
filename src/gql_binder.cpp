@@ -2393,11 +2393,6 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			if (FindBindingIndex(pattern.variable.value) != DConstants::INVALID_INDEX) {
 				throw BinderException("GQL binding variable '%s' is already defined", pattern.variable.value);
 			}
-			for (const auto &element : bound_pattern.elements) {
-				if (element.quantified && !element.shortest) {
-					throw NotImplementedException("GQL quantified path value projection");
-				}
-			}
 			GqlBinding binding;
 			binding.name = pattern.variable.value;
 			binding.index = DConstants::INVALID_INDEX;

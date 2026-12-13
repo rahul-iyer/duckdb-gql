@@ -418,5 +418,32 @@ RETURN keys(p), properties(r)
 ----
 [age, email, id, name]	{'role': NULL, 'since': 2021}
 
+# Non-SHORTEST quantified path length(p) in Cypher (bounded and unbounded).
+query TI
+MATCH p = (a:Person {id: 1})-[:KNOWS*1..2]->(b:Person)
+RETURN b.name, length(p) AS hops
+ORDER BY hops, b.name
+----
+Bob Ross	1
+Cy Lee	2
+
+query TI
+MATCH p = (a:Person {id: 1})-[:KNOWS*1..]->(b:Person)
+RETURN b.name, length(p) AS hops
+ORDER BY hops, b.name
+----
+Bob Ross	1
+Cy Lee	2
+
 statement ok
 SET query_dialect = 'gql'
+
+# Non-SHORTEST quantified PATH_LENGTH(p) in ISO GQL.
+query TI
+MATCH p = (a:Person)-[:KNOWS]->{1,2}(b:Person)
+WHERE a.id = 1
+RETURN b.name, PATH_LENGTH(p) AS hops
+ORDER BY hops, b.name
+----
+Bob Ross	1
+Cy Lee	2

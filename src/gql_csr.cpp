@@ -5815,8 +5815,9 @@ struct CsrPathExpandLocalState : LocalTableFunctionState {
 
 static unique_ptr<FunctionData> CsrPathExpandBind(ClientContext &, TableFunctionBindInput &,
                                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
-	names = {"__gql_edge_id", "__gql_source_id", "__gql_target_id", "__gql_type"};
-	return_types = {LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::VARCHAR};
+	names = {"__gql_edge_id", "__gql_source_id", "__gql_target_id", "__gql_type", "__gql_length"};
+	return_types = {LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::VARCHAR,
+	                LogicalType::UBIGINT};
 	return make_uniq<TableFunctionData>();
 }
 
@@ -5989,12 +5990,14 @@ static OperatorResultType CsrPathExpandFunction(ExecutionContext &context, Table
 	auto result_sources = FlatVector::GetDataMutable<uint64_t>(output.data[1]);
 	auto result_targets = FlatVector::GetDataMutable<uint64_t>(output.data[2]);
 	output.data[3].Reference(Value(state.edge_label), count_t(STANDARD_VECTOR_SIZE));
+	auto result_lengths = FlatVector::GetDataMutable<uint64_t>(output.data[4]);
 	idx_t count = 0;
 	while (count < STANDARD_VECTOR_SIZE && NextCsrPath(state)) {
 		auto edge_id = state.edge_ids.empty() ? 0 : state.edge_ids.back();
 		result_edges[count] = edge_id;
 		result_sources[count] = state.outgoing ? state.start_id : state.current_end_id;
 		result_targets[count] = state.outgoing ? state.current_end_id : state.start_id;
+		result_lengths[count] = state.edge_ids.size();
 		count++;
 	}
 	output.SetChildCardinality(count);
