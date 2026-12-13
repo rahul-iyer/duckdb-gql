@@ -291,6 +291,9 @@ struct GqlForLowering {
 	vector<string> next_input_names;
 	//! No MATCH: the rows start from one row, and the plan is never lowered.
 	bool matchless = false;
+	//! Single OPTIONAL MATCH after NEXT/WITH: previous LEFT JOIN inner ON optional_join_filters.
+	bool optional_next_match = false;
+	vector<shared_ptr<GqlBoundExpression>> optional_join_filters;
 	vector<Item> items;
 	vector<shared_ptr<GqlBoundExpression>> filters;
 	vector<GqlBoundProjection> projections;

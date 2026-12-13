@@ -129,11 +129,14 @@ MATCH (p:Person)-[:LIKES]->(t:Tag) WHERE NOT (p)-[:HAS_TAG]->(t) RETURN p.id, t.
 statement ok
 SET query_dialect = 'gql'
 
-# OPTIONAL MATCH inside EXISTS must not take the unbound shortcut (which would drop unmatched outer vertices).
-statement error
+# OPTIONAL MATCH inside EXISTS keeps the lateral path so unmatched outer vertices still yield a row.
+query I
 MATCH (p:Person) WHERE EXISTS { OPTIONAL MATCH (p)-[:LIKES]->(t:Tag) } RETURN p.id ORDER BY p.id
 ----
-OPTIONAL MATCH predicates that read FOR or NEXT values
+1
+2
+3
+4
 
 # Reusing an outer edge variable as a node inside EXISTS must fail binding, not compare edge_id to vertex_id.
 statement error

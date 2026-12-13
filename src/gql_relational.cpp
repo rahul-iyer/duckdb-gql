@@ -667,6 +667,9 @@ static RecursiveMatchInput ReadRecursiveMatchInput(TableFunctionBindInput &input
 }
 
 static unique_ptr<ParsedExpression> Column(const string &table, const string &column) {
+	if (table.empty()) {
+		return make_uniq<ColumnRefExpression>(Identifier(column));
+	}
 	return make_uniq<ColumnRefExpression>(Identifier(column), Identifier(table));
 }
 

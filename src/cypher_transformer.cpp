@@ -695,16 +695,24 @@ private:
 
 		bool has_match_clause = false;
 		idx_t optional_stage_counter = 0;
+		idx_t match_read_count = 0;
+		for (auto *read : reads) {
+			if (read->oC_Match()) {
+				match_read_count++;
+			}
+		}
 
 		for (auto *read : reads) {
 			if (auto *match_ctx = read->oC_Match()) {
 				const bool optional = match_ctx->OPTIONAL() != nullptr;
 				auto match_source = SourceRange(*match_ctx);
 
-				// If a stage after WITH starts directly with OPTIONAL MATCH referencing an incoming
-				// node variable from WITH, anchor that node with a non-optional MATCH (v) first so
-				// the incoming identity join does not sit inside a LEFT_APPLY predicate.
-				if (optional && !has_match_clause && match->previous && !previous_exports.empty()) {
+				// If a stage after WITH has multiple MATCH/OPTIONAL MATCH clauses and starts with
+				// OPTIONAL MATCH referencing an incoming node variable from WITH, anchor that node
+				// with a non-optional MATCH (v) first so later LEFT_APPLY stages share the anchor.
+				// A single OPTIONAL MATCH after WITH is lowered directly via LEFT JOIN in the binder.
+				if (optional && match_read_count > 1 && !has_match_clause && match->previous &&
+				    !previous_exports.empty()) {
 					vector<GqlIdentifier> anchor_nodes;
 					unordered_set<string> seen_anchors;
 					CollectIncomingAnchorNodes(*match_ctx->oC_Pattern(), previous_exports, seen_anchors, anchor_nodes);

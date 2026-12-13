@@ -115,15 +115,33 @@ static bool ContainsForReference(const GqlBoundExpression &expression) {
 
 //! Moves each largest subexpression that reads neither a FOR variable nor an aggregate into
 //! the per-match inputs, and renumbers FOR references to follow the inputs.
+static bool IsOptionalGraphLeaf(const GqlBoundExpression &expression) {
+	switch (expression.expression_type) {
+	case GqlExpressionType::VARIABLE_REFERENCE:
+	case GqlExpressionType::PROPERTY_REFERENCE:
+	case GqlExpressionType::ELEMENT_ID:
+	case GqlExpressionType::LABELED:
+		return true;
+	case GqlExpressionType::FUNCTION:
+		return expression.function_name == "__gql_labels" || expression.function_name == "__gql_type" ||
+		       expression.function_name == "__gql_keys" || expression.function_name == "__gql_properties" ||
+		       expression.function_name == "path_length" || expression.function_name == "__gql_path_values";
+	default:
+		return false;
+	}
+}
+
 static shared_ptr<GqlBoundExpression> ExtractForInputs(const shared_ptr<GqlBoundExpression> &expression,
                                                        vector<GqlBoundProjection> &inputs,
-                                                       vector<Value> &input_programs) {
+                                                       vector<Value> &input_programs,
+                                                       bool optional_leaves_only = false) {
 	if (expression->expression_type == GqlExpressionType::LITERAL ||
 	    (expression->expression_type == GqlExpressionType::VARIABLE_REFERENCE &&
 	     expression->binding_source == GqlBinding::Source::FOR)) {
 		return expression;
 	}
-	if (!ContainsForReference(*expression) && !ContainsAggregate(*expression)) {
+	if (!ContainsForReference(*expression) && !ContainsAggregate(*expression) &&
+	    (!optional_leaves_only || IsOptionalGraphLeaf(*expression))) {
 		auto program = GqlSerializeExpression(*expression);
 		idx_t index = 0;
 		while (index < input_programs.size() && !Value::NotDistinctFrom(program, input_programs[index])) {
@@ -142,14 +160,14 @@ static shared_ptr<GqlBoundExpression> ExtractForInputs(const shared_ptr<GqlBound
 	}
 	auto result = make_shared_ptr<GqlBoundExpression>(*expression);
 	if (expression->left) {
-		result->left = ExtractForInputs(expression->left, inputs, input_programs);
+		result->left = ExtractForInputs(expression->left, inputs, input_programs, optional_leaves_only);
 	}
 	if (expression->right) {
-		result->right = ExtractForInputs(expression->right, inputs, input_programs);
+		result->right = ExtractForInputs(expression->right, inputs, input_programs, optional_leaves_only);
 	}
 	result->arguments.clear();
 	for (const auto &argument : expression->arguments) {
-		result->arguments.push_back(ExtractForInputs(argument, inputs, input_programs));
+		result->arguments.push_back(ExtractForInputs(argument, inputs, input_programs, optional_leaves_only));
 	}
 	return result;
 }
@@ -2252,6 +2270,23 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	external_joins.clear();
 	vector<shared_ptr<GqlBoundExpression>> for_lists;
 	vector<shared_ptr<GqlBoundExpression>> for_filters;
+	vector<shared_ptr<GqlBoundExpression>> optional_join_filters;
+	bool single_optional_after_next = !input_columns.empty();
+	idx_t match_clause_count = 0;
+	for (const auto &clause : statement.clauses) {
+		if (clause.type == GqlQueryClauseType::FOR && match_clause_count == 0) {
+			single_optional_after_next = false;
+		}
+		if (clause.type == GqlQueryClauseType::MATCH) {
+			match_clause_count++;
+			if (!clause.optional) {
+				single_optional_after_next = false;
+			}
+		}
+	}
+	if (match_clause_count != 1) {
+		single_optional_after_next = false;
+	}
 	if (statement.previous && input_columns.empty()) {
 		throw InternalException("GQL NEXT statement has no input columns");
 	}
@@ -2283,6 +2318,10 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			return false;
 		}
 		if (optional) {
+			if (single_optional_after_next) {
+				optional_join_filters.push_back(predicate);
+				return true;
+			}
 			throw NotImplementedException("GQL OPTIONAL MATCH predicates that read FOR or NEXT values");
 		}
 		for_filters.push_back(predicate);
@@ -2488,7 +2527,14 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			for (idx_t join = joins_begin; join < external_joins.size(); join++) {
 				defer_input_predicate(external_joins[join], clause.optional);
 			}
-			if (clause.optional) {
+			if (clause.optional && single_optional_after_next) {
+				// Keep incoming WITH/NEXT variables bound to the non-null left side of the LEFT JOIN.
+				for (const auto &entry : for_variables) {
+					scopes[current_scope].bindings.erase(entry.first);
+				}
+				current = std::move(stage);
+				active_optional_apply.reset();
+			} else if (clause.optional) {
 				auto apply = make_shared_ptr<GqlLogicalLeftApply>(clause.optional_stage);
 				apply->child = current ? std::move(current) : make_shared_ptr<GqlLogicalUnit>();
 				apply->right = std::move(stage);
@@ -3212,13 +3258,17 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 		// Without MATCH there are no per-match inputs: every expression is computed after unnesting.
 		auto extract = [&](const shared_ptr<GqlBoundExpression> &expression) {
 			auto copy = CopyExpression(expression);
-			return matchless ? copy : ExtractForInputs(copy, inputs, input_programs);
+			return matchless ? copy : ExtractForInputs(copy, inputs, input_programs, single_optional_after_next);
 		};
 		for (auto &list : for_lists) {
 			for_lowering->items.push_back({extract(list), "", ""});
 		}
 		for (auto &filter : for_filters) {
 			for_lowering->filters.push_back(extract(filter));
+		}
+		for_lowering->optional_next_match = single_optional_after_next;
+		for (auto &filter : optional_join_filters) {
+			for_lowering->optional_join_filters.push_back(extract(filter));
 		}
 		for (auto &projection : project->projections) {
 			for_lowering->projections.push_back({extract(projection.expression), projection.name, projection.source});
@@ -3250,6 +3300,9 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 			RenumberForReferences(*item.list, first_input_column, first_for_column);
 		}
 		for (auto &filter : for_lowering->filters) {
+			RenumberForReferences(*filter, first_input_column, first_for_column);
+		}
+		for (auto &filter : for_lowering->optional_join_filters) {
 			RenumberForReferences(*filter, first_input_column, first_for_column);
 		}
 		for (auto &projection : for_lowering->projections) {

@@ -604,16 +604,33 @@ static unique_ptr<SQLStatement> LowerForSelect(const GqlForLowering &lowering, u
 	auto rows = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(inner));
 	string alias = "__gql_for_rows_0";
 	if (lowering.previous) {
-		// Every match pairs with every row of the previous result; predicates on both
-		// let DuckDB join them.
-		auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
-		join->left = make_uniq<SubqueryRef>(std::move(rows), Identifier("__gql_next_matches"));
 		auto previous = unique_ptr_cast<SQLStatement, SelectStatement>(lowering.previous->Copy());
 		auto previous_rows = make_uniq<SubqueryRef>(std::move(previous), Identifier("__gql_next_input"));
 		for (const auto &name : lowering.next_input_names) {
 			previous_rows->column_name_alias.emplace_back(name);
 		}
-		join->right = std::move(previous_rows);
+		unique_ptr<JoinRef> join;
+		if (lowering.optional_next_match) {
+			// Single OPTIONAL MATCH after NEXT/WITH: preserve every incoming row via LEFT JOIN.
+			join = make_uniq<JoinRef>(JoinRefType::REGULAR);
+			join->type = JoinType::LEFT;
+			join->left = std::move(previous_rows);
+			join->right = make_uniq<SubqueryRef>(std::move(rows), Identifier("__gql_next_matches"));
+			unique_ptr<ParsedExpression> condition;
+			for (const auto &filter : lowering.optional_join_filters) {
+				auto part = GqlLowerProjectedExpression(*filter, lowering.input_names, "");
+				condition = condition ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+				                                                       std::move(condition), std::move(part))
+				                      : std::move(part);
+			}
+			join->condition = condition ? std::move(condition) : ConstantExpression::FromValue(Value(true));
+		} else {
+			// Every match pairs with every row of the previous result; predicates on both
+			// let DuckDB join them.
+			join = make_uniq<JoinRef>(JoinRefType::CROSS);
+			join->left = make_uniq<SubqueryRef>(std::move(rows), Identifier("__gql_next_matches"));
+			join->right = std::move(previous_rows);
+		}
 		auto joined = make_uniq<SelectNode>();
 		joined->select_list.push_back(make_uniq<StarExpression>());
 		joined->from_table = std::move(join);

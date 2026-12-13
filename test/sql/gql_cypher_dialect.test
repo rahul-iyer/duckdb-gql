@@ -447,3 +447,34 @@ ORDER BY hops, b.name
 ----
 Bob Ross	1
 Cy Lee	2
+
+# OPTIONAL MATCH after NEXT (ISO GQL) and after WITH (Cypher) preserves unmatched incoming rows.
+query TT
+MATCH (a:Person)
+RETURN a
+NEXT
+OPTIONAL MATCH (a)-[:KNOWS]->(b:Person)
+RETURN a.name, coalesce(b.name, 'none') AS friend
+ORDER BY a.id
+----
+Ada Lovelace	Bob Ross
+Bob Ross	Cy Lee
+Cy Lee	none
+
+statement ok
+SET query_dialect = 'cypher'
+
+query TT
+MATCH (a:Person)
+WITH a, 2020 AS min_year
+OPTIONAL MATCH (a)-[r:KNOWS]->(b:Person)
+WHERE r.since > min_year
+RETURN a.name, coalesce(b.name, 'none') AS recent_friend
+ORDER BY a.id
+----
+Ada Lovelace	none
+Bob Ross	Cy Lee
+Cy Lee	none
+
+statement ok
+SET query_dialect = 'gql'
