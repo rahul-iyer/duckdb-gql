@@ -48,12 +48,12 @@ maximum_repetitions := 63::UBIGINT, unbounded := false)) p
 ----
 63
 
-query IIIT
+query IIITI
 SELECT * FROM gql_csr_path_expand(struct_pack(graph_name := 'vlp_chain', vertex_id := 4097::UBIGINT,
 direction := 'out', edge_label := 'route', minimum_repetitions := 0::UBIGINT,
 maximum_repetitions := 0::UBIGINT, unbounded := true)) p
 ----
-0	4097	4097	route
+0	4097	4097	route	0
 
 # A cycle after a long prefix, parallel edges, a self-loop, and another label.
 # Compare the complete multiset with a relational recursive trail enumerator.
@@ -88,7 +88,7 @@ WITH RECURSIVE expected(start_id, end_id, edges) AS (
     FROM expected p JOIN vlp_edges e ON p.end_id = e.src
     WHERE e.kind = 'route' AND NOT list_contains(p.edges, e.id)
 ), reference AS (
-    SELECT edges[-1] AS edge_id, start_id, end_id, 'route' AS kind
+    SELECT edges[-1] AS edge_id, start_id, end_id, 'route' AS kind, len(edges)::UBIGINT AS path_length
     FROM expected WHERE len(edges) >= 1
 ), actual AS (
     SELECT p.* FROM (VALUES (1::UBIGINT), (1::UBIGINT), (65::UBIGINT)) seed(id),

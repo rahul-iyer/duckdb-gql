@@ -255,10 +255,15 @@ MATCH p = ANY SHORTEST (a:P)-[:K]->{1,3}(b:P) RETURN p
 ----
 PATH_LENGTH
 
-statement error
-MATCH p = (a:P)-[:K]->{1,3}(b:P) RETURN PATH_LENGTH(p)
+query III
+MATCH p = (a:P)-[:K]->{1,3}(b:P) RETURN COUNT(*), MIN(PATH_LENGTH(p)), MAX(PATH_LENGTH(p))
 ----
-quantified path
+35	1	3
+
+statement error
+MATCH p = (a:P)-[:K]->{1,3}(b:P) RETURN p
+----
+PATH_LENGTH
 
 statement error
 MATCH (a:P) RETURN CASE a.id WHEN 1 THEN 'x' END
