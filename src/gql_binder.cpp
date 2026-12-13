@@ -831,6 +831,43 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			result->result_type = {GqlTypeId::STRING, arg->result_type.nullable};
 			return result;
 		}
+		if (name == "startnode" || name == "start_node" || name == "endnode" || name == "end_node") {
+			if (result->arguments.size() != 1 || result->arguments[0]->result_type.id != GqlTypeId::EDGE) {
+				throw BinderException("GQL function '%s' requires one edge argument", expression.function_name);
+			}
+			auto &arg = result->arguments[0];
+			if (arg->binding_source != GqlBinding::Source::GRAPH) {
+				throw NotImplementedException("GQL function '%s' on an edge from WITH/NEXT", expression.function_name);
+			}
+			auto it = edge_endpoints.find(arg->binding_index);
+			if (it == edge_endpoints.end()) {
+				throw BinderException("GQL function '%s' could not resolve edge endpoints", expression.function_name);
+			}
+			auto node_ref = make_shared_ptr<GqlBoundExpression>();
+			node_ref->expression_type = GqlExpressionType::VARIABLE_REFERENCE;
+			node_ref->binding_source = GqlBinding::Source::GRAPH;
+			node_ref->binding_index =
+			    (name == "startnode" || name == "start_node") ? it->second.first : it->second.second;
+			node_ref->result_type = {GqlTypeId::NODE, arg->result_type.nullable};
+			node_ref->source = expression.source;
+			return node_ref;
+		}
+		if (name == "keys" || name == "properties") {
+			if (result->arguments.size() != 1 ||
+			    (result->arguments[0]->result_type.id != GqlTypeId::NODE &&
+			     result->arguments[0]->result_type.id != GqlTypeId::EDGE)) {
+				throw BinderException("GQL function '%s' requires one node or edge argument", expression.function_name);
+			}
+			auto &arg = result->arguments[0];
+			if (arg->binding_source != GqlBinding::Source::GRAPH) {
+				throw NotImplementedException("GQL function '%s' on an element from WITH/NEXT", expression.function_name);
+			}
+			result->function_name = name == "keys" ? "__gql_keys" : "__gql_properties";
+			result->binding_index = arg->binding_index;
+			result->result_type = name == "keys" ? GqlType {GqlTypeId::LIST, arg->result_type.nullable}
+			                                     : GqlType {GqlTypeId::PROPERTY_VALUE, arg->result_type.nullable};
+			return result;
+		}
 		if (name == "list_slice") {
 			if (result->arguments.size() != 3) {
 				throw BinderException("GQL function 'list_slice' requires three arguments");

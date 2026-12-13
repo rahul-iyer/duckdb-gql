@@ -405,5 +405,18 @@ RETURN date_part('year', date('2026-12-13')),
 ----
 2026	12	15	2026/12/13
 
+# Element inspection: startNode(r), endNode(r), keys(n), properties(n).
+query TTTT
+MATCH (p:Person {id: 1})-[r:KNOWS]->(f:Person)
+RETURN startNode(r).name, endNode(r).name, keys(p), keys(r)
+----
+Ada Lovelace	Bob Ross	[age, email, id, name]	[since]
+
+query TT
+MATCH (p:Person {id: 2})-[r:KNOWS]->(f:Person)
+RETURN keys(p), properties(r)
+----
+[age, email, id, name]	{'role': NULL, 'since': 2021}
+
 statement ok
 SET query_dialect = 'gql'

@@ -1386,7 +1386,9 @@ static unique_ptr<ParsedExpression> ElementHasLabel(const RelationalPropertyAcce
 static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &program, idx_t &cursor,
                                                     const RelationalPropertyMap &property_aliases,
                                                     const vector<RelationalIdentityAccess> &identities,
-                                                    GqlTypeId desired_type = GqlTypeId::UNKNOWN) {
+                                                    GqlTypeId desired_type = GqlTypeId::UNKNOWN,
+                                                    const GqlTableGraphBinding *graph = nullptr,
+                                                    const vector<GqlPatternElementType> *binding_types = nullptr) {
 	if (cursor >= program.node_types.size()) {
 		throw InternalException("Truncated GQL expression program");
 	}
@@ -1429,9 +1431,68 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 		return Column(entry->second.table_alias, entry->second.column_name);
 	}
 	case GqlExpressionType::ELEMENT_ID:
-		return LowerExpression(program, cursor, property_aliases, identities);
+		return LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph, binding_types);
 	case GqlExpressionType::FUNCTION: {
 		auto name = program.values[node];
+		if (name == "__gql_keys" || name == "__gql_properties") {
+			auto elem_id =
+			    LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph, binding_types);
+			const auto binding_index = program.binding_indices[node];
+			if (!graph || !binding_types || binding_index >= binding_types->size() ||
+			    binding_index >= identities.size()) {
+				throw InternalException("GQL keys()/properties() missing graph metadata");
+			}
+			const auto &table =
+			    (*binding_types)[binding_index] == GqlPatternElementType::EDGE ? graph->edge : graph->vertex;
+			const auto &alias = identities[binding_index].table_alias;
+			vector<pair<string, string>> props(table.property_columns.begin(), table.property_columns.end());
+			std::sort(props.begin(), props.end(),
+			          [](const auto &l, const auto &r) { return StringUtil::CILessThan(l.first, r.first); });
+			unique_ptr<ParsedExpression> val;
+			if (name == "__gql_keys") {
+				if (props.empty()) {
+					val = Constant(Value::LIST(LogicalType::VARCHAR, {}));
+				} else {
+					vector<unique_ptr<ParsedExpression>> items;
+					for (const auto &p : props) {
+						auto c = make_uniq<CaseExpression>();
+						CaseCheck chk;
+						chk.when_expr = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL,
+						                                              Column(alias, p.second));
+						chk.then_expr = Constant(Value(p.first));
+						c->CaseChecksMutable().push_back(std::move(chk));
+						c->ElseMutable() = Constant(Value());
+						items.push_back(std::move(c));
+					}
+					auto raw_list = Function("list_value", std::move(items));
+					auto not_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL,
+					                                              make_uniq<ColumnRefExpression>(Identifier("__gql_k")));
+					auto lambda = make_uniq<LambdaExpression>(vector<string> {"__gql_k"}, std::move(not_null));
+					vector<unique_ptr<ParsedExpression>> fargs;
+					fargs.push_back(std::move(raw_list));
+					fargs.push_back(std::move(lambda));
+					val = Function("list_filter", std::move(fargs));
+				}
+			} else {
+				vector<unique_ptr<ParsedExpression>> fields;
+				for (const auto &p : props) {
+					auto col = Column(alias, p.second);
+					col->SetAlias(Identifier(p.first));
+					fields.push_back(std::move(col));
+				}
+				val = fields.empty() ? Constant(Value()) : Function("struct_pack", std::move(fields));
+			}
+			if (identities[binding_index].nullable) {
+				auto c = make_uniq<CaseExpression>();
+				CaseCheck chk;
+				chk.when_expr = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, std::move(elem_id));
+				chk.then_expr = Constant(Value());
+				c->CaseChecksMutable().push_back(std::move(chk));
+				c->ElseMutable() = std::move(val);
+				return std::move(c);
+			}
+			return val;
+		}
 		if (name == "__gql_lambda_var") {
 			if (program.child_counts[node] != 1 || cursor >= program.node_types.size()) {
 				throw InternalException("Invalid GQL lambda variable reference");
@@ -1443,12 +1504,14 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 			if (program.child_counts[node] != 3) {
 				throw InternalException("Invalid GQL list lambda call");
 			}
-			auto list_expr = LowerExpression(program, cursor, property_aliases, identities);
+			auto list_expr =
+			    LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph, binding_types);
 			if (cursor >= program.node_types.size()) {
 				throw InternalException("Truncated GQL list lambda variable");
 			}
 			auto var_name = program.values[cursor++];
-			auto body_expr = LowerExpression(program, cursor, property_aliases, identities);
+			auto body_expr =
+			    LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph, binding_types);
 			auto lambda = make_uniq<LambdaExpression>(vector<string> {var_name}, std::move(body_expr));
 			vector<unique_ptr<ParsedExpression>> args;
 			args.push_back(std::move(list_expr));
@@ -1597,7 +1660,7 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 			           name == "string_split") {
 				desired = GqlTypeId::STRING;
 			}
-			arguments.push_back(LowerExpression(program, cursor, property_aliases, identities, desired));
+			arguments.push_back(LowerExpression(program, cursor, property_aliases, identities, desired, graph, binding_types));
 		}
 		if (name == "coalesce") {
 			return make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(arguments));
@@ -1656,7 +1719,7 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 		return std::move(result);
 	}
 	case GqlExpressionType::UNARY: {
-		auto input = LowerExpression(program, cursor, property_aliases, identities);
+		auto input = LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph, binding_types);
 		auto unary = static_cast<GqlUnaryOperator>(operation);
 		if (unary == GqlUnaryOperator::NOT) {
 			return make_uniq<OperatorExpression>(ExpressionType::OPERATOR_NOT, std::move(input));
@@ -1696,8 +1759,8 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 		auto right_type = static_cast<GqlTypeId>(program.result_types[right_root]);
 		auto left_desired = left_type == GqlTypeId::PROPERTY_VALUE ? right_type : GqlTypeId::UNKNOWN;
 		auto right_desired = right_type == GqlTypeId::PROPERTY_VALUE ? left_type : GqlTypeId::UNKNOWN;
-		auto left = LowerExpression(program, cursor, property_aliases, identities, left_desired);
-		auto right = LowerExpression(program, cursor, property_aliases, identities, right_desired);
+		auto left = LowerExpression(program, cursor, property_aliases, identities, left_desired, graph, binding_types);
+		auto right = LowerExpression(program, cursor, property_aliases, identities, right_desired, graph, binding_types);
 		auto binary = static_cast<GqlBinaryOperator>(operation);
 		if (binary == GqlBinaryOperator::AND || binary == GqlBinaryOperator::OR) {
 			return make_uniq<ConjunctionExpression>(binary == GqlBinaryOperator::AND ? ExpressionType::CONJUNCTION_AND
@@ -1742,9 +1805,11 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &program,
                                                     const RelationalPropertyMap &property_aliases,
                                                     const vector<RelationalIdentityAccess> &identities,
-                                                    GqlTypeId desired_type = GqlTypeId::UNKNOWN) {
+                                                    GqlTypeId desired_type = GqlTypeId::UNKNOWN,
+                                                    const GqlTableGraphBinding *graph = nullptr,
+                                                    const vector<GqlPatternElementType> *binding_types = nullptr) {
 	idx_t cursor = 0;
-	auto result = LowerExpression(program, cursor, property_aliases, identities, desired_type);
+	auto result = LowerExpression(program, cursor, property_aliases, identities, desired_type, graph, binding_types);
 	if (cursor != program.node_types.size()) {
 		throw InternalException("GQL expression program has trailing nodes");
 	}
@@ -2430,7 +2495,7 @@ static void AppendProjections(SelectNode &select, const vector<GqlExpressionProg
 		} else if (projection_type == GqlTypeId::PATH) {
 			expression = GraphPathValue(projections[index], graph, binding_types, identities);
 		} else {
-			expression = LowerExpression(projections[index], property_aliases, identities, desired_type);
+			expression = LowerExpression(projections[index], property_aliases, identities, desired_type, &graph, &binding_types);
 		}
 		if (has_aggregate && !ContainsAggregate(projections[index])) {
 			grouping_set.insert(ProjectionIndex(select.groups.group_expressions.size()));
@@ -4544,7 +4609,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		}
 		auto result = self(self, node.child, available);
 		result.conditions.push_back(
-		    LowerExpression(match.predicates[node.payload], property_aliases, identities, GqlTypeId::BOOLEAN));
+		    LowerExpression(match.predicates[node.payload], property_aliases, identities, GqlTypeId::BOOLEAN, &graph,
+		                    &match.binding_types));
 		return result;
 	};
 	auto stage_index_of_right = [&](auto &self, idx_t node_index) -> idx_t {
@@ -4661,7 +4727,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		case GqlLogicalOperatorType::FILTER: {
 			auto result = self(self, node.child);
 			result.filters.push_back(
-			    LowerExpression(match.predicates[node.payload], property_aliases, identities, GqlTypeId::BOOLEAN));
+			    LowerExpression(match.predicates[node.payload], property_aliases, identities, GqlTypeId::BOOLEAN, &graph,
+		                    &match.binding_types));
 			return result;
 		}
 		case GqlLogicalOperatorType::INNER_APPLY:
