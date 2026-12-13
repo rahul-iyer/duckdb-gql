@@ -601,6 +601,8 @@ public:
 	}
 
 	GqlInsertElement vertex;
+	vector<GqlPropertyAssignment> on_create_properties;
+	vector<GqlPropertyAssignment> on_match_properties;
 };
 
 class GqlCallStatement final : public GqlStatement {

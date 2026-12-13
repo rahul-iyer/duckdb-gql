@@ -528,12 +528,15 @@ private:
 		auto updates = ctx.oC_UpdatingClause();
 		auto *ret = ctx.oC_Return();
 
-		// Standalone CREATE [RETURN ...] without prior reading clauses or WITH.
+		// Standalone CREATE [RETURN ...] or MERGE without prior reading clauses or WITH.
 		if (!previous && reads.empty() && !leading_where && !updates.empty()) {
+			if (updates.size() == 1 && updates[0]->oC_Merge()) {
+				return TransformStandaloneMerge(ctx, *updates[0]->oC_Merge(), ret);
+			}
 			bool all_create = true;
 			for (auto *u : updates) {
 				if (u->oC_Merge()) {
-					throw NotImplementedException("Cypher MERGE is not supported; use CREATE, SET, REMOVE, or DELETE");
+					throw NotImplementedException("Cypher MERGE combined with other update clauses");
 				}
 				if (!u->oC_Create()) {
 					all_create = false;
@@ -547,6 +550,67 @@ private:
 
 		return BuildMatchStage(SourceRange(ctx), reads, updates, ret ? ret->oC_ProjectionBody() : nullptr,
 		                       std::move(previous), previous_exports, leading_where, true);
+	}
+
+	shared_ptr<GqlStatement> TransformStandaloneMerge(CypherParser::OC_SinglePartQueryContext &ctx,
+	                                                  CypherParser::OC_MergeContext &merge_ctx,
+	                                                  CypherParser::OC_ReturnContext *ret) {
+		if (ret) {
+			throw NotImplementedException("Cypher MERGE ... RETURN is not yet supported");
+		}
+		auto *part = merge_ctx.oC_PatternPart();
+		if (!part || part->oC_Variable()) {
+			throw NotImplementedException("Path variable assignment in Cypher MERGE");
+		}
+		auto *elem = part->oC_AnonymousPatternPart()->oC_PatternElement();
+		while (elem && elem->oC_PatternElement()) {
+			elem = elem->oC_PatternElement();
+		}
+		if (!elem || !elem->oC_PatternElementChain().empty()) {
+			throw NotImplementedException("Cypher MERGE currently supports single-node patterns");
+		}
+		auto *node = elem->oC_NodePattern();
+		auto merge = make_shared_ptr<GqlMergeStatement>(SourceRange(ctx));
+		merge->vertex.source = SourceRange(*node);
+		if (auto *var = node->oC_Variable()) {
+			merge->vertex.variable = TransformIdentifier(*var);
+		}
+		if (auto *labels = node->oC_NodeLabels()) {
+			for (auto *label : labels->oC_NodeLabel()) {
+				merge->vertex.labels.push_back(TransformIdentifier(*label->oC_LabelName()));
+			}
+		}
+		if (auto *props = node->oC_Properties()) {
+			ExtractInsertProperties(*props, merge->vertex.properties, false);
+		}
+		if (merge->vertex.labels.empty() && merge->vertex.properties.empty()) {
+			throw BinderException("Cypher MERGE requires at least one label or property");
+		}
+		for (auto *action : merge_ctx.oC_MergeAction()) {
+			auto &target = action->CREATE() ? merge->on_create_properties : merge->on_match_properties;
+			for (auto *item : action->oC_Set()->oC_SetItem()) {
+				auto *prop_expr = item->oC_PropertyExpression();
+				if (!prop_expr || prop_expr->oC_PropertyLookup().size() != 1 || !item->oC_Expression()) {
+					throw NotImplementedException("Cypher MERGE ON CREATE/ON MATCH SET requires variable.property = literal");
+				}
+				auto *atom = prop_expr->oC_Atom();
+				if (!atom || !atom->oC_Variable()) {
+					throw NotImplementedException("Cypher MERGE ON CREATE/ON MATCH SET requires variable.property = literal");
+				}
+				auto var_name = TransformIdentifier(*atom->oC_Variable()).value;
+				if (!merge->vertex.variable.IsEmpty() && var_name != merge->vertex.variable.value) {
+					throw BinderException("Cypher MERGE action references unknown variable '%s'", var_name);
+				}
+				GqlPropertyAssignment assign;
+				assign.source = SourceRange(*item);
+				assign.name = TransformIdentifier(*prop_expr->oC_PropertyLookup(0)->oC_PropertyKeyName());
+				if (!TryExtractLiteral(*item->oC_Expression(), assign.value)) {
+					throw NotImplementedException("Cypher MERGE ON CREATE/ON MATCH SET currently requires literal values");
+				}
+				target.push_back(std::move(assign));
+			}
+		}
+		return merge;
 	}
 
 	shared_ptr<GqlStatement> TransformStandaloneCreates(CypherParser::OC_SinglePartQueryContext &ctx,

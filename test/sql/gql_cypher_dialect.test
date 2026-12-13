@@ -55,11 +55,30 @@ CREATE (a:Person {id: 1, name: 'Ada Lovelace', age: 36, email: 'ada@example.org'
        (a)-[:WORKS_AT {role: 'Lead'}]->(co),
        (c)-[:WORKS_AT {role: 'Engineer'}]->(co)
 
-# Cypher MERGE is intentionally unsupported.
-statement error
+# Cypher MERGE supports single-node upsert with ON CREATE SET and ON MATCH SET.
+statement ok
 MERGE (p:Person {id: 99})
+ON CREATE SET p.name = 'Grace Hopper', p.age = 85
+ON MATCH SET p.age = 86
+
+query TI
+MATCH (p:Person {id: 99}) RETURN p.name, p.age
 ----
-<REGEX>:.*Cypher MERGE is not supported.*
+Grace Hopper	85
+
+# Second MERGE matches the existing node and applies ON MATCH SET without creating a duplicate.
+statement ok
+MERGE (p:Person {id: 99})
+ON CREATE SET p.name = 'Should Not Overwrite', p.age = 0
+ON MATCH SET p.age = 86
+
+query TII
+MATCH (p:Person {id: 99}) RETURN p.name, p.age, count(p)
+----
+Grace Hopper	86	1
+
+statement ok
+MATCH (p:Person {id: 99}) DELETE p
 
 # Basic MATCH with inline property map, string predicates, IN, chained comparison, and + concatenation.
 query TI

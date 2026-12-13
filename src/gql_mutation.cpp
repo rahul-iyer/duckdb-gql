@@ -1411,8 +1411,21 @@ vector<unique_ptr<SQLStatement>> GqlLowerMatchInsert(const vector<GqlLogicalPlan
 
 static unique_ptr<SQLStatement> LowerMergeStatement(const GqlMergeStatement &merge) {
 	vector<Value> property_names;
+	unordered_set<string> seen_props;
+	auto add_prop_name = [&](const string &name) {
+		auto lower = StringUtil::Lower(name);
+		if (seen_props.insert(lower).second) {
+			property_names.emplace_back(name);
+		}
+	};
 	for (const auto &property : merge.vertex.properties) {
-		property_names.emplace_back(property.name.value);
+		add_prop_name(property.name.value);
+	}
+	for (const auto &property : merge.on_create_properties) {
+		add_prop_name(property.name.value);
+	}
+	for (const auto &property : merge.on_match_properties) {
+		add_prop_name(property.name.value);
 	}
 
 	auto statement = make_uniq<MergeIntoStatement>();
@@ -1435,6 +1448,17 @@ static unique_ptr<SQLStatement> LowerMergeStatement(const GqlMergeStatement &mer
 	}
 	statement->node->join_condition = std::move(condition);
 
+	if (!merge.on_match_properties.empty()) {
+		auto update = make_uniq<MergeIntoAction>();
+		update->action_type = MergeActionType::MERGE_UPDATE;
+		update->update_info = make_uniq<UpdateSetInfo>();
+		for (const auto &property : merge.on_match_properties) {
+			update->update_info->columns.emplace_back(property.name.value);
+			update->update_info->expressions.push_back(Constant(MergeLiteralValue(property.value)));
+		}
+		statement->node->actions[MergeActionCondition::WHEN_MATCHED].push_back(std::move(update));
+	}
+
 	auto insert = make_uniq<MergeIntoAction>();
 	insert->action_type = MergeActionType::MERGE_INSERT;
 	insert->insert_columns = {"__gql_id", "__gql_label"};
@@ -1444,9 +1468,23 @@ static unique_ptr<SQLStatement> LowerMergeStatement(const GqlMergeStatement &mer
 		labels.push_back(label.value);
 	}
 	insert->expressions.push_back(Constant(LabelListValue(labels)));
+	unordered_map<string, idx_t> insert_col_pos;
+	auto add_insert_prop = [&](const GqlPropertyAssignment &property) {
+		auto lower = StringUtil::Lower(property.name.value);
+		auto it = insert_col_pos.find(lower);
+		if (it != insert_col_pos.end()) {
+			insert->expressions[it->second] = Constant(MergeLiteralValue(property.value));
+		} else {
+			insert_col_pos[lower] = insert->expressions.size();
+			insert->insert_columns.emplace_back(property.name.value);
+			insert->expressions.push_back(Constant(MergeLiteralValue(property.value)));
+		}
+	};
 	for (const auto &property : merge.vertex.properties) {
-		insert->insert_columns.emplace_back(property.name.value);
-		insert->expressions.push_back(Constant(MergeLiteralValue(property.value)));
+		add_insert_prop(property);
+	}
+	for (const auto &property : merge.on_create_properties) {
+		add_insert_prop(property);
 	}
 	statement->node->actions[MergeActionCondition::WHEN_NOT_MATCHED_BY_TARGET].push_back(std::move(insert));
 	return std::move(statement);
@@ -2728,21 +2766,51 @@ vector<unique_ptr<SQLStatement>> GqlLowerPartitionedMerge(const GqlTableGraphBin
 	vector<string> conditions;
 	vector<string> insert_cols {GqlQuoteIdentifier(part.key_column)};
 	vector<string> insert_vals {"src.__gql_new_id"};
-	for (const auto &prop : merge.vertex.properties) {
+	unordered_map<string, idx_t> insert_col_pos;
+	auto add_insert_prop = [&](const GqlPropertyAssignment &prop, bool add_match_cond) {
 		auto *col = PartitionColumn(part, prop.name.value);
 		if (!col) {
 			throw BinderException("Property '%s' is not mapped for vertex partition %s.%s", prop.name.value,
 			                      part.schema_name, part.table_name);
 		}
 		auto lit = MergeLiteralValue(prop.value).ToSQLString();
-		conditions.push_back("tgt." + GqlQuoteIdentifier(*col) + " IS NOT DISTINCT FROM " + lit);
-		insert_cols.push_back(GqlQuoteIdentifier(*col));
-		insert_vals.push_back(lit);
+		if (add_match_cond) {
+			conditions.push_back("tgt." + GqlQuoteIdentifier(*col) + " IS NOT DISTINCT FROM " + lit);
+		}
+		auto lower = StringUtil::Lower(*col);
+		auto it = insert_col_pos.find(lower);
+		if (it != insert_col_pos.end()) {
+			insert_vals[it->second] = lit;
+		} else {
+			insert_col_pos[lower] = insert_vals.size();
+			insert_cols.push_back(GqlQuoteIdentifier(*col));
+			insert_vals.push_back(lit);
+		}
+	};
+	for (const auto &prop : merge.vertex.properties) {
+		add_insert_prop(prop, true);
+	}
+	for (const auto &prop : merge.on_create_properties) {
+		add_insert_prop(prop, false);
+	}
+	vector<string> match_updates;
+	for (const auto &prop : merge.on_match_properties) {
+		auto *col = PartitionColumn(part, prop.name.value);
+		if (!col) {
+			throw BinderException("Property '%s' is not mapped for vertex partition %s.%s", prop.name.value,
+			                      part.schema_name, part.table_name);
+		}
+		match_updates.push_back(GqlQuoteIdentifier(*col) + " = " + MergeLiteralValue(prop.value).ToSQLString());
 	}
 	auto on_clause = conditions.empty() ? string("true") : StringUtil::Join(conditions, " AND ");
-	writer.Add("MERGE INTO " + PartitionTable(part) + " AS tgt USING (SELECT " + PartitionNextIdExpr(part, v_fallback) +
-	           " AS __gql_new_id) AS src ON " + on_clause + " WHEN NOT MATCHED THEN INSERT (" +
-	           StringUtil::Join(insert_cols, ", ") + ") VALUES (" + StringUtil::Join(insert_vals, ", ") + ")");
+	string sql = "MERGE INTO " + PartitionTable(part) + " AS tgt USING (SELECT " + PartitionNextIdExpr(part, v_fallback) +
+	             " AS __gql_new_id) AS src ON " + on_clause;
+	if (!match_updates.empty()) {
+		sql += " WHEN MATCHED THEN UPDATE SET " + StringUtil::Join(match_updates, ", ");
+	}
+	sql += " WHEN NOT MATCHED THEN INSERT (" + StringUtil::Join(insert_cols, ", ") + ") VALUES (" +
+	       StringUtil::Join(insert_vals, ", ") + ")";
+	writer.Add(std::move(sql));
 	return writer.Finish();
 }
 
