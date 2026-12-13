@@ -30,6 +30,7 @@
 #include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
@@ -1272,14 +1273,15 @@ static const string GQL_LABEL_ACCESS = "\x1egql_label";
 
 static void CollectProperties(const GqlExpressionProgram &program, RelationalPropertyMap &aliases) {
 	for (idx_t node = 0; node < program.node_types.size(); node++) {
-		if (static_cast<GqlExpressionType>(program.node_types[node]) != GqlExpressionType::PROPERTY_REFERENCE &&
-		    static_cast<GqlExpressionType>(program.node_types[node]) != GqlExpressionType::LABELED) {
+		const auto type = static_cast<GqlExpressionType>(program.node_types[node]);
+		const bool is_label_fn = type == GqlExpressionType::FUNCTION &&
+		                         (program.values[node] == "__gql_labels" || program.values[node] == "__gql_type");
+		if (type != GqlExpressionType::PROPERTY_REFERENCE && type != GqlExpressionType::LABELED && !is_label_fn) {
 			continue;
 		}
 		auto key = PropertyKey(program.binding_indices[node],
-		                       static_cast<GqlExpressionType>(program.node_types[node]) == GqlExpressionType::LABELED
-		                           ? GQL_LABEL_ACCESS
-		                           : program.properties[node]);
+		                       (type == GqlExpressionType::LABELED || is_label_fn) ? GQL_LABEL_ACCESS
+		                                                                           : program.properties[node]);
 		if (aliases.find(key) == aliases.end()) {
 			auto alias = "gql_op_" + to_string(aliases.size());
 			aliases.emplace(std::move(key), RelationalPropertyAccess {std::move(alias), "value", false, {}});
@@ -1430,6 +1432,83 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 		return LowerExpression(program, cursor, property_aliases, identities);
 	case GqlExpressionType::FUNCTION: {
 		auto name = program.values[node];
+		if (name == "__gql_lambda_var") {
+			if (program.child_counts[node] != 1 || cursor >= program.node_types.size()) {
+				throw InternalException("Invalid GQL lambda variable reference");
+			}
+			auto var_name = program.values[cursor++];
+			return make_uniq<ColumnRefExpression>(Identifier(var_name));
+		}
+		if (name == "__gql_list_filter" || name == "__gql_list_transform") {
+			if (program.child_counts[node] != 3) {
+				throw InternalException("Invalid GQL list lambda call");
+			}
+			auto list_expr = LowerExpression(program, cursor, property_aliases, identities);
+			if (cursor >= program.node_types.size()) {
+				throw InternalException("Truncated GQL list lambda variable");
+			}
+			auto var_name = program.values[cursor++];
+			auto body_expr = LowerExpression(program, cursor, property_aliases, identities);
+			auto lambda = make_uniq<LambdaExpression>(vector<string> {var_name}, std::move(body_expr));
+			vector<unique_ptr<ParsedExpression>> args;
+			args.push_back(std::move(list_expr));
+			args.push_back(std::move(lambda));
+			return Function(name == "__gql_list_filter" ? "list_filter" : "list_transform", std::move(args));
+		}
+		if (name == "__gql_labels" || name == "__gql_type") {
+			auto elem_id = LowerExpression(program, cursor, property_aliases, identities);
+			const auto binding_index = program.binding_indices[node];
+			auto entry = property_aliases.find(PropertyKey(binding_index, GQL_LABEL_ACCESS));
+			const bool is_labels = name == "__gql_labels";
+			auto wrap_nullable = [&](unique_ptr<ParsedExpression> val) -> unique_ptr<ParsedExpression> {
+				if (binding_index < identities.size() && identities[binding_index].nullable) {
+					auto c = make_uniq<CaseExpression>();
+					CaseCheck chk;
+					chk.when_expr = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, std::move(elem_id));
+					chk.then_expr = Constant(Value());
+					c->CaseChecksMutable().push_back(std::move(chk));
+					c->ElseMutable() = std::move(val);
+					return std::move(c);
+				}
+				return val;
+			};
+			if (entry == property_aliases.end()) {
+				return wrap_nullable(is_labels ? Constant(Value::LIST(LogicalType::VARCHAR, {})) : Constant(Value()));
+			}
+			if (!entry->second.static_labels.empty()) {
+				if (is_labels) {
+					vector<Value> vals;
+					vals.reserve(entry->second.static_labels.size());
+					for (const auto &lbl : entry->second.static_labels) {
+						vals.emplace_back(lbl);
+					}
+					return wrap_nullable(Constant(Value::LIST(LogicalType::VARCHAR, std::move(vals))));
+				}
+				return wrap_nullable(Constant(Value(entry->second.static_labels[0])));
+			}
+			if (entry->second.column_name.empty()) {
+				return wrap_nullable(is_labels ? Constant(Value::LIST(LogicalType::VARCHAR, {})) : Constant(Value()));
+			}
+			auto col = Column(entry->second.table_alias, entry->second.column_name);
+			if (!is_labels || entry->second.is_list) {
+				return col;
+			}
+			// Scalar semicolon-delimited label column -> split into list, empty string -> [].
+			vector<unique_ptr<ParsedExpression>> split_args;
+			split_args.push_back(col->Copy());
+			split_args.push_back(Constant(Value(";")));
+			auto c = make_uniq<CaseExpression>();
+			CaseCheck null_chk;
+			null_chk.when_expr = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, col->Copy());
+			null_chk.then_expr = Constant(Value());
+			c->CaseChecksMutable().push_back(std::move(null_chk));
+			CaseCheck empty_chk;
+			empty_chk.when_expr = Equal(std::move(col), Constant(Value("")));
+			empty_chk.then_expr = Constant(Value::LIST(LogicalType::VARCHAR, {}));
+			c->CaseChecksMutable().push_back(std::move(empty_chk));
+			c->ElseMutable() = Function("string_split", std::move(split_args));
+			return std::move(c);
+		}
 		if (name == "__gql_path_values") {
 			if (program.child_counts[node] != 2 || static_cast<GqlExpressionType>(program.node_types[cursor]) != GqlExpressionType::FUNCTION ||
 			    program.values[cursor] != "__gql_path") {
@@ -3222,7 +3301,9 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				if (node > 0) {
 					auto previous = static_cast<GqlExpressionType>(program.node_types[node - 1]);
 					if (previous == GqlExpressionType::PROPERTY_REFERENCE ||
-					    previous == GqlExpressionType::ELEMENT_ID || previous == GqlExpressionType::LABELED) {
+					    previous == GqlExpressionType::ELEMENT_ID || previous == GqlExpressionType::LABELED ||
+					    (previous == GqlExpressionType::FUNCTION &&
+					     (program.values[node - 1] == "__gql_labels" || program.values[node - 1] == "__gql_type"))) {
 						continue;
 					}
 				}
@@ -4774,12 +4855,15 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		for (const auto &program : match.projections) {
 			for (idx_t node = 0; node < program.node_types.size(); node++) {
 				const auto type = static_cast<GqlExpressionType>(program.node_types[node]);
-				if (type != GqlExpressionType::PROPERTY_REFERENCE && type != GqlExpressionType::LABELED) {
+				const bool is_label_fn = type == GqlExpressionType::FUNCTION &&
+				                         (program.values[node] == "__gql_labels" || program.values[node] == "__gql_type");
+				if (type != GqlExpressionType::PROPERTY_REFERENCE && type != GqlExpressionType::LABELED && !is_label_fn) {
 					continue;
 				}
 				const auto binding = NumericCast<idx_t>(program.binding_indices[node]);
 				auto &access = property_aliases[PropertyKey(
-				    binding, type == GqlExpressionType::LABELED ? GQL_LABEL_ACCESS : program.properties[node])];
+				    binding, (type == GqlExpressionType::LABELED || is_label_fn) ? GQL_LABEL_ACCESS
+				                                                                  : program.properties[node])];
 				if (access.table_alias == union_alias || access.column_name.empty()) {
 					continue;
 				}

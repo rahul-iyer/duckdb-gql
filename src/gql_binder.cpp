@@ -418,6 +418,22 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 	case GqlExpressionType::RECORD_CONSTRUCTOR:
 		throw BinderException("GQL record constructors are currently supported only as DELETE targets");
 	case GqlExpressionType::VARIABLE_REFERENCE: {
+		for (idx_t idx = lambda_variables.size(); idx-- > 0;) {
+			if (lambda_variables[idx] == expression.variable.value) {
+				auto ref = make_shared_ptr<GqlBoundExpression>();
+				ref->expression_type = GqlExpressionType::FUNCTION;
+				ref->function_name = "__gql_lambda_var";
+				ref->source = expression.source;
+				auto var_lit = make_shared_ptr<GqlBoundExpression>();
+				var_lit->expression_type = GqlExpressionType::LITERAL;
+				var_lit->literal = {GqlLiteralType::STRING, expression.variable.value};
+				var_lit->result_type = {GqlTypeId::STRING, false};
+				var_lit->source = expression.source;
+				ref->arguments.push_back(std::move(var_lit));
+				ref->result_type = {GqlTypeId::PROPERTY_VALUE, true};
+				return ref;
+			}
+		}
 		// A pattern that rebinds an incoming element shadows it with the joined graph element.
 		auto for_variable = for_variables.find(expression.variable.value);
 		if (for_variable != for_variables.end() &&
@@ -500,6 +516,37 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 	case GqlExpressionType::FUNCTION: {
 		if (auto predicate = BindElementPredicate(expression)) {
 			return predicate;
+		}
+		auto raw_name = StringUtil::Lower(expression.function_name);
+		if (raw_name == "__gql_list_filter" || raw_name == "__gql_list_transform") {
+			if (expression.arguments.size() != 3 ||
+			    expression.arguments[1]->type != GqlExpressionType::LITERAL ||
+			    expression.arguments[1]->literal.type != GqlLiteralType::STRING) {
+				throw InternalException("Invalid GQL list lambda expression");
+			}
+			auto bound_list = BindExpression(*expression.arguments[0]);
+			const auto list_type = bound_list->result_type.id;
+			if (list_type != GqlTypeId::LIST && list_type != GqlTypeId::PROPERTY_VALUE &&
+			    list_type != GqlTypeId::NULL_VALUE) {
+				throw BinderException("GQL list comprehension or quantifier requires a list");
+			}
+			auto bound_var = BindExpression(*expression.arguments[1]);
+			const auto &var_name = expression.arguments[1]->literal.value;
+			struct LambdaScope {
+				vector<string> &vars;
+				~LambdaScope() {
+					vars.pop_back();
+				}
+			};
+			lambda_variables.push_back(var_name);
+			LambdaScope guard {lambda_variables};
+			auto bound_body = BindExpression(*expression.arguments[2]);
+			result->function_name = raw_name;
+			result->arguments.push_back(std::move(bound_list));
+			result->arguments.push_back(std::move(bound_var));
+			result->arguments.push_back(std::move(bound_body));
+			result->result_type = {GqlTypeId::LIST, result->arguments[0]->result_type.nullable};
+			return result;
 		}
 		for (const auto &argument : expression.arguments) {
 			auto bound = BindExpression(*argument);
@@ -702,6 +749,94 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			}
 			result->result_type = {GqlTypeId::BOOLEAN,
 			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			return result;
+		}
+		if (name == "labels") {
+			if (result->arguments.size() != 1 || result->arguments[0]->result_type.id != GqlTypeId::NODE) {
+				throw BinderException("GQL function 'labels' requires one node argument");
+			}
+			auto &arg = result->arguments[0];
+			if (arg->binding_source == GqlBinding::Source::FOR) {
+				auto label_str = ExternalElementField(arg, "__gql_labels", {GqlTypeId::STRING, true});
+				auto empty_str = make_shared_ptr<GqlBoundExpression>();
+				empty_str->expression_type = GqlExpressionType::LITERAL;
+				empty_str->literal = {GqlLiteralType::STRING, ""};
+				empty_str->result_type = {GqlTypeId::STRING, false};
+				auto is_empty = make_shared_ptr<GqlBoundExpression>();
+				is_empty->expression_type = GqlExpressionType::BINARY;
+				is_empty->binary_operator = GqlBinaryOperator::EQUAL;
+				is_empty->left = label_str;
+				is_empty->right = empty_str;
+				is_empty->result_type = {GqlTypeId::BOOLEAN, true};
+				auto empty_list = make_shared_ptr<GqlBoundExpression>();
+				empty_list->expression_type = GqlExpressionType::FUNCTION;
+				empty_list->function_name = "list_value";
+				empty_list->result_type = {GqlTypeId::LIST, false};
+				auto sep = make_shared_ptr<GqlBoundExpression>();
+				sep->expression_type = GqlExpressionType::LITERAL;
+				sep->literal = {GqlLiteralType::STRING, ";"};
+				sep->result_type = {GqlTypeId::STRING, false};
+				auto split = make_shared_ptr<GqlBoundExpression>();
+				split->expression_type = GqlExpressionType::FUNCTION;
+				split->function_name = "string_split";
+				split->arguments = {label_str, sep};
+				split->result_type = {GqlTypeId::LIST, true};
+				auto is_null = make_shared_ptr<GqlBoundExpression>();
+				is_null->expression_type = GqlExpressionType::IS_NULL;
+				is_null->left = label_str;
+				is_null->result_type = {GqlTypeId::BOOLEAN, false};
+				auto null_val = make_shared_ptr<GqlBoundExpression>();
+				null_val->expression_type = GqlExpressionType::LITERAL;
+				null_val->literal = {GqlLiteralType::NULL_VALUE, ""};
+				null_val->result_type = {GqlTypeId::NULL_VALUE, true};
+				auto case_expr = make_shared_ptr<GqlBoundExpression>();
+				case_expr->expression_type = GqlExpressionType::FUNCTION;
+				case_expr->function_name = "__gql_case";
+				case_expr->arguments = {is_null, null_val, is_empty, empty_list, split};
+				case_expr->result_type = {GqlTypeId::LIST, true};
+				return case_expr;
+			}
+			result->function_name = "__gql_labels";
+			result->binding_index = arg->binding_index;
+			result->result_type = {GqlTypeId::LIST, arg->result_type.nullable};
+			return result;
+		}
+		if (name == "type") {
+			if (result->arguments.size() != 1 || result->arguments[0]->result_type.id != GqlTypeId::EDGE) {
+				throw BinderException("GQL function 'type' requires one edge argument");
+			}
+			auto &arg = result->arguments[0];
+			if (arg->binding_source == GqlBinding::Source::FOR) {
+				return ExternalElementField(arg, "__gql_type", {GqlTypeId::STRING, true});
+			}
+			result->function_name = "__gql_type";
+			result->binding_index = arg->binding_index;
+			result->result_type = {GqlTypeId::STRING, arg->result_type.nullable};
+			return result;
+		}
+		if (name == "list_slice") {
+			if (result->arguments.size() != 3) {
+				throw BinderException("GQL function 'list_slice' requires three arguments");
+			}
+			const auto list_type = result->arguments[0]->result_type.id;
+			if (list_type != GqlTypeId::LIST && list_type != GqlTypeId::PROPERTY_VALUE &&
+			    list_type != GqlTypeId::NULL_VALUE) {
+				throw BinderException("GQL list slice requires a list");
+			}
+			for (idx_t idx = 1; idx <= 2; idx++) {
+				if (result->arguments[idx]->result_type.id != GqlTypeId::NULL_VALUE &&
+				    !IsNumeric(result->arguments[idx]->result_type.id)) {
+					throw BinderException("GQL list slice bounds must be numeric");
+				}
+			}
+			result->result_type = {GqlTypeId::LIST, result->arguments[0]->result_type.nullable};
+			return result;
+		}
+		if (name == "list_bool_and" || name == "list_bool_or") {
+			if (result->arguments.size() != 1) {
+				throw BinderException("GQL function '%s' requires one list argument", expression.function_name);
+			}
+			result->result_type = {GqlTypeId::BOOLEAN, true};
 			return result;
 		}
 		if (name == "list_extract") {
@@ -1881,6 +2016,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	path_bindings.clear();
 	let_bindings.clear();
 	for_variables.clear();
+	lambda_variables.clear();
 	external_joins.clear();
 	vector<shared_ptr<GqlBoundExpression>> for_lists;
 	vector<shared_ptr<GqlBoundExpression>> for_filters;

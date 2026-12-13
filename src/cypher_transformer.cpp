@@ -1710,28 +1710,57 @@ private:
 				expr->source = SourceRange(*prop);
 				acc = std::move(expr);
 			} else if (auto *list_op = dynamic_cast<CypherParser::OC_ListOperatorExpressionContext *>(child)) {
+				auto op_source = SourceRange(*list_op);
 				bool is_slice = false;
+				CypherParser::OC_ExpressionContext *start_ctx = nullptr;
+				CypherParser::OC_ExpressionContext *end_ctx = nullptr;
 				for (auto *lchild : list_op->children) {
 					if (auto *term = dynamic_cast<antlr4::tree::TerminalNode *>(lchild)) {
 						if (term->getText() == "..") {
 							is_slice = true;
-							break;
+						}
+					} else if (auto *expr_child = dynamic_cast<CypherParser::OC_ExpressionContext *>(lchild)) {
+						if (!is_slice) {
+							start_ctx = expr_child;
+						} else {
+							end_ctx = expr_child;
 						}
 					}
 				}
 				if (is_slice) {
-					throw NotImplementedException("Cypher list slice [a..b] syntax");
+					auto zero = MakeLiteralExpr(GqlLiteralType::INTEGER, "0", op_source);
+					auto one = MakeLiteralExpr(GqlLiteralType::INTEGER, "1", op_source);
+					shared_ptr<GqlExpression> begin_expr;
+					if (start_ctx) {
+						auto raw_s = TransformExpression(*start_ctx);
+						auto is_neg = MakeBinaryExpr(GqlBinaryOperator::LESS_THAN, raw_s, zero, op_source);
+						auto plus_one = MakeBinaryExpr(GqlBinaryOperator::ADD, raw_s, one, op_source);
+						begin_expr = MakeFuncExpr("__gql_case", {std::move(is_neg), raw_s, std::move(plus_one)}, op_source);
+					} else {
+						begin_expr = one;
+					}
+					shared_ptr<GqlExpression> end_expr;
+					if (end_ctx) {
+						auto raw_e = TransformExpression(*end_ctx);
+						auto is_neg = MakeBinaryExpr(GqlBinaryOperator::LESS_THAN, raw_e, zero, op_source);
+						auto len_e = MakeFuncExpr("len", {acc}, op_source);
+						auto from_end = MakeBinaryExpr(GqlBinaryOperator::ADD, std::move(len_e), raw_e, op_source);
+						end_expr = MakeFuncExpr("__gql_case", {std::move(is_neg), std::move(from_end), raw_e}, op_source);
+					} else {
+						end_expr = MakeFuncExpr("len", {acc}, op_source);
+					}
+					acc = MakeFuncExpr("list_slice", {std::move(acc), std::move(begin_expr), std::move(end_expr)}, op_source);
+				} else {
+					auto raw_idx = TransformExpression(*list_op->oC_Expression(0));
+					// Cypher list subscript is 0-based (with negative indices from the end);
+					// DuckDB list_extract is 1-based (with negative indices from the end).
+					auto zero = MakeLiteralExpr(GqlLiteralType::INTEGER, "0", op_source);
+					auto one = MakeLiteralExpr(GqlLiteralType::INTEGER, "1", op_source);
+					auto is_neg = MakeBinaryExpr(GqlBinaryOperator::LESS_THAN, raw_idx, zero, op_source);
+					auto plus_one = MakeBinaryExpr(GqlBinaryOperator::ADD, raw_idx, one, op_source);
+					auto adjusted = MakeFuncExpr("__gql_case", {std::move(is_neg), raw_idx, std::move(plus_one)}, op_source);
+					acc = MakeFuncExpr("list_extract", {std::move(acc), std::move(adjusted)}, op_source);
 				}
-				auto op_source = SourceRange(*list_op);
-				auto raw_idx = TransformExpression(*list_op->oC_Expression(0));
-				// Cypher list subscript is 0-based (with negative indices from the end);
-				// DuckDB list_extract is 1-based (with negative indices from the end).
-				auto zero = MakeLiteralExpr(GqlLiteralType::INTEGER, "0", op_source);
-				auto one = MakeLiteralExpr(GqlLiteralType::INTEGER, "1", op_source);
-				auto is_neg = MakeBinaryExpr(GqlBinaryOperator::LESS_THAN, raw_idx, zero, op_source);
-				auto plus_one = MakeBinaryExpr(GqlBinaryOperator::ADD, raw_idx, one, op_source);
-				auto adjusted = MakeFuncExpr("__gql_case", {std::move(is_neg), raw_idx, std::move(plus_one)}, op_source);
-				acc = MakeFuncExpr("list_extract", {std::move(acc), std::move(adjusted)}, op_source);
 			} else if (auto *labels = dynamic_cast<CypherParser::OC_NodeLabelsContext *>(child)) {
 				shared_ptr<GqlExpression> label_pred;
 				for (auto *label : labels->oC_NodeLabel()) {
@@ -1769,8 +1798,8 @@ private:
 		if (ctx.oC_PatternComprehension()) {
 			throw NotImplementedException("Cypher pattern comprehensions [(a)-[:R]->(b) | expr]");
 		}
-		if (ctx.oC_Quantifier()) {
-			throw NotImplementedException("Cypher list quantifiers ALL/ANY/NONE/SINGLE");
+		if (auto *q = ctx.oC_Quantifier()) {
+			return TransformQuantifier(*q);
 		}
 		if (auto *pat_pred = ctx.oC_PatternPredicate()) {
 			return TransformPatternPredicate(*pat_pred);
@@ -1879,15 +1908,18 @@ private:
 	}
 
 	shared_ptr<GqlExpression> TransformListComprehension(CypherParser::OC_ListComprehensionContext &ctx) {
-		// Support `[n IN nodes(p) | n.prop]` -> `__gql_path_values(p, 'prop')`
+		auto src = SourceRange(ctx);
 		auto *filter = ctx.oC_FilterExpression();
-		if (filter && !filter->oC_Where() && ctx.oC_Expression()) {
-			auto *id_in_coll = filter->oC_IdInColl();
-			auto loop_var = TransformIdentifier(*id_in_coll->oC_Variable());
-			// Check if collection is `nodes(pathVar)`
-			auto *coll_expr = id_in_coll->oC_Expression();
-			auto *fn = TryExtractFunctionInvocation(*coll_expr);
-			if (fn) {
+		if (!filter || !filter->oC_IdInColl()) {
+			throw InternalException("Invalid Cypher list comprehension");
+		}
+		auto *id_in_coll = filter->oC_IdInColl();
+		auto loop_var = TransformIdentifier(*id_in_coll->oC_Variable());
+		auto *coll_expr = id_in_coll->oC_Expression();
+
+		// Fast path: `[n IN nodes(p) | n.prop]` -> `__gql_path_values(p, 'prop')`
+		if (!filter->oC_Where() && ctx.oC_Expression()) {
+			if (auto *fn = TryExtractFunctionInvocation(*coll_expr)) {
 				auto fn_name = LowerFunctionName(*fn->oC_FunctionName());
 				if (fn_name == "nodes" && fn->oC_Expression().size() == 1 && !fn->DISTINCT()) {
 					auto path_expr = TransformExpression(*fn->oC_Expression(0));
@@ -1898,13 +1930,66 @@ private:
 					    map_expr->left->variable.value == loop_var.value) {
 						auto prop_lit =
 						    MakeLiteralExpr(GqlLiteralType::STRING, map_expr->property.value, map_expr->property.source);
-						return MakeFuncExpr("__gql_path_values", {std::move(path_expr), std::move(prop_lit)},
-						                    SourceRange(ctx));
+						return MakeFuncExpr("__gql_path_values", {std::move(path_expr), std::move(prop_lit)}, src);
 					}
 				}
 			}
 		}
-		throw NotImplementedException("Cypher list comprehensions other than [n IN nodes(p) | n.property]");
+
+		auto list_expr = TransformExpression(*coll_expr);
+		auto var_lit = MakeLiteralExpr(GqlLiteralType::STRING, loop_var.value, loop_var.source);
+		if (auto *where = filter->oC_Where()) {
+			auto pred = TransformExpression(*where->oC_Expression());
+			list_expr = MakeFuncExpr("__gql_list_filter", {std::move(list_expr), var_lit, std::move(pred)}, src);
+		}
+		if (auto *map_ctx = ctx.oC_Expression()) {
+			auto map_expr = TransformExpression(*map_ctx);
+			list_expr = MakeFuncExpr("__gql_list_transform", {std::move(list_expr), var_lit, std::move(map_expr)}, src);
+		}
+		return list_expr;
+	}
+
+	shared_ptr<GqlExpression> TransformQuantifier(CypherParser::OC_QuantifierContext &ctx) {
+		auto src = SourceRange(ctx);
+		auto *filter = ctx.oC_FilterExpression();
+		if (!filter || !filter->oC_IdInColl()) {
+			throw InternalException("Invalid Cypher quantifier");
+		}
+		auto *id_in_coll = filter->oC_IdInColl();
+		auto loop_var = TransformIdentifier(*id_in_coll->oC_Variable());
+		auto list_expr = TransformExpression(*id_in_coll->oC_Expression());
+		auto var_lit = MakeLiteralExpr(GqlLiteralType::STRING, loop_var.value, loop_var.source);
+		auto pred = filter->oC_Where() ? TransformExpression(*filter->oC_Where()->oC_Expression())
+		                               : MakeLiteralExpr(GqlLiteralType::BOOLEAN, "true", src);
+
+		auto is_null = make_shared_ptr<GqlExpression>();
+		is_null->type = GqlExpressionType::IS_NULL;
+		is_null->left = list_expr;
+		is_null->source = src;
+		auto null_lit = MakeLiteralExpr(GqlLiteralType::NULL_VALUE, "", src);
+
+		shared_ptr<GqlExpression> result_expr;
+		if (ctx.ALL()) {
+			auto mapped = MakeFuncExpr("__gql_list_transform", {list_expr, var_lit, std::move(pred)}, src);
+			auto agg = MakeFuncExpr("list_bool_and", {std::move(mapped)}, src);
+			result_expr = MakeFuncExpr("coalesce", {std::move(agg), MakeLiteralExpr(GqlLiteralType::BOOLEAN, "true", src)}, src);
+		} else if (ctx.ANY()) {
+			auto mapped = MakeFuncExpr("__gql_list_transform", {list_expr, var_lit, std::move(pred)}, src);
+			auto agg = MakeFuncExpr("list_bool_or", {std::move(mapped)}, src);
+			result_expr = MakeFuncExpr("coalesce", {std::move(agg), MakeLiteralExpr(GqlLiteralType::BOOLEAN, "false", src)}, src);
+		} else if (ctx.NONE()) {
+			auto mapped = MakeFuncExpr("__gql_list_transform", {list_expr, var_lit, std::move(pred)}, src);
+			auto agg = MakeFuncExpr("list_bool_or", {std::move(mapped)}, src);
+			auto any_val = MakeFuncExpr("coalesce", {std::move(agg), MakeLiteralExpr(GqlLiteralType::BOOLEAN, "false", src)}, src);
+			result_expr = MakeUnaryExpr(GqlUnaryOperator::NOT, std::move(any_val), src);
+		} else {
+			// SINGLE
+			auto filtered = MakeFuncExpr("__gql_list_filter", {list_expr, var_lit, std::move(pred)}, src);
+			auto count = MakeFuncExpr("len", {std::move(filtered)}, src);
+			result_expr = MakeBinaryExpr(GqlBinaryOperator::EQUAL, std::move(count),
+			                             MakeLiteralExpr(GqlLiteralType::INTEGER, "1", src), src);
+		}
+		return MakeFuncExpr("__gql_case", {std::move(is_null), std::move(null_lit), std::move(result_expr)}, src);
 	}
 
 	CypherParser::OC_FunctionInvocationContext *TryExtractFunctionInvocation(CypherParser::OC_ExpressionContext &ctx) {
