@@ -15,7 +15,10 @@
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/common_table_expression_info.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include <atomic>
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
@@ -333,6 +336,22 @@ ParserExtensionPlanResult GqlLower(const GqlLogicalPlan &plan) {
 	result.parameters.emplace_back(project.has_offset);
 	result.parameters.emplace_back(Value::UBIGINT(project.offset));
 	result.parameters.emplace_back(Value::LIST(LogicalType::UTINYINT, std::move(shortest)));
+	vector<Value> ext_seed_bindings;
+	vector<Value> ext_seed_ctes;
+	vector<Value> ext_seed_columns;
+	vector<Value> ext_seed_props;
+	for (const auto &seed : plan.external_seeds) {
+		if (!seed.cte_name.empty() && !seed.cte_column.empty()) {
+			ext_seed_bindings.emplace_back(Value::UBIGINT(seed.binding_index));
+			ext_seed_ctes.emplace_back(seed.cte_name);
+			ext_seed_columns.emplace_back(seed.cte_column);
+			ext_seed_props.emplace_back(seed.property_name);
+		}
+	}
+	result.parameters.emplace_back(Value::LIST(LogicalType::UBIGINT, std::move(ext_seed_bindings)));
+	result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(ext_seed_ctes)));
+	result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(ext_seed_columns)));
+	result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(ext_seed_props)));
 	return result;
 }
 
@@ -605,9 +624,32 @@ static unique_ptr<SQLStatement> LowerForSelect(const GqlForLowering &lowering, u
 	string alias = "__gql_for_rows_0";
 	if (lowering.previous) {
 		auto previous = unique_ptr_cast<SQLStatement, SelectStatement>(lowering.previous->Copy());
-		auto previous_rows = make_uniq<SubqueryRef>(std::move(previous), Identifier("__gql_next_input"));
-		for (const auto &name : lowering.next_input_names) {
-			previous_rows->column_name_alias.emplace_back(name);
+		unique_ptr<TableRef> previous_rows;
+		unique_ptr<CommonTableExpressionInfo> next_cte;
+		if (!lowering.next_cte_name.empty()) {
+			// Materialize the incoming NEXT/WITH rows once into a CTE so inner MATCH / OPTIONAL MATCH
+			// stages can semijoin/seed directly from it without scanning the full graph.
+			auto prev_sub = make_uniq<SubqueryRef>(std::move(previous), Identifier("__gql_next_src"));
+			for (const auto &name : lowering.next_input_names) {
+				prev_sub->column_name_alias.emplace_back(name);
+			}
+			auto cte_select = make_uniq<SelectNode>();
+			cte_select->select_list.push_back(make_uniq<StarExpression>());
+			cte_select->from_table = std::move(prev_sub);
+			next_cte = make_uniq<CommonTableExpressionInfo>();
+			next_cte->query_node = std::move(cte_select);
+			next_cte->materialized = CTEMaterialize::CTE_MATERIALIZE_ALWAYS;
+
+			auto cte_ref = make_uniq<BaseTableRef>();
+			cte_ref->SetQualifiedName(QualifiedName(Identifier(lowering.next_cte_name)));
+			cte_ref->alias = Identifier("__gql_next_input");
+			previous_rows = std::move(cte_ref);
+		} else {
+			auto sub = make_uniq<SubqueryRef>(std::move(previous), Identifier("__gql_next_input"));
+			for (const auto &name : lowering.next_input_names) {
+				sub->column_name_alias.emplace_back(name);
+			}
+			previous_rows = std::move(sub);
 		}
 		unique_ptr<JoinRef> join;
 		if (lowering.optional_next_match) {
@@ -632,6 +674,9 @@ static unique_ptr<SQLStatement> LowerForSelect(const GqlForLowering &lowering, u
 			join->right = std::move(previous_rows);
 		}
 		auto joined = make_uniq<SelectNode>();
+		if (next_cte) {
+			joined->cte_map.map[Identifier(lowering.next_cte_name)] = std::move(next_cte);
+		}
 		joined->select_list.push_back(make_uniq<StarExpression>());
 		joined->from_table = std::move(join);
 		rows = make_uniq<SelectStatement>();
@@ -731,6 +776,28 @@ unique_ptr<SQLStatement> GqlLowerSelect(vector<GqlLogicalPlan> plans) {
 			auto statement = make_uniq<SelectStatement>();
 			statement->node = std::move(row);
 			return LowerForSelect(*lowering, std::move(statement));
+		}
+		if (lowering->previous && !lowering->matchless) {
+			bool any_external_seeds = false;
+			for (const auto &plan : plans) {
+				if (!plan.external_seeds.empty()) {
+					any_external_seeds = true;
+					break;
+				}
+			}
+			if (any_external_seeds) {
+				static atomic<uint64_t> next_cte_counter(0);
+				string cte_name = "__gql_next_cte_" + to_string(next_cte_counter.fetch_add(1, std::memory_order_relaxed));
+				lowering->next_cte_name = cte_name;
+				for (auto &plan : plans) {
+					for (auto &seed : plan.external_seeds) {
+						if (seed.next_column_index < lowering->next_input_names.size()) {
+							seed.cte_name = cte_name;
+							seed.cte_column = lowering->next_input_names[seed.next_column_index];
+						}
+					}
+				}
+			}
 		}
 		return LowerForSelect(*lowering, GqlLowerSelect(std::move(plans)));
 	}

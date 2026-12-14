@@ -63,6 +63,8 @@ struct GqlAccessPathInput {
 	vector<vector<string>> vertex_fetch_columns;
 	//! Whether a vertex's row is read beyond its identity; otherwise its edge suffices.
 	vector<bool> vertex_row_read;
+	//! Whether a vertex binding is seeded by a materialized incoming NEXT/WITH CTE.
+	vector<bool> external_seed_bindings;
 };
 
 enum class GqlBindingAccessPathType : uint8_t {

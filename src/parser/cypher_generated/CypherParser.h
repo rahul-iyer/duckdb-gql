@@ -1567,6 +1567,8 @@ public:
     OC_RegularQueryContext *oC_RegularQuery();
     std::vector<antlr4::tree::TerminalNode *> SP();
     antlr4::tree::TerminalNode* SP(size_t i);
+    std::vector<OC_ReadingClauseContext *> oC_ReadingClause();
+    OC_ReadingClauseContext* oC_ReadingClause(size_t i);
     OC_PatternContext *oC_Pattern();
     OC_WhereContext *oC_Where();
 

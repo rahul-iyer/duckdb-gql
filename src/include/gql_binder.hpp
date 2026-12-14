@@ -76,6 +76,8 @@ private:
 	vector<pair<string, GqlType>> input_columns;
 	//! Element identity predicates for patterns that match incoming nodes or edges again.
 	vector<shared_ptr<GqlBoundExpression>> external_joins;
+	//! Incoming NEXT/WITH node bindings that can seed inner MATCH / OPTIONAL MATCH directly.
+	vector<GqlExternalSeed> external_node_seeds;
 	//! Active lambda variable names while binding list comprehension / quantifier bodies.
 	vector<string> lambda_variables;
 };

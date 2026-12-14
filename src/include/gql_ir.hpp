@@ -289,6 +289,9 @@ struct GqlForLowering {
 	//! per-match inputs in input_names.
 	shared_ptr<SQLStatement> previous;
 	vector<string> next_input_names;
+	//! When non-empty, LowerForSelect materializes `previous` into a CTE with this name
+	//! so inner MATCH / OPTIONAL MATCH stages can semijoin/seed directly from it.
+	string next_cte_name;
 	//! No MATCH: the rows start from one row, and the plan is never lowered.
 	bool matchless = false;
 	//! Single OPTIONAL MATCH after NEXT/WITH: previous LEFT JOIN inner ON optional_join_filters.
@@ -306,8 +309,18 @@ struct GqlForLowering {
 	idx_t limit = 0;
 };
 
+struct GqlExternalSeed {
+	idx_t binding_index = 0;
+	idx_t next_column_index = 0;
+	string cte_name;
+	string cte_column;
+	//! Empty means node-struct vertex_id join; non-empty means vertex property equality join.
+	string property_name;
+};
+
 struct GqlLogicalPlan {
 	vector<GqlBinding> bindings;
+	vector<GqlExternalSeed> external_seeds;
 	shared_ptr<GqlLogicalOperator> root;
 	idx_t binding_count = 0;
 	vector<GqlBoundMutation> mutations;

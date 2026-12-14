@@ -1120,6 +1120,11 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 				path.cardinality.rows = is_vertex ? vertex_count : edge_count;
 			}
 			path.cardinality.from_statistics = path.cardinality.rows != DConstants::INVALID_INDEX;
+			if (is_vertex && binding < input.external_seed_bindings.size() && input.external_seed_bindings[binding]) {
+				path.cardinality.rows =
+				    MinValue<idx_t>(path.cardinality.rows == DConstants::INVALID_INDEX ? 32 : path.cardinality.rows, 32);
+				path.cardinality.from_statistics = true;
+			}
 			if (is_vertex) {
 				for (const auto &equality : vertex_literal_equalities[binding]) {
 					string column;

@@ -440,7 +440,7 @@ oC_FunctionName
             :  oC_Namespace oC_SymbolicName ;
 
 oC_ExistentialSubquery
-                   :  EXISTS SP? '{' SP? ( oC_RegularQuery | ( oC_Pattern ( SP? oC_Where )? ) ) SP? '}' ;
+                   :  EXISTS SP? '{' SP? ( oC_RegularQuery | ( oC_ReadingClause ( SP? oC_ReadingClause )* ) | ( oC_Pattern ( SP? oC_Where )? ) ) SP? '}' ;
 
 EXISTS : ( 'E' | 'e' ) ( 'X' | 'x' ) ( 'I' | 'i' ) ( 'S' | 's' ) ( 'T' | 't' ) ( 'S' | 's' ) ;
 

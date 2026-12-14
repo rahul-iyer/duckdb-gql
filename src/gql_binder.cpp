@@ -340,6 +340,10 @@ idx_t GqlBinder::DefineBinding(GqlBinding binding) {
 		join->left = std::move(graph_id);
 		join->right = ExternalElementId(std::move(external));
 		external_joins.push_back(std::move(join));
+		if (binding.type.id == GqlTypeId::NODE && incoming->second.slot >= GQL_NEXT_INPUT_SLOT) {
+			external_node_seeds.push_back(
+			    {binding.index, incoming->second.slot - GQL_NEXT_INPUT_SLOT, "", "", ""});
+		}
 	}
 	if (!scopes[current_scope].bindings.emplace(binding.name, binding_index).second) {
 		throw BinderException("GQL binding variable '%s' is already defined", binding.name);
@@ -1131,6 +1135,13 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 				throw BinderException("GQL function 'epoch' requires one temporal argument");
 			}
 			result->result_type = {GqlTypeId::DOUBLE, result->arguments[0]->result_type.nullable};
+			return result;
+		}
+		if (name == "epoch_ms") {
+			if (result->arguments.size() != 1) {
+				throw BinderException("GQL function 'epoch_ms' requires one temporal argument");
+			}
+			result->result_type = {GqlTypeId::INTEGER, result->arguments[0]->result_type.nullable};
 			return result;
 		}
 		if (name == "make_date") {
@@ -2297,6 +2308,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	for_variables.clear();
 	lambda_variables.clear();
 	external_joins.clear();
+	external_node_seeds.clear();
 	vector<shared_ptr<GqlBoundExpression>> for_lists;
 	vector<shared_ptr<GqlBoundExpression>> for_filters;
 	vector<shared_ptr<GqlBoundExpression>> optional_join_filters;
@@ -2345,6 +2357,27 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	auto defer_input_predicate = [&](const shared_ptr<GqlBoundExpression> &predicate, bool optional) {
 		if (!ContainsForReference(*predicate)) {
 			return false;
+		}
+		// Recognize `v.prop = next_col` (or `next_col = v.prop`) on a mandatory vertex binding
+		// so the inner MATCH can semijoin/seed directly from the materialized NEXT/WITH CTE.
+		if (!optional && predicate->expression_type == GqlExpressionType::BINARY &&
+		    predicate->binary_operator == GqlBinaryOperator::EQUAL && predicate->left && predicate->right) {
+			auto try_prop_seed = [&](const GqlBoundExpression &lhs, const GqlBoundExpression &rhs) {
+				if (lhs.expression_type == GqlExpressionType::PROPERTY_REFERENCE &&
+				    lhs.binding_index < bindings.size() && bindings[lhs.binding_index].type.id == GqlTypeId::NODE &&
+				    rhs.expression_type == GqlExpressionType::VARIABLE_REFERENCE &&
+				    rhs.binding_source == GqlBinding::Source::FOR &&
+				    rhs.binding_index >= GQL_FOR_SLOT_BASE + GQL_NEXT_INPUT_SLOT) {
+					external_node_seeds.push_back(
+					    {lhs.binding_index, rhs.binding_index - (GQL_FOR_SLOT_BASE + GQL_NEXT_INPUT_SLOT), "", "",
+					     lhs.property});
+					return true;
+				}
+				return false;
+			};
+			if (!try_prop_seed(*predicate->left, *predicate->right)) {
+				try_prop_seed(*predicate->right, *predicate->left);
+			}
 		}
 		if (optional) {
 			if (single_optional_after_next) {
@@ -3366,6 +3399,7 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 	GqlLogicalPlan result;
 	result.for_lowering = std::move(for_lowering);
 	result.bindings = bindings;
+	result.external_seeds = external_node_seeds;
 	result.root = std::move(project);
 	result.binding_count = next_binding_index;
 	result.mutations = std::move(bound_mutations);

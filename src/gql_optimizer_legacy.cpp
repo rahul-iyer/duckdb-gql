@@ -302,6 +302,15 @@ GqlAccessPathPlan GqlOptimizeAccessPathsLegacy(ClientContext &context, const str
 				}
 			}
 		}
+		for (idx_t binding = 0; binding < stage_plan.bindings.size(); binding++) {
+			if (stage_plan.introduced[binding] && binding < input.external_seed_bindings.size() &&
+			    input.external_seed_bindings[binding]) {
+				auto &path = stage_plan.bindings[binding];
+				if (path.cardinality.rows == DConstants::INVALID_INDEX || path.cardinality.rows > 32) {
+					path.cardinality.rows = 32;
+				}
+			}
+		}
 
 		auto reachable = available;
 		if (can_fetch_referenced) {

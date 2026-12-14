@@ -675,7 +675,8 @@ private:
 	                                         CypherParser::OC_ProjectionBodyContext *proj_body,
 	                                         shared_ptr<GqlStatement> previous,
 	                                         const unordered_set<string> &previous_exports,
-	                                         CypherParser::OC_WhereContext *leading_where, bool is_final_stage) {
+	                                         CypherParser::OC_WhereContext *leading_where, bool is_final_stage,
+	                                         bool allow_missing_projection = false) {
 		auto match = make_shared_ptr<GqlMatchStatement>(stage_source);
 		match->previous = std::move(previous);
 
@@ -894,6 +895,9 @@ private:
 		}
 
 		if (!proj_body) {
+			if (allow_missing_projection) {
+				return SplitInlineCalls(std::move(match));
+			}
 			if (is_final_stage) {
 				throw ParserException("Cypher read query must end with RETURN");
 			}
@@ -2345,7 +2349,7 @@ private:
 
 		GqlQueryClause ret;
 		ret.type = GqlQueryClauseType::RETURN;
-		ret.source = src;
+		ret.source = body->clauses.empty() ? src : body->clauses.back().source;
 		body->clauses.push_back(std::move(ret));
 
 		pending_exists.push_back(SplitInlineCalls(std::move(body)));
@@ -2419,6 +2423,11 @@ private:
 			} else {
 				body->clauses.push_back(std::move(match_clause));
 			}
+			return BuildExistsCall(std::move(body), src);
+		}
+		if (!ctx.oC_ReadingClause().empty()) {
+			auto sub = BuildMatchStage(src, ctx.oC_ReadingClause(), {}, nullptr, nullptr, {}, nullptr, false, true);
+			auto body = shared_ptr_cast<GqlStatement, GqlMatchStatement>(std::move(sub));
 			return BuildExistsCall(std::move(body), src);
 		}
 		if (auto *reg = ctx.oC_RegularQuery()) {

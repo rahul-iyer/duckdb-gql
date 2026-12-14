@@ -270,6 +270,12 @@ struct RelationalResultModifiers {
 	idx_t offset = 0;
 };
 
+struct RelationalExternalSeed {
+	string cte_name;
+	string cte_column;
+	string property_name;
+};
+
 struct RelationalMatchInput {
 	vector<RelationalMatchStage> match_stages;
 	vector<RelationalLogicalNode> nodes;
@@ -279,6 +285,7 @@ struct RelationalMatchInput {
 	vector<string> projection_names;
 	vector<GqlExpressionProgram> predicates;
 	RelationalResultModifiers modifiers;
+	unordered_map<idx_t, RelationalExternalSeed> external_seeds;
 };
 
 struct RecursiveMatchInput {
@@ -295,6 +302,7 @@ struct RecursiveMatchInput {
 	vector<string> projection_names;
 	vector<GqlExpressionProgram> predicates;
 	RelationalResultModifiers modifiers;
+	unordered_map<idx_t, pair<string, string>> external_seeds;
 };
 
 struct RelationalPropertyAccess {
@@ -386,7 +394,7 @@ static void ValidateProgram(const GqlExpressionProgram &program, idx_t variable_
 }
 
 static RelationalMatchInput ReadMatchInput(TableFunctionBindInput &input) {
-	if (input.inputs.size() != 28) {
+	if (input.inputs.size() != 32) {
 		throw BinderException("Invalid GQL relational MATCH input");
 	}
 	auto program_version = input.inputs[0].GetValue<uint8_t>();
@@ -403,7 +411,18 @@ static RelationalMatchInput ReadMatchInput(TableFunctionBindInput &input) {
 	auto unbounded = ReadBooleanList(input.inputs[7]);
 	auto minimum_repetitions = ReadIndexList(input.inputs[8]);
 	auto maximum_repetitions = ReadIndexList(input.inputs[9]);
-	auto shortest = ReadByteList(input.inputs[input.inputs.size() - 1]);
+	auto shortest = ReadByteList(input.inputs[27]);
+	auto ext_seed_bindings = ReadIndexList(input.inputs[28]);
+	auto ext_seed_ctes = ReadStringList(input.inputs[29]);
+	auto ext_seed_cols = ReadStringList(input.inputs[30]);
+	auto ext_seed_props = ReadStringList(input.inputs[31]);
+	if (ext_seed_bindings.size() != ext_seed_ctes.size() || ext_seed_bindings.size() != ext_seed_cols.size() ||
+	    ext_seed_bindings.size() != ext_seed_props.size()) {
+		throw BinderException("Invalid GQL external seed metadata");
+	}
+	for (idx_t i = 0; i < ext_seed_bindings.size(); i++) {
+		result.external_seeds[ext_seed_bindings[i]] = {ext_seed_ctes[i], ext_seed_cols[i], ext_seed_props[i]};
+	}
 	auto match_pattern_counts = ReadIndexList(input.inputs[10]);
 	auto node_types = ReadByteList(input.inputs[11]);
 	auto child_indices = ReadIndexList(input.inputs[12]);
@@ -1711,6 +1730,14 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 			if (name == "__gql_cast_float") {
 				return Function("gql_cast_float", std::move(arguments));
 			}
+			if (name == "__gql_cast_integer" && node + 1 < program.result_types.size()) {
+				auto arg_type = static_cast<GqlTypeId>(program.result_types[node + 1]);
+				if (arg_type == GqlTypeId::DOUBLE || arg_type == GqlTypeId::INTEGER) {
+					vector<unique_ptr<ParsedExpression>> trunc_args;
+					trunc_args.push_back(std::move(arguments[0]));
+					arguments[0] = Function("trunc", std::move(trunc_args));
+				}
+			}
 			auto type = name == "__gql_cast_integer"     ? LogicalType::BIGINT
 			            : name == "__gql_cast_string"    ? LogicalType::VARCHAR
 			            : name == "__gql_cast_date"      ? LogicalType::DATE
@@ -1755,6 +1782,37 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 		return std::move(result);
 	}
 	case GqlExpressionType::IS_NULL: {
+		if (cursor < program.node_types.size() &&
+		    static_cast<GqlExpressionType>(program.node_types[cursor]) == GqlExpressionType::FUNCTION &&
+		    program.values[cursor] == "__gql_path") {
+			auto path_root = cursor;
+			auto path_cursor = path_root + 1;
+			vector<unique_ptr<ParsedExpression>> checks;
+			for (idx_t child = 0; child < program.child_counts[path_root]; child++) {
+				if (path_cursor < program.node_types.size() &&
+				    static_cast<GqlExpressionType>(program.node_types[path_cursor]) ==
+				        GqlExpressionType::VARIABLE_REFERENCE) {
+					const auto binding = NumericCast<idx_t>(program.binding_indices[path_cursor]);
+					if (binding < identities.size()) {
+						const auto &col = !identities[binding].length_column.empty() ? identities[binding].length_column
+						                                                             : identities[binding].column_name;
+						checks.push_back(make_uniq<OperatorExpression>(
+						    operation ? ExpressionType::OPERATOR_IS_NOT_NULL : ExpressionType::OPERATOR_IS_NULL,
+						    Column(identities[binding].table_alias, col)));
+					}
+				}
+				path_cursor = GqlExpressionEnd(program, path_cursor);
+			}
+			cursor = GqlExpressionEnd(program, path_root);
+			if (checks.empty()) {
+				return Constant(Value::BOOLEAN(operation != 0));
+			}
+			if (checks.size() == 1) {
+				return std::move(checks[0]);
+			}
+			return make_uniq<ConjunctionExpression>(
+			    operation ? ExpressionType::CONJUNCTION_AND : ExpressionType::CONJUNCTION_OR, std::move(checks));
+		}
 		auto input = LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::PROPERTY_VALUE);
 		return make_uniq<OperatorExpression>(
 		    operation ? ExpressionType::OPERATOR_IS_NOT_NULL : ExpressionType::OPERATOR_IS_NULL, std::move(input));
@@ -3454,6 +3512,12 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 	access_input.predicates = match.predicates;
 	access_input.vertex_fetch_columns = std::move(vertex_fetch_columns);
 	access_input.vertex_row_read = vertex_row_read;
+	access_input.external_seed_bindings.assign(match.binding_types.size(), false);
+	for (const auto &entry : match.external_seeds) {
+		if (entry.first < access_input.external_seed_bindings.size()) {
+			access_input.external_seed_bindings[entry.first] = true;
+		}
+	}
 	// Without DISTINCT, duplicates can only go unnoticed under aggregates that ignore them.
 	access_input.duplicate_insensitive = match.modifiers.distinct;
 	for (const auto &program : match.projections) {
@@ -3918,6 +3982,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					const auto &path = stage_plan.bindings[binding];
 					bool candidate = binding != edge_path.expansion_vertex_binding && stage_plan.introduced[binding] &&
 					                 !vertex_row_read[binding] && path.label_postings.empty() &&
+					                 match.external_seeds.find(binding) == match.external_seeds.end() &&
 					                 endpoint_edge[binding] == DConstants::INVALID_INDEX &&
 					                 (path.type == GqlBindingAccessPathType::TABLE_SCAN ||
 					                  path.type == GqlBindingAccessPathType::BATCHED_ELEMENT_FETCH) &&
@@ -4018,6 +4083,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						const auto &path = stage_plan.bindings[binding];
 						// A label posting only proves what the edge's ID range proves, at a cost the planner misjudges.
 						if (!stage_plan.introduced[binding] || vertex_row_read[binding] ||
+						    match.external_seeds.find(binding) != match.external_seeds.end() ||
 						    endpoint_edge[binding] != DConstants::INVALID_INDEX ||
 						    (path.type != GqlBindingAccessPathType::TABLE_SCAN &&
 						     path.type != GqlBindingAccessPathType::LABEL_POSTING_FETCH) ||
@@ -4229,6 +4295,14 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						}
 					}
 				}
+				auto es_it = !is_edge ? match.external_seeds.find(b_idx) : match.external_seeds.end();
+				if (es_it != match.external_seeds.end() && !es_it->second.property_name.empty()) {
+					string prop_col;
+					FindPropertyColumn(t, es_it->second.property_name, prop_col);
+					if (!prop_col.empty()) {
+						cols.push_back(prop_col);
+					}
+				}
 				// If a later stage requires a label on this binding not covered by this stage's partition_labels,
 				// we must expose the label column so the later stage can test it.
 				if (t.IsPartitionedManaged() && !t.label_column.empty()) {
@@ -4422,9 +4496,48 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				const bool is_edge = match.binding_types[binding_index] == GqlPatternElementType::EDGE;
 				const auto &table = is_edge ? graph.edge : graph.vertex;
 				const bool had_typed_scan = typed_scan[binding_index];
+				auto ext_seed_it = !is_edge && stage_plan.introduced[binding_index]
+				                       ? match.external_seeds.find(binding_index)
+				                       : match.external_seeds.end();
+				string ext_seed_join_col = table.key_column;
+				bool ext_seed_valid = false;
+				if (ext_seed_it != match.external_seeds.end()) {
+					if (ext_seed_it->second.property_name.empty()) {
+						ext_seed_valid = true;
+					} else {
+						ext_seed_join_col.clear();
+						FindPropertyColumn(table, ext_seed_it->second.property_name, ext_seed_join_col);
+						ext_seed_valid = !ext_seed_join_col.empty();
+					}
+				}
+				auto make_ext_seed_table = [&](const string &seed_alias, const string &out_col) {
+					auto seed_val = [&]() -> unique_ptr<ParsedExpression> {
+						if (ext_seed_it->second.property_name.empty()) {
+							vector<unique_ptr<ParsedExpression>> args;
+							args.push_back(Column("__gql_es", ext_seed_it->second.cte_column));
+							args.push_back(Constant(Value("vertex_id")));
+							return Function("struct_extract", std::move(args));
+						}
+						return Column("__gql_es", ext_seed_it->second.cte_column);
+					};
+					auto sel = make_uniq<SelectNode>();
+					sel->from_table = NamedTable(ext_seed_it->second.cte_name, "__gql_es");
+					sel->select_list.push_back(Aliased(seed_val(), out_col));
+					sel->where_clause =
+					    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, seed_val());
+					sel->modifiers.push_back(make_uniq<DistinctModifier>());
+					auto stmt = make_uniq<SelectStatement>();
+					stmt->node = std::move(sel);
+					return make_uniq<SubqueryRef>(std::move(stmt), Identifier(seed_alias));
+				};
+				if (ext_seed_valid && ext_seed_it->second.property_name.empty() && !vertex_row_read[binding_index] &&
+				    partition_labels[binding_index].empty() && stage_labels[binding_index].empty()) {
+					source = make_ext_seed_table(identities[binding_index].table_alias, table.key_column);
+					typed_scan[binding_index] = true;
+				}
 				const bool needs_full_partition_schema =
 				    table.IsPartitionedManaged() && binding_required_columns(binding_index, is_edge).empty();
-				if (had_typed_scan && !needs_full_partition_schema) {
+				if (!source && had_typed_scan && !needs_full_partition_schema) {
 					for (const auto &pattern : stage.patterns) {
 						for (idx_t index = 1; index + 1 < pattern.elements.size(); index += 2) {
 							if (pattern.elements[index].binding_index != binding_index) {
@@ -4440,7 +4553,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						}
 					}
 				}
-				if (layout && match.binding_types[binding_index] == GqlPatternElementType::VERTEX &&
+				if (!source && layout && match.binding_types[binding_index] == GqlPatternElementType::VERTEX &&
 				    stage_plan.introduced[binding_index] && !stage_labels[binding_index].empty() &&
 				    path.label_postings.empty() && !needs_full_partition_schema) {
 					source = LabeledVertexScan(graph, *layout, identities[binding_index].table_alias,
@@ -4461,6 +4574,26 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					} else {
 						source = ElementTable(table, identities[binding_index].table_alias);
 					}
+				}
+				if (ext_seed_valid &&
+				    (!ext_seed_it->second.property_name.empty() || vertex_row_read[binding_index] ||
+				     !partition_labels[binding_index].empty() || !stage_labels[binding_index].empty())) {
+					auto seed_alias = "__gql_ext_seed_" + to_string(binding_index);
+					auto seed_ref = make_ext_seed_table(seed_alias, "__gql_seed_val");
+					vector<unique_ptr<ParsedExpression>> seed_conds;
+					seed_conds.push_back(Equal(Column(identities[binding_index].table_alias, ext_seed_join_col),
+					                           Column(seed_alias, "__gql_seed_val")));
+					AppendJoin(source, std::move(seed_ref), JoinType::INNER, std::move(seed_conds));
+					auto sel = make_uniq<SelectNode>();
+					sel->from_table = std::move(source);
+					auto star = make_uniq<StarExpression>(Identifier(identities[binding_index].table_alias));
+					sel->select_list.push_back(std::move(star));
+					auto boundary = make_uniq<LimitModifier>();
+					boundary->offset = Constant(Value::BIGINT(0));
+					sel->modifiers.push_back(std::move(boundary));
+					auto stmt = make_uniq<SelectStatement>();
+					stmt->node = std::move(sel);
+					source = make_uniq<SubqueryRef>(std::move(stmt), Identifier(identities[binding_index].table_alias));
 				}
 				auto filters = lower_checks(local_predicates[stage_index]);
 				// The plan's ID range lets DuckDB skip other labels' row groups by their statistics.
@@ -5196,7 +5329,11 @@ TableFunction GqlRelationalMatchFunction() {
 	                        LogicalType::UBIGINT,
 	                        LogicalType::BOOLEAN,
 	                        LogicalType::UBIGINT,
-	                        LogicalType::LIST(LogicalType::UTINYINT)},
+	                        LogicalType::LIST(LogicalType::UTINYINT),
+	                        LogicalType::LIST(LogicalType::UBIGINT),
+	                        LogicalType::LIST(LogicalType::VARCHAR),
+	                        LogicalType::LIST(LogicalType::VARCHAR),
+	                        LogicalType::LIST(LogicalType::VARCHAR)},
 	                       nullptr, nullptr);
 	function.bind_replace = RelationalMatchBindReplace;
 	return function;

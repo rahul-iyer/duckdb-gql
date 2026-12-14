@@ -114,7 +114,7 @@ void cypherParserInitialize() {
     }
   );
   static const int32_t serializedATNSegment[] = {
-  	4,1,129,1609,2,0,7,0,2,1,7,1,2,2,7,2,2,3,7,3,2,4,7,4,2,5,7,5,2,6,7,6,
+  	4,1,129,1619,2,0,7,0,2,1,7,1,2,2,7,2,2,3,7,3,2,4,7,4,2,5,7,5,2,6,7,6,
   	2,7,7,7,2,8,7,8,2,9,7,9,2,10,7,10,2,11,7,11,2,12,7,12,2,13,7,13,2,14,
   	7,14,2,15,7,15,2,16,7,16,2,17,7,17,2,18,7,18,2,19,7,19,2,20,7,20,2,21,
   	7,21,2,22,7,22,2,23,7,23,2,24,7,24,2,25,7,25,2,26,7,26,2,27,7,27,2,28,
@@ -235,20 +235,21 @@ void cypherParserInitialize() {
   	1,80,1,80,3,80,1413,8,80,1,80,1,80,3,80,1417,8,80,1,80,1,80,3,80,1421,
   	8,80,5,80,1423,8,80,10,80,12,80,1426,9,80,3,80,1428,8,80,1,80,1,80,1,
   	81,1,81,1,81,1,82,1,82,3,82,1437,8,82,1,82,1,82,3,82,1441,8,82,1,82,1,
-  	82,1,82,3,82,1446,8,82,1,82,3,82,1449,8,82,3,82,1451,8,82,1,82,3,82,1454,
-  	8,82,1,82,1,82,1,83,1,83,3,83,1460,8,83,1,83,1,83,3,83,1464,8,83,1,83,
-  	1,83,3,83,1468,8,83,1,83,1,83,3,83,1472,8,83,1,83,1,83,3,83,1476,8,83,
-  	5,83,1478,8,83,10,83,12,83,1481,9,83,3,83,1483,8,83,1,83,1,83,1,84,1,
-  	84,1,85,1,85,1,86,1,86,1,86,1,87,1,87,1,87,5,87,1497,8,87,10,87,12,87,
-  	1500,9,87,1,88,1,88,1,89,1,89,1,89,1,89,1,89,1,89,3,89,1510,8,89,1,90,
-  	1,90,1,91,1,91,3,91,1516,8,91,1,92,1,92,1,93,1,93,1,94,1,94,3,94,1524,
-  	8,94,1,94,1,94,3,94,1528,8,94,1,94,1,94,3,94,1532,8,94,1,94,1,94,3,94,
-  	1536,8,94,5,94,1538,8,94,10,94,12,94,1541,9,94,3,94,1543,8,94,1,94,1,
-  	94,1,95,1,95,3,95,1549,8,95,1,95,1,95,3,95,1553,8,95,1,95,1,95,3,95,1557,
-  	8,95,1,95,1,95,3,95,1561,8,95,1,95,1,95,3,95,1565,8,95,1,95,1,95,3,95,
-  	1569,8,95,1,95,1,95,3,95,1573,8,95,1,95,1,95,3,95,1577,8,95,5,95,1579,
-  	8,95,10,95,12,95,1582,9,95,3,95,1584,8,95,1,95,1,95,1,96,1,96,1,97,1,
-  	97,1,97,3,97,1593,8,97,1,98,1,98,3,98,1597,8,98,1,99,1,99,1,100,1,100,
+  	82,1,82,3,82,1446,8,82,1,82,5,82,1449,8,82,10,82,12,82,1452,9,82,1,82,
+  	1,82,3,82,1456,8,82,1,82,3,82,1459,8,82,3,82,1461,8,82,1,82,3,82,1464,
+  	8,82,1,82,1,82,1,83,1,83,3,83,1470,8,83,1,83,1,83,3,83,1474,8,83,1,83,
+  	1,83,3,83,1478,8,83,1,83,1,83,3,83,1482,8,83,1,83,1,83,3,83,1486,8,83,
+  	5,83,1488,8,83,10,83,12,83,1491,9,83,3,83,1493,8,83,1,83,1,83,1,84,1,
+  	84,1,85,1,85,1,86,1,86,1,86,1,87,1,87,1,87,5,87,1507,8,87,10,87,12,87,
+  	1510,9,87,1,88,1,88,1,89,1,89,1,89,1,89,1,89,1,89,3,89,1520,8,89,1,90,
+  	1,90,1,91,1,91,3,91,1526,8,91,1,92,1,92,1,93,1,93,1,94,1,94,3,94,1534,
+  	8,94,1,94,1,94,3,94,1538,8,94,1,94,1,94,3,94,1542,8,94,1,94,1,94,3,94,
+  	1546,8,94,5,94,1548,8,94,10,94,12,94,1551,9,94,3,94,1553,8,94,1,94,1,
+  	94,1,95,1,95,3,95,1559,8,95,1,95,1,95,3,95,1563,8,95,1,95,1,95,3,95,1567,
+  	8,95,1,95,1,95,3,95,1571,8,95,1,95,1,95,3,95,1575,8,95,1,95,1,95,3,95,
+  	1579,8,95,1,95,1,95,3,95,1583,8,95,1,95,1,95,3,95,1587,8,95,5,95,1589,
+  	8,95,10,95,12,95,1592,9,95,3,95,1594,8,95,1,95,1,95,1,96,1,96,1,97,1,
+  	97,1,97,3,97,1603,8,97,1,98,1,98,3,98,1607,8,98,1,99,1,99,1,100,1,100,
   	1,101,1,101,1,102,1,102,1,103,1,103,1,103,0,0,104,0,2,4,6,8,10,12,14,
   	16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,
   	62,64,66,68,70,72,74,76,78,80,82,84,86,88,90,92,94,96,98,100,102,104,
@@ -257,7 +258,7 @@ void cypherParserInitialize() {
   	178,180,182,184,186,188,190,192,194,196,198,200,202,204,206,0,10,1,0,
   	68,71,1,0,18,19,1,0,95,96,1,0,97,99,1,0,107,108,6,0,46,58,61,72,75,84,
   	86,90,94,96,111,120,6,0,73,74,85,85,91,93,100,100,121,123,126,126,2,0,
-  	14,14,27,30,2,0,15,15,31,34,2,0,19,19,35,45,1834,0,209,1,0,0,0,2,223,
+  	14,14,27,30,2,0,15,15,31,34,2,0,19,19,35,45,1847,0,209,1,0,0,0,2,223,
   	1,0,0,0,4,227,1,0,0,0,6,229,1,0,0,0,8,251,1,0,0,0,10,255,1,0,0,0,12,292,
   	1,0,0,0,14,316,1,0,0,0,16,327,1,0,0,0,18,332,1,0,0,0,20,336,1,0,0,0,22,
   	349,1,0,0,0,24,359,1,0,0,0,26,381,1,0,0,0,28,383,1,0,0,0,30,389,1,0,0,
@@ -276,12 +277,12 @@ void cypherParserInitialize() {
   	0,0,140,1204,1,0,0,0,142,1228,1,0,0,0,144,1245,1,0,0,0,146,1259,1,0,0,
   	0,148,1279,1,0,0,0,150,1369,1,0,0,0,152,1371,1,0,0,0,154,1378,1,0,0,0,
   	156,1380,1,0,0,0,158,1390,1,0,0,0,160,1396,1,0,0,0,162,1431,1,0,0,0,164,
-  	1434,1,0,0,0,166,1457,1,0,0,0,168,1486,1,0,0,0,170,1488,1,0,0,0,172,1490,
-  	1,0,0,0,174,1498,1,0,0,0,176,1501,1,0,0,0,178,1509,1,0,0,0,180,1511,1,
-  	0,0,0,182,1515,1,0,0,0,184,1517,1,0,0,0,186,1519,1,0,0,0,188,1521,1,0,
-  	0,0,190,1546,1,0,0,0,192,1587,1,0,0,0,194,1589,1,0,0,0,196,1596,1,0,0,
-  	0,198,1598,1,0,0,0,200,1600,1,0,0,0,202,1602,1,0,0,0,204,1604,1,0,0,0,
-  	206,1606,1,0,0,0,208,210,5,127,0,0,209,208,1,0,0,0,209,210,1,0,0,0,210,
+  	1434,1,0,0,0,166,1467,1,0,0,0,168,1496,1,0,0,0,170,1498,1,0,0,0,172,1500,
+  	1,0,0,0,174,1508,1,0,0,0,176,1511,1,0,0,0,178,1519,1,0,0,0,180,1521,1,
+  	0,0,0,182,1525,1,0,0,0,184,1527,1,0,0,0,186,1529,1,0,0,0,188,1531,1,0,
+  	0,0,190,1556,1,0,0,0,192,1597,1,0,0,0,194,1599,1,0,0,0,196,1606,1,0,0,
+  	0,198,1608,1,0,0,0,200,1610,1,0,0,0,202,1612,1,0,0,0,204,1614,1,0,0,0,
+  	206,1616,1,0,0,0,208,210,5,127,0,0,209,208,1,0,0,0,209,210,1,0,0,0,210,
   	211,1,0,0,0,211,216,3,2,1,0,212,214,5,127,0,0,213,212,1,0,0,0,213,214,
   	1,0,0,0,214,215,1,0,0,0,215,217,5,1,0,0,216,213,1,0,0,0,216,217,1,0,0,
   	0,217,219,1,0,0,0,218,220,5,127,0,0,219,218,1,0,0,0,219,220,1,0,0,0,220,
@@ -659,79 +660,82 @@ void cypherParserInitialize() {
   	1432,3,174,87,0,1432,1433,3,200,100,0,1433,163,1,0,0,0,1434,1436,5,94,
   	0,0,1435,1437,5,127,0,0,1436,1435,1,0,0,0,1436,1437,1,0,0,0,1437,1438,
   	1,0,0,0,1438,1440,5,24,0,0,1439,1441,5,127,0,0,1440,1439,1,0,0,0,1440,
-  	1441,1,0,0,0,1441,1450,1,0,0,0,1442,1451,3,6,3,0,1443,1448,3,68,34,0,
-  	1444,1446,5,127,0,0,1445,1444,1,0,0,0,1445,1446,1,0,0,0,1446,1447,1,0,
-  	0,0,1447,1449,3,66,33,0,1448,1445,1,0,0,0,1448,1449,1,0,0,0,1449,1451,
-  	1,0,0,0,1450,1442,1,0,0,0,1450,1443,1,0,0,0,1451,1453,1,0,0,0,1452,1454,
-  	5,127,0,0,1453,1452,1,0,0,0,1453,1454,1,0,0,0,1454,1455,1,0,0,0,1455,
-  	1456,5,25,0,0,1456,165,1,0,0,0,1457,1459,3,172,86,0,1458,1460,5,127,0,
-  	0,1459,1458,1,0,0,0,1459,1460,1,0,0,0,1460,1461,1,0,0,0,1461,1463,5,6,
-  	0,0,1462,1464,5,127,0,0,1463,1462,1,0,0,0,1463,1464,1,0,0,0,1464,1482,
-  	1,0,0,0,1465,1467,3,104,52,0,1466,1468,5,127,0,0,1467,1466,1,0,0,0,1467,
-  	1468,1,0,0,0,1468,1479,1,0,0,0,1469,1471,5,2,0,0,1470,1472,5,127,0,0,
-  	1471,1470,1,0,0,0,1471,1472,1,0,0,0,1472,1473,1,0,0,0,1473,1475,3,104,
-  	52,0,1474,1476,5,127,0,0,1475,1474,1,0,0,0,1475,1476,1,0,0,0,1476,1478,
-  	1,0,0,0,1477,1469,1,0,0,0,1478,1481,1,0,0,0,1479,1477,1,0,0,0,1479,1480,
-  	1,0,0,0,1480,1483,1,0,0,0,1481,1479,1,0,0,0,1482,1465,1,0,0,0,1482,1483,
-  	1,0,0,0,1483,1484,1,0,0,0,1484,1485,5,7,0,0,1485,167,1,0,0,0,1486,1487,
-  	3,172,86,0,1487,169,1,0,0,0,1488,1489,3,200,100,0,1489,171,1,0,0,0,1490,
-  	1491,3,174,87,0,1491,1492,3,200,100,0,1492,173,1,0,0,0,1493,1494,3,200,
-  	100,0,1494,1495,5,23,0,0,1495,1497,1,0,0,0,1496,1493,1,0,0,0,1497,1500,
-  	1,0,0,0,1498,1496,1,0,0,0,1498,1499,1,0,0,0,1499,175,1,0,0,0,1500,1498,
-  	1,0,0,0,1501,1502,3,200,100,0,1502,177,1,0,0,0,1503,1510,3,180,90,0,1504,
-  	1510,5,84,0,0,1505,1510,3,182,91,0,1506,1510,5,109,0,0,1507,1510,3,188,
-  	94,0,1508,1510,3,190,95,0,1509,1503,1,0,0,0,1509,1504,1,0,0,0,1509,1505,
-  	1,0,0,0,1509,1506,1,0,0,0,1509,1507,1,0,0,0,1509,1508,1,0,0,0,1510,179,
-  	1,0,0,0,1511,1512,7,2,0,0,1512,181,1,0,0,0,1513,1516,3,186,93,0,1514,
-  	1516,3,184,92,0,1515,1513,1,0,0,0,1515,1514,1,0,0,0,1516,183,1,0,0,0,
-  	1517,1518,7,3,0,0,1518,185,1,0,0,0,1519,1520,7,4,0,0,1520,187,1,0,0,0,
-  	1521,1523,5,8,0,0,1522,1524,5,127,0,0,1523,1522,1,0,0,0,1523,1524,1,0,
-  	0,0,1524,1542,1,0,0,0,1525,1527,3,104,52,0,1526,1528,5,127,0,0,1527,1526,
-  	1,0,0,0,1527,1528,1,0,0,0,1528,1539,1,0,0,0,1529,1531,5,2,0,0,1530,1532,
-  	5,127,0,0,1531,1530,1,0,0,0,1531,1532,1,0,0,0,1532,1533,1,0,0,0,1533,
-  	1535,3,104,52,0,1534,1536,5,127,0,0,1535,1534,1,0,0,0,1535,1536,1,0,0,
-  	0,1536,1538,1,0,0,0,1537,1529,1,0,0,0,1538,1541,1,0,0,0,1539,1537,1,0,
-  	0,0,1539,1540,1,0,0,0,1540,1543,1,0,0,0,1541,1539,1,0,0,0,1542,1525,1,
-  	0,0,0,1542,1543,1,0,0,0,1543,1544,1,0,0,0,1544,1545,5,9,0,0,1545,189,
-  	1,0,0,0,1546,1548,5,24,0,0,1547,1549,5,127,0,0,1548,1547,1,0,0,0,1548,
-  	1549,1,0,0,0,1549,1583,1,0,0,0,1550,1552,3,192,96,0,1551,1553,5,127,0,
-  	0,1552,1551,1,0,0,0,1552,1553,1,0,0,0,1553,1554,1,0,0,0,1554,1556,5,10,
-  	0,0,1555,1557,5,127,0,0,1556,1555,1,0,0,0,1556,1557,1,0,0,0,1557,1558,
-  	1,0,0,0,1558,1560,3,104,52,0,1559,1561,5,127,0,0,1560,1559,1,0,0,0,1560,
-  	1561,1,0,0,0,1561,1580,1,0,0,0,1562,1564,5,2,0,0,1563,1565,5,127,0,0,
-  	1564,1563,1,0,0,0,1564,1565,1,0,0,0,1565,1566,1,0,0,0,1566,1568,3,192,
-  	96,0,1567,1569,5,127,0,0,1568,1567,1,0,0,0,1568,1569,1,0,0,0,1569,1570,
-  	1,0,0,0,1570,1572,5,10,0,0,1571,1573,5,127,0,0,1572,1571,1,0,0,0,1572,
-  	1573,1,0,0,0,1573,1574,1,0,0,0,1574,1576,3,104,52,0,1575,1577,5,127,0,
-  	0,1576,1575,1,0,0,0,1576,1577,1,0,0,0,1577,1579,1,0,0,0,1578,1562,1,0,
-  	0,0,1579,1582,1,0,0,0,1580,1578,1,0,0,0,1580,1581,1,0,0,0,1581,1584,1,
-  	0,0,0,1582,1580,1,0,0,0,1583,1550,1,0,0,0,1583,1584,1,0,0,0,1584,1585,
-  	1,0,0,0,1585,1586,5,25,0,0,1586,191,1,0,0,0,1587,1588,3,196,98,0,1588,
-  	193,1,0,0,0,1589,1592,5,26,0,0,1590,1593,3,200,100,0,1591,1593,5,98,0,
-  	0,1592,1590,1,0,0,0,1592,1591,1,0,0,0,1593,195,1,0,0,0,1594,1597,3,200,
-  	100,0,1595,1597,3,198,99,0,1596,1594,1,0,0,0,1596,1595,1,0,0,0,1597,197,
-  	1,0,0,0,1598,1599,7,5,0,0,1599,199,1,0,0,0,1600,1601,7,6,0,0,1601,201,
-  	1,0,0,0,1602,1603,7,7,0,0,1603,203,1,0,0,0,1604,1605,7,8,0,0,1605,205,
-  	1,0,0,0,1606,1607,7,9,0,0,1607,207,1,0,0,0,299,209,213,216,219,227,231,
-  	236,243,248,251,255,259,263,269,273,278,283,287,290,292,296,300,305,309,
-  	314,318,327,332,336,340,344,347,351,361,368,381,385,391,395,399,404,409,
-  	413,419,423,429,433,439,443,447,451,455,459,464,471,475,480,487,493,498,
-  	504,507,513,515,519,523,528,532,535,542,549,552,558,561,567,571,575,579,
-  	583,588,593,597,602,605,614,623,628,641,644,652,656,661,666,670,675,679,
-  	683,687,691,697,701,705,709,713,718,725,729,734,738,742,744,748,750,754,
-  	756,762,768,772,775,778,782,788,792,795,798,804,807,810,814,820,823,826,
-  	830,834,838,840,844,846,849,853,855,861,865,869,873,876,881,886,891,896,
-  	902,906,908,912,916,918,920,928,933,944,954,964,969,973,980,985,990,995,
-  	1000,1005,1010,1015,1018,1024,1026,1039,1042,1049,1063,1067,1071,1075,
-  	1079,1082,1084,1089,1093,1097,1101,1105,1109,1112,1114,1119,1123,1128,
-  	1134,1137,1141,1145,1148,1150,1154,1157,1165,1169,1172,1176,1185,1189,
-  	1193,1204,1208,1213,1217,1221,1226,1228,1231,1235,1238,1241,1247,1251,
-  	1255,1261,1265,1269,1272,1275,1281,1285,1289,1291,1295,1299,1301,1305,
-  	1309,1315,1319,1323,1329,1333,1337,1343,1347,1351,1357,1361,1365,1369,
-  	1373,1376,1382,1386,1398,1402,1406,1408,1412,1416,1420,1424,1427,1436,
-  	1440,1445,1448,1450,1453,1459,1463,1467,1471,1475,1479,1482,1498,1509,
-  	1515,1523,1527,1531,1535,1539,1542,1548,1552,1556,1560,1564,1568,1572,
-  	1576,1580,1583,1592,1596
+  	1441,1,0,0,0,1441,1460,1,0,0,0,1442,1461,3,6,3,0,1443,1450,3,18,9,0,1444,
+  	1446,5,127,0,0,1445,1444,1,0,0,0,1445,1446,1,0,0,0,1446,1447,1,0,0,0,
+  	1447,1449,3,18,9,0,1448,1445,1,0,0,0,1449,1452,1,0,0,0,1450,1448,1,0,
+  	0,0,1450,1451,1,0,0,0,1451,1461,1,0,0,0,1452,1450,1,0,0,0,1453,1458,3,
+  	68,34,0,1454,1456,5,127,0,0,1455,1454,1,0,0,0,1455,1456,1,0,0,0,1456,
+  	1457,1,0,0,0,1457,1459,3,66,33,0,1458,1455,1,0,0,0,1458,1459,1,0,0,0,
+  	1459,1461,1,0,0,0,1460,1442,1,0,0,0,1460,1443,1,0,0,0,1460,1453,1,0,0,
+  	0,1461,1463,1,0,0,0,1462,1464,5,127,0,0,1463,1462,1,0,0,0,1463,1464,1,
+  	0,0,0,1464,1465,1,0,0,0,1465,1466,5,25,0,0,1466,165,1,0,0,0,1467,1469,
+  	3,172,86,0,1468,1470,5,127,0,0,1469,1468,1,0,0,0,1469,1470,1,0,0,0,1470,
+  	1471,1,0,0,0,1471,1473,5,6,0,0,1472,1474,5,127,0,0,1473,1472,1,0,0,0,
+  	1473,1474,1,0,0,0,1474,1492,1,0,0,0,1475,1477,3,104,52,0,1476,1478,5,
+  	127,0,0,1477,1476,1,0,0,0,1477,1478,1,0,0,0,1478,1489,1,0,0,0,1479,1481,
+  	5,2,0,0,1480,1482,5,127,0,0,1481,1480,1,0,0,0,1481,1482,1,0,0,0,1482,
+  	1483,1,0,0,0,1483,1485,3,104,52,0,1484,1486,5,127,0,0,1485,1484,1,0,0,
+  	0,1485,1486,1,0,0,0,1486,1488,1,0,0,0,1487,1479,1,0,0,0,1488,1491,1,0,
+  	0,0,1489,1487,1,0,0,0,1489,1490,1,0,0,0,1490,1493,1,0,0,0,1491,1489,1,
+  	0,0,0,1492,1475,1,0,0,0,1492,1493,1,0,0,0,1493,1494,1,0,0,0,1494,1495,
+  	5,7,0,0,1495,167,1,0,0,0,1496,1497,3,172,86,0,1497,169,1,0,0,0,1498,1499,
+  	3,200,100,0,1499,171,1,0,0,0,1500,1501,3,174,87,0,1501,1502,3,200,100,
+  	0,1502,173,1,0,0,0,1503,1504,3,200,100,0,1504,1505,5,23,0,0,1505,1507,
+  	1,0,0,0,1506,1503,1,0,0,0,1507,1510,1,0,0,0,1508,1506,1,0,0,0,1508,1509,
+  	1,0,0,0,1509,175,1,0,0,0,1510,1508,1,0,0,0,1511,1512,3,200,100,0,1512,
+  	177,1,0,0,0,1513,1520,3,180,90,0,1514,1520,5,84,0,0,1515,1520,3,182,91,
+  	0,1516,1520,5,109,0,0,1517,1520,3,188,94,0,1518,1520,3,190,95,0,1519,
+  	1513,1,0,0,0,1519,1514,1,0,0,0,1519,1515,1,0,0,0,1519,1516,1,0,0,0,1519,
+  	1517,1,0,0,0,1519,1518,1,0,0,0,1520,179,1,0,0,0,1521,1522,7,2,0,0,1522,
+  	181,1,0,0,0,1523,1526,3,186,93,0,1524,1526,3,184,92,0,1525,1523,1,0,0,
+  	0,1525,1524,1,0,0,0,1526,183,1,0,0,0,1527,1528,7,3,0,0,1528,185,1,0,0,
+  	0,1529,1530,7,4,0,0,1530,187,1,0,0,0,1531,1533,5,8,0,0,1532,1534,5,127,
+  	0,0,1533,1532,1,0,0,0,1533,1534,1,0,0,0,1534,1552,1,0,0,0,1535,1537,3,
+  	104,52,0,1536,1538,5,127,0,0,1537,1536,1,0,0,0,1537,1538,1,0,0,0,1538,
+  	1549,1,0,0,0,1539,1541,5,2,0,0,1540,1542,5,127,0,0,1541,1540,1,0,0,0,
+  	1541,1542,1,0,0,0,1542,1543,1,0,0,0,1543,1545,3,104,52,0,1544,1546,5,
+  	127,0,0,1545,1544,1,0,0,0,1545,1546,1,0,0,0,1546,1548,1,0,0,0,1547,1539,
+  	1,0,0,0,1548,1551,1,0,0,0,1549,1547,1,0,0,0,1549,1550,1,0,0,0,1550,1553,
+  	1,0,0,0,1551,1549,1,0,0,0,1552,1535,1,0,0,0,1552,1553,1,0,0,0,1553,1554,
+  	1,0,0,0,1554,1555,5,9,0,0,1555,189,1,0,0,0,1556,1558,5,24,0,0,1557,1559,
+  	5,127,0,0,1558,1557,1,0,0,0,1558,1559,1,0,0,0,1559,1593,1,0,0,0,1560,
+  	1562,3,192,96,0,1561,1563,5,127,0,0,1562,1561,1,0,0,0,1562,1563,1,0,0,
+  	0,1563,1564,1,0,0,0,1564,1566,5,10,0,0,1565,1567,5,127,0,0,1566,1565,
+  	1,0,0,0,1566,1567,1,0,0,0,1567,1568,1,0,0,0,1568,1570,3,104,52,0,1569,
+  	1571,5,127,0,0,1570,1569,1,0,0,0,1570,1571,1,0,0,0,1571,1590,1,0,0,0,
+  	1572,1574,5,2,0,0,1573,1575,5,127,0,0,1574,1573,1,0,0,0,1574,1575,1,0,
+  	0,0,1575,1576,1,0,0,0,1576,1578,3,192,96,0,1577,1579,5,127,0,0,1578,1577,
+  	1,0,0,0,1578,1579,1,0,0,0,1579,1580,1,0,0,0,1580,1582,5,10,0,0,1581,1583,
+  	5,127,0,0,1582,1581,1,0,0,0,1582,1583,1,0,0,0,1583,1584,1,0,0,0,1584,
+  	1586,3,104,52,0,1585,1587,5,127,0,0,1586,1585,1,0,0,0,1586,1587,1,0,0,
+  	0,1587,1589,1,0,0,0,1588,1572,1,0,0,0,1589,1592,1,0,0,0,1590,1588,1,0,
+  	0,0,1590,1591,1,0,0,0,1591,1594,1,0,0,0,1592,1590,1,0,0,0,1593,1560,1,
+  	0,0,0,1593,1594,1,0,0,0,1594,1595,1,0,0,0,1595,1596,5,25,0,0,1596,191,
+  	1,0,0,0,1597,1598,3,196,98,0,1598,193,1,0,0,0,1599,1602,5,26,0,0,1600,
+  	1603,3,200,100,0,1601,1603,5,98,0,0,1602,1600,1,0,0,0,1602,1601,1,0,0,
+  	0,1603,195,1,0,0,0,1604,1607,3,200,100,0,1605,1607,3,198,99,0,1606,1604,
+  	1,0,0,0,1606,1605,1,0,0,0,1607,197,1,0,0,0,1608,1609,7,5,0,0,1609,199,
+  	1,0,0,0,1610,1611,7,6,0,0,1611,201,1,0,0,0,1612,1613,7,7,0,0,1613,203,
+  	1,0,0,0,1614,1615,7,8,0,0,1615,205,1,0,0,0,1616,1617,7,9,0,0,1617,207,
+  	1,0,0,0,301,209,213,216,219,227,231,236,243,248,251,255,259,263,269,273,
+  	278,283,287,290,292,296,300,305,309,314,318,327,332,336,340,344,347,351,
+  	361,368,381,385,391,395,399,404,409,413,419,423,429,433,439,443,447,451,
+  	455,459,464,471,475,480,487,493,498,504,507,513,515,519,523,528,532,535,
+  	542,549,552,558,561,567,571,575,579,583,588,593,597,602,605,614,623,628,
+  	641,644,652,656,661,666,670,675,679,683,687,691,697,701,705,709,713,718,
+  	725,729,734,738,742,744,748,750,754,756,762,768,772,775,778,782,788,792,
+  	795,798,804,807,810,814,820,823,826,830,834,838,840,844,846,849,853,855,
+  	861,865,869,873,876,881,886,891,896,902,906,908,912,916,918,920,928,933,
+  	944,954,964,969,973,980,985,990,995,1000,1005,1010,1015,1018,1024,1026,
+  	1039,1042,1049,1063,1067,1071,1075,1079,1082,1084,1089,1093,1097,1101,
+  	1105,1109,1112,1114,1119,1123,1128,1134,1137,1141,1145,1148,1150,1154,
+  	1157,1165,1169,1172,1176,1185,1189,1193,1204,1208,1213,1217,1221,1226,
+  	1228,1231,1235,1238,1241,1247,1251,1255,1261,1265,1269,1272,1275,1281,
+  	1285,1289,1291,1295,1299,1301,1305,1309,1315,1319,1323,1329,1333,1337,
+  	1343,1347,1351,1357,1361,1365,1369,1373,1376,1382,1386,1398,1402,1406,
+  	1408,1412,1416,1420,1424,1427,1436,1440,1445,1450,1455,1458,1460,1463,
+  	1469,1473,1477,1481,1485,1489,1492,1508,1519,1525,1533,1537,1541,1545,
+  	1549,1552,1558,1562,1566,1570,1574,1578,1582,1586,1590,1593,1602,1606
   };
   staticData->serializedATN = antlr4::atn::SerializedATNView(serializedATNSegment, sizeof(serializedATNSegment) / sizeof(serializedATNSegment[0]));
 
@@ -9387,6 +9391,14 @@ tree::TerminalNode* CypherParser::OC_ExistentialSubqueryContext::SP(size_t i) {
   return getToken(CypherParser::SP, i);
 }
 
+std::vector<CypherParser::OC_ReadingClauseContext *> CypherParser::OC_ExistentialSubqueryContext::oC_ReadingClause() {
+  return getRuleContexts<CypherParser::OC_ReadingClauseContext>();
+}
+
+CypherParser::OC_ReadingClauseContext* CypherParser::OC_ExistentialSubqueryContext::oC_ReadingClause(size_t i) {
+  return getRuleContext<CypherParser::OC_ReadingClauseContext>(i);
+}
+
 CypherParser::OC_PatternContext* CypherParser::OC_ExistentialSubqueryContext::oC_Pattern() {
   return getRuleContext<CypherParser::OC_PatternContext>(0);
 }
@@ -9421,6 +9433,7 @@ CypherParser::OC_ExistentialSubqueryContext* CypherParser::oC_ExistentialSubquer
     exitRule();
   });
   try {
+    size_t alt;
     enterOuterAlt(_localctx, 1);
     setState(1434);
     match(CypherParser::EXISTS);
@@ -9442,45 +9455,23 @@ CypherParser::OC_ExistentialSubqueryContext* CypherParser::oC_ExistentialSubquer
       setState(1439);
       match(CypherParser::SP);
     }
-    setState(1450);
+    setState(1460);
     _errHandler->sync(this);
-    switch (_input->LA(1)) {
-      case CypherParser::OPTIONAL:
-      case CypherParser::MATCH:
-      case CypherParser::UNWIND:
-      case CypherParser::MERGE:
-      case CypherParser::CREATE:
-      case CypherParser::SET:
-      case CypherParser::DETACH:
-      case CypherParser::DELETE:
-      case CypherParser::REMOVE:
-      case CypherParser::CALL:
-      case CypherParser::WITH:
-      case CypherParser::RETURN: {
-        setState(1442);
-        oC_RegularQuery();
-        break;
-      }
+    switch (getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 271, _ctx)) {
+    case 1: {
+      setState(1442);
+      oC_RegularQuery();
+      break;
+    }
 
-      case CypherParser::T__5:
-      case CypherParser::SHORTESTPATH:
-      case CypherParser::ALLSHORTESTPATHS:
-      case CypherParser::COUNT:
-      case CypherParser::ANY:
-      case CypherParser::NONE:
-      case CypherParser::SINGLE:
-      case CypherParser::HexLetter:
-      case CypherParser::FILTER:
-      case CypherParser::EXTRACT:
-      case CypherParser::UnescapedSymbolicName:
-      case CypherParser::EscapedSymbolicName: {
-        setState(1443);
-        oC_Pattern();
-        setState(1448);
-        _errHandler->sync(this);
-
-        switch (getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 268, _ctx)) {
-        case 1: {
+    case 2: {
+      setState(1443);
+      oC_ReadingClause();
+      setState(1450);
+      _errHandler->sync(this);
+      alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 268, _ctx);
+      while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
+        if (alt == 1) {
           setState(1445);
           _errHandler->sync(this);
 
@@ -9490,28 +9481,54 @@ CypherParser::OC_ExistentialSubqueryContext* CypherParser::oC_ExistentialSubquer
             match(CypherParser::SP);
           }
           setState(1447);
-          oC_Where();
-          break;
+          oC_ReadingClause(); 
         }
+        setState(1452);
+        _errHandler->sync(this);
+        alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 268, _ctx);
+      }
+      break;
+    }
 
-        default:
-          break;
+    case 3: {
+      setState(1453);
+      oC_Pattern();
+      setState(1458);
+      _errHandler->sync(this);
+
+      switch (getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 270, _ctx)) {
+      case 1: {
+        setState(1455);
+        _errHandler->sync(this);
+
+        _la = _input->LA(1);
+        if (_la == CypherParser::SP) {
+          setState(1454);
+          match(CypherParser::SP);
         }
+        setState(1457);
+        oC_Where();
         break;
       }
 
-    default:
-      throw NoViableAltException(this);
+      default:
+        break;
+      }
+      break;
     }
-    setState(1453);
+
+    default:
+      break;
+    }
+    setState(1463);
     _errHandler->sync(this);
 
     _la = _input->LA(1);
     if (_la == CypherParser::SP) {
-      setState(1452);
+      setState(1462);
       match(CypherParser::SP);
     }
-    setState(1455);
+    setState(1465);
     match(CypherParser::T__24);
    
   }
@@ -9577,73 +9594,73 @@ CypherParser::OC_ExplicitProcedureInvocationContext* CypherParser::oC_ExplicitPr
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1457);
+    setState(1467);
     oC_ProcedureName();
-    setState(1459);
+    setState(1469);
     _errHandler->sync(this);
 
     _la = _input->LA(1);
     if (_la == CypherParser::SP) {
-      setState(1458);
+      setState(1468);
       match(CypherParser::SP);
     }
-    setState(1461);
+    setState(1471);
     match(CypherParser::T__5);
-    setState(1463);
+    setState(1473);
     _errHandler->sync(this);
 
     _la = _input->LA(1);
     if (_la == CypherParser::SP) {
-      setState(1462);
+      setState(1472);
       match(CypherParser::SP);
     }
-    setState(1482);
+    setState(1492);
     _errHandler->sync(this);
 
     _la = _input->LA(1);
     if ((((_la & ~ 0x3fULL) == 0) &&
       ((1ULL << _la) & 140737573028160) != 0) || ((((_la - 73) & ~ 0x3fULL) == 0) &&
       ((1ULL << (_la - 73)) & 10977644618987555) != 0)) {
-      setState(1465);
+      setState(1475);
       oC_Expression();
-      setState(1467);
+      setState(1477);
       _errHandler->sync(this);
 
       _la = _input->LA(1);
       if (_la == CypherParser::SP) {
-        setState(1466);
+        setState(1476);
         match(CypherParser::SP);
       }
-      setState(1479);
+      setState(1489);
       _errHandler->sync(this);
       _la = _input->LA(1);
       while (_la == CypherParser::T__1) {
-        setState(1469);
+        setState(1479);
         match(CypherParser::T__1);
-        setState(1471);
-        _errHandler->sync(this);
-
-        _la = _input->LA(1);
-        if (_la == CypherParser::SP) {
-          setState(1470);
-          match(CypherParser::SP);
-        }
-        setState(1473);
-        oC_Expression();
-        setState(1475);
-        _errHandler->sync(this);
-
-        _la = _input->LA(1);
-        if (_la == CypherParser::SP) {
-          setState(1474);
-          match(CypherParser::SP);
-        }
         setState(1481);
+        _errHandler->sync(this);
+
+        _la = _input->LA(1);
+        if (_la == CypherParser::SP) {
+          setState(1480);
+          match(CypherParser::SP);
+        }
+        setState(1483);
+        oC_Expression();
+        setState(1485);
+        _errHandler->sync(this);
+
+        _la = _input->LA(1);
+        if (_la == CypherParser::SP) {
+          setState(1484);
+          match(CypherParser::SP);
+        }
+        setState(1491);
         _errHandler->sync(this);
         _la = _input->LA(1);
       }
     }
-    setState(1484);
+    setState(1494);
     match(CypherParser::T__6);
    
   }
@@ -9692,7 +9709,7 @@ CypherParser::OC_ImplicitProcedureInvocationContext* CypherParser::oC_ImplicitPr
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1486);
+    setState(1496);
     oC_ProcedureName();
    
   }
@@ -9741,7 +9758,7 @@ CypherParser::OC_ProcedureResultFieldContext* CypherParser::oC_ProcedureResultFi
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1488);
+    setState(1498);
     oC_SymbolicName();
    
   }
@@ -9794,9 +9811,9 @@ CypherParser::OC_ProcedureNameContext* CypherParser::oC_ProcedureName() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1490);
+    setState(1500);
     oC_Namespace();
-    setState(1491);
+    setState(1501);
     oC_SymbolicName();
    
   }
@@ -9850,19 +9867,19 @@ CypherParser::OC_NamespaceContext* CypherParser::oC_Namespace() {
   try {
     size_t alt;
     enterOuterAlt(_localctx, 1);
-    setState(1498);
+    setState(1508);
     _errHandler->sync(this);
-    alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 278, _ctx);
+    alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 280, _ctx);
     while (alt != 2 && alt != atn::ATN::INVALID_ALT_NUMBER) {
       if (alt == 1) {
-        setState(1493);
+        setState(1503);
         oC_SymbolicName();
-        setState(1494);
+        setState(1504);
         match(CypherParser::T__22); 
       }
-      setState(1500);
+      setState(1510);
       _errHandler->sync(this);
-      alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 278, _ctx);
+      alt = getInterpreter<atn::ParserATNSimulator>()->adaptivePredict(_input, 280, _ctx);
     }
    
   }
@@ -9911,7 +9928,7 @@ CypherParser::OC_VariableContext* CypherParser::oC_Variable() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1501);
+    setState(1511);
     oC_SymbolicName();
    
   }
@@ -9979,20 +9996,20 @@ CypherParser::OC_LiteralContext* CypherParser::oC_Literal() {
     exitRule();
   });
   try {
-    setState(1509);
+    setState(1519);
     _errHandler->sync(this);
     switch (_input->LA(1)) {
       case CypherParser::TRUE:
       case CypherParser::FALSE: {
         enterOuterAlt(_localctx, 1);
-        setState(1503);
+        setState(1513);
         oC_BooleanLiteral();
         break;
       }
 
       case CypherParser::NULL_: {
         enterOuterAlt(_localctx, 2);
-        setState(1504);
+        setState(1514);
         match(CypherParser::NULL_);
         break;
       }
@@ -10003,28 +10020,28 @@ CypherParser::OC_LiteralContext* CypherParser::oC_Literal() {
       case CypherParser::ExponentDecimalReal:
       case CypherParser::RegularDecimalReal: {
         enterOuterAlt(_localctx, 3);
-        setState(1505);
+        setState(1515);
         oC_NumberLiteral();
         break;
       }
 
       case CypherParser::StringLiteral: {
         enterOuterAlt(_localctx, 4);
-        setState(1506);
+        setState(1516);
         match(CypherParser::StringLiteral);
         break;
       }
 
       case CypherParser::T__7: {
         enterOuterAlt(_localctx, 5);
-        setState(1507);
+        setState(1517);
         oC_ListLiteral();
         break;
       }
 
       case CypherParser::T__23: {
         enterOuterAlt(_localctx, 6);
-        setState(1508);
+        setState(1518);
         oC_MapLiteral();
         break;
       }
@@ -10084,7 +10101,7 @@ CypherParser::OC_BooleanLiteralContext* CypherParser::oC_BooleanLiteral() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1511);
+    setState(1521);
     _la = _input->LA(1);
     if (!(_la == CypherParser::TRUE
 
@@ -10145,13 +10162,13 @@ CypherParser::OC_NumberLiteralContext* CypherParser::oC_NumberLiteral() {
     exitRule();
   });
   try {
-    setState(1515);
+    setState(1525);
     _errHandler->sync(this);
     switch (_input->LA(1)) {
       case CypherParser::ExponentDecimalReal:
       case CypherParser::RegularDecimalReal: {
         enterOuterAlt(_localctx, 1);
-        setState(1513);
+        setState(1523);
         oC_DoubleLiteral();
         break;
       }
@@ -10160,7 +10177,7 @@ CypherParser::OC_NumberLiteralContext* CypherParser::oC_NumberLiteral() {
       case CypherParser::DecimalInteger:
       case CypherParser::OctalInteger: {
         enterOuterAlt(_localctx, 2);
-        setState(1514);
+        setState(1524);
         oC_IntegerLiteral();
         break;
       }
@@ -10224,7 +10241,7 @@ CypherParser::OC_IntegerLiteralContext* CypherParser::oC_IntegerLiteral() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1517);
+    setState(1527);
     _la = _input->LA(1);
     if (!(((((_la - 97) & ~ 0x3fULL) == 0) &&
       ((1ULL << (_la - 97)) & 7) != 0))) {
@@ -10286,7 +10303,7 @@ CypherParser::OC_DoubleLiteralContext* CypherParser::oC_DoubleLiteral() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1519);
+    setState(1529);
     _la = _input->LA(1);
     if (!(_la == CypherParser::ExponentDecimalReal
 
@@ -10357,63 +10374,63 @@ CypherParser::OC_ListLiteralContext* CypherParser::oC_ListLiteral() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1521);
+    setState(1531);
     match(CypherParser::T__7);
-    setState(1523);
+    setState(1533);
     _errHandler->sync(this);
 
     _la = _input->LA(1);
     if (_la == CypherParser::SP) {
-      setState(1522);
+      setState(1532);
       match(CypherParser::SP);
     }
-    setState(1542);
+    setState(1552);
     _errHandler->sync(this);
 
     _la = _input->LA(1);
     if ((((_la & ~ 0x3fULL) == 0) &&
       ((1ULL << _la) & 140737573028160) != 0) || ((((_la - 73) & ~ 0x3fULL) == 0) &&
       ((1ULL << (_la - 73)) & 10977644618987555) != 0)) {
-      setState(1525);
+      setState(1535);
       oC_Expression();
-      setState(1527);
+      setState(1537);
       _errHandler->sync(this);
 
       _la = _input->LA(1);
       if (_la == CypherParser::SP) {
-        setState(1526);
+        setState(1536);
         match(CypherParser::SP);
       }
-      setState(1539);
+      setState(1549);
       _errHandler->sync(this);
       _la = _input->LA(1);
       while (_la == CypherParser::T__1) {
-        setState(1529);
+        setState(1539);
         match(CypherParser::T__1);
-        setState(1531);
-        _errHandler->sync(this);
-
-        _la = _input->LA(1);
-        if (_la == CypherParser::SP) {
-          setState(1530);
-          match(CypherParser::SP);
-        }
-        setState(1533);
-        oC_Expression();
-        setState(1535);
-        _errHandler->sync(this);
-
-        _la = _input->LA(1);
-        if (_la == CypherParser::SP) {
-          setState(1534);
-          match(CypherParser::SP);
-        }
         setState(1541);
+        _errHandler->sync(this);
+
+        _la = _input->LA(1);
+        if (_la == CypherParser::SP) {
+          setState(1540);
+          match(CypherParser::SP);
+        }
+        setState(1543);
+        oC_Expression();
+        setState(1545);
+        _errHandler->sync(this);
+
+        _la = _input->LA(1);
+        if (_la == CypherParser::SP) {
+          setState(1544);
+          match(CypherParser::SP);
+        }
+        setState(1551);
         _errHandler->sync(this);
         _la = _input->LA(1);
       }
     }
-    setState(1544);
+    setState(1554);
     match(CypherParser::T__8);
    
   }
@@ -10483,103 +10500,103 @@ CypherParser::OC_MapLiteralContext* CypherParser::oC_MapLiteral() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1546);
+    setState(1556);
     match(CypherParser::T__23);
-    setState(1548);
+    setState(1558);
     _errHandler->sync(this);
 
     _la = _input->LA(1);
     if (_la == CypherParser::SP) {
-      setState(1547);
+      setState(1557);
       match(CypherParser::SP);
     }
-    setState(1583);
+    setState(1593);
     _errHandler->sync(this);
 
     _la = _input->LA(1);
     if ((((_la & ~ 0x3fULL) == 0) &&
       ((1ULL << _la) & -1729452625654448128) != 0) || ((((_la - 64) & ~ 0x3fULL) == 0) &&
       ((1ULL << (_la - 64)) & 5764466862855290879) != 0)) {
-      setState(1550);
-      oC_PropertyKeyName();
-      setState(1552);
-      _errHandler->sync(this);
-
-      _la = _input->LA(1);
-      if (_la == CypherParser::SP) {
-        setState(1551);
-        match(CypherParser::SP);
-      }
-      setState(1554);
-      match(CypherParser::T__9);
-      setState(1556);
-      _errHandler->sync(this);
-
-      _la = _input->LA(1);
-      if (_la == CypherParser::SP) {
-        setState(1555);
-        match(CypherParser::SP);
-      }
-      setState(1558);
-      oC_Expression();
       setState(1560);
+      oC_PropertyKeyName();
+      setState(1562);
       _errHandler->sync(this);
 
       _la = _input->LA(1);
       if (_la == CypherParser::SP) {
-        setState(1559);
+        setState(1561);
         match(CypherParser::SP);
       }
-      setState(1580);
+      setState(1564);
+      match(CypherParser::T__9);
+      setState(1566);
+      _errHandler->sync(this);
+
+      _la = _input->LA(1);
+      if (_la == CypherParser::SP) {
+        setState(1565);
+        match(CypherParser::SP);
+      }
+      setState(1568);
+      oC_Expression();
+      setState(1570);
+      _errHandler->sync(this);
+
+      _la = _input->LA(1);
+      if (_la == CypherParser::SP) {
+        setState(1569);
+        match(CypherParser::SP);
+      }
+      setState(1590);
       _errHandler->sync(this);
       _la = _input->LA(1);
       while (_la == CypherParser::T__1) {
-        setState(1562);
-        match(CypherParser::T__1);
-        setState(1564);
-        _errHandler->sync(this);
-
-        _la = _input->LA(1);
-        if (_la == CypherParser::SP) {
-          setState(1563);
-          match(CypherParser::SP);
-        }
-        setState(1566);
-        oC_PropertyKeyName();
-        setState(1568);
-        _errHandler->sync(this);
-
-        _la = _input->LA(1);
-        if (_la == CypherParser::SP) {
-          setState(1567);
-          match(CypherParser::SP);
-        }
-        setState(1570);
-        match(CypherParser::T__9);
         setState(1572);
-        _errHandler->sync(this);
-
-        _la = _input->LA(1);
-        if (_la == CypherParser::SP) {
-          setState(1571);
-          match(CypherParser::SP);
-        }
+        match(CypherParser::T__1);
         setState(1574);
-        oC_Expression();
-        setState(1576);
         _errHandler->sync(this);
 
         _la = _input->LA(1);
         if (_la == CypherParser::SP) {
-          setState(1575);
+          setState(1573);
           match(CypherParser::SP);
         }
+        setState(1576);
+        oC_PropertyKeyName();
+        setState(1578);
+        _errHandler->sync(this);
+
+        _la = _input->LA(1);
+        if (_la == CypherParser::SP) {
+          setState(1577);
+          match(CypherParser::SP);
+        }
+        setState(1580);
+        match(CypherParser::T__9);
         setState(1582);
+        _errHandler->sync(this);
+
+        _la = _input->LA(1);
+        if (_la == CypherParser::SP) {
+          setState(1581);
+          match(CypherParser::SP);
+        }
+        setState(1584);
+        oC_Expression();
+        setState(1586);
+        _errHandler->sync(this);
+
+        _la = _input->LA(1);
+        if (_la == CypherParser::SP) {
+          setState(1585);
+          match(CypherParser::SP);
+        }
+        setState(1592);
         _errHandler->sync(this);
         _la = _input->LA(1);
       }
     }
-    setState(1585);
+    setState(1595);
     match(CypherParser::T__24);
    
   }
@@ -10628,7 +10645,7 @@ CypherParser::OC_PropertyKeyNameContext* CypherParser::oC_PropertyKeyName() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1587);
+    setState(1597);
     oC_SchemaName();
    
   }
@@ -10681,9 +10698,9 @@ CypherParser::OC_ParameterContext* CypherParser::oC_Parameter() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1589);
+    setState(1599);
     match(CypherParser::T__25);
-    setState(1592);
+    setState(1602);
     _errHandler->sync(this);
     switch (_input->LA(1)) {
       case CypherParser::SHORTESTPATH:
@@ -10697,13 +10714,13 @@ CypherParser::OC_ParameterContext* CypherParser::oC_Parameter() {
       case CypherParser::EXTRACT:
       case CypherParser::UnescapedSymbolicName:
       case CypherParser::EscapedSymbolicName: {
-        setState(1590);
+        setState(1600);
         oC_SymbolicName();
         break;
       }
 
       case CypherParser::DecimalInteger: {
-        setState(1591);
+        setState(1601);
         match(CypherParser::DecimalInteger);
         break;
       }
@@ -10761,7 +10778,7 @@ CypherParser::OC_SchemaNameContext* CypherParser::oC_SchemaName() {
     exitRule();
   });
   try {
-    setState(1596);
+    setState(1606);
     _errHandler->sync(this);
     switch (_input->LA(1)) {
       case CypherParser::SHORTESTPATH:
@@ -10776,7 +10793,7 @@ CypherParser::OC_SchemaNameContext* CypherParser::oC_SchemaName() {
       case CypherParser::UnescapedSymbolicName:
       case CypherParser::EscapedSymbolicName: {
         enterOuterAlt(_localctx, 1);
-        setState(1594);
+        setState(1604);
         oC_SymbolicName();
         break;
       }
@@ -10835,7 +10852,7 @@ CypherParser::OC_SchemaNameContext* CypherParser::oC_SchemaName() {
       case CypherParser::ADD:
       case CypherParser::DROP: {
         enterOuterAlt(_localctx, 2);
-        setState(1595);
+        setState(1605);
         oC_ReservedWord();
         break;
       }
@@ -11099,7 +11116,7 @@ CypherParser::OC_ReservedWordContext* CypherParser::oC_ReservedWord() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1598);
+    setState(1608);
     _la = _input->LA(1);
     if (!((((_la & ~ 0x3fULL) == 0) &&
       ((1ULL << _la) & -1729452625654448128) != 0) || ((((_la - 64) & ~ 0x3fULL) == 0) &&
@@ -11198,7 +11215,7 @@ CypherParser::OC_SymbolicNameContext* CypherParser::oC_SymbolicName() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1600);
+    setState(1610);
     _la = _input->LA(1);
     if (!(((((_la - 73) & ~ 0x3fULL) == 0) &&
       ((1ULL << (_la - 73)) & 10977524227772419) != 0))) {
@@ -11252,7 +11269,7 @@ CypherParser::OC_LeftArrowHeadContext* CypherParser::oC_LeftArrowHead() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1602);
+    setState(1612);
     _la = _input->LA(1);
     if (!((((_la & ~ 0x3fULL) == 0) &&
       ((1ULL << _la) & 2013282304) != 0))) {
@@ -11306,7 +11323,7 @@ CypherParser::OC_RightArrowHeadContext* CypherParser::oC_RightArrowHead() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1604);
+    setState(1614);
     _la = _input->LA(1);
     if (!((((_la & ~ 0x3fULL) == 0) &&
       ((1ULL << _la) & 32212287488) != 0))) {
@@ -11360,7 +11377,7 @@ CypherParser::OC_DashContext* CypherParser::oC_Dash() {
   });
   try {
     enterOuterAlt(_localctx, 1);
-    setState(1606);
+    setState(1616);
     _la = _input->LA(1);
     if (!((((_la & ~ 0x3fULL) == 0) &&
       ((1ULL << _la) & 70334384963584) != 0))) {
