@@ -5,7 +5,7 @@ EXT_NAME=duckgql
 EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 
 # DuckDB 2.0 source builds use a development ABI unless explicitly versioned.
-DUCKDB_EXPLICIT_VERSION ?= v2.0.0
+DUCKDB_EXPLICIT_VERSION ?= v2.0.1
 EXT_FLAGS += -DDUCKDB_EXPLICIT_VERSION=$(DUCKDB_EXPLICIT_VERSION) -DCMAKE_CXX_STANDARD=17
 
 # Include the Makefile from extension-ci-tools

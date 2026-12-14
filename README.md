@@ -5,7 +5,7 @@
 
 [Documentation](https://duckgql.com/docs/) · [Browser Playground](https://duckgql.com/) · [ISO GQL Conformance](test/conformance/iso-gql-2024.tsv)
 
-**DuckGQL** is an embedded property-graph engine for **DuckDB v2.0.0**, written in C++17. It compiles both **[ISO/IEC 39075:2024 GQL](https://www.iso.org/standard/76120.html)** and **openCypher** through a single logical IR and cost-based optimizer onto partitioned columnar tables, a persistent typed CSR accelerator, and DuckDB's parallel vectorized execution engine.
+**DuckGQL** is an embedded property-graph engine for **DuckDB v2.0.1**, written in C++17. It compiles both **[ISO/IEC 39075:2024 GQL](https://www.iso.org/standard/76120.html)** and **openCypher** through a single logical IR and cost-based optimizer onto partitioned columnar tables, a persistent typed CSR accelerator, and DuckDB's parallel vectorized execution engine.
 
 ---
 
@@ -125,7 +125,7 @@ OPTIONS (SNAPSHOT_POLICY 'LIVE', ACCESS_MODE 'READ_WRITE');
 
 ## Build & Test
 
-Requires **Git**, **CMake**, **C++17**, **Python 3**, and **Make** (targets DuckDB `v2.0.0` and ANTLR `4.13.2`):
+Requires **Git**, **CMake**, **C++17**, **Python 3**, and **Make** (targets DuckDB `v2.0.1` and ANTLR `4.13.2`):
 
 ```sh
 git clone --recurse-submodules https://github.com/rahul-iyer/duckdb-gql.git

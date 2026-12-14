@@ -175,7 +175,7 @@
   <text x="28" y="614" class="lname">Engine</text>
 
   <rect x="156" y="554" width="776" height="96" class="box" fill="#0f172a" stroke="#334155" stroke-width="1.5" />
-  <text x="544" y="580" class="box-title-w">DuckDB v2.0.0 Vectorized Execution Engine</text>
+  <text x="544" y="580" class="box-title-w">DuckDB Vectorized Execution Engine</text>
   <text x="544" y="597" class="box-sub-w">In-Process Analytical Runtime · ACID MVCC Transactions · Columnar Storage</text>
 
   <rect x="176" y="610" width="174" height="28" rx="5" fill="#1e293b" stroke="#475569" />
