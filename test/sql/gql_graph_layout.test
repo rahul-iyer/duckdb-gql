@@ -4,6 +4,9 @@
 
 require duckgql
 
+statement ok
+SET gql_managed_storage = 'wide'
+
 # Comments load first and posts last, so Message vertices occupy two separate ID ranges.
 statement ok
 COPY (SELECT ":ID", ":LABEL", ":ID" AS "name:string" FROM (VALUES

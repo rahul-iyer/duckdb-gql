@@ -5,6 +5,9 @@
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 COPY (SELECT i AS ":ID", 'Node' AS ":LABEL" FROM range(1, 4098) t(i))
 TO '__TEST_DIR__/vlp_chain_nodes.csv' (HEADER)
 

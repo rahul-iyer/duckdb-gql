@@ -722,7 +722,12 @@ static void MaterializeTypedGraph(Connection &connection, uint64_t graph_id, con
 			if (!element.type_name.empty()) {
 				node_alias_index[StringUtil::Lower(element.type_name)] = v_idx;
 			}
-			vertex_specs.push_back({qualified, "__gql_id", element.labels, "", "", 0, 0});
+			vector<string> lower_labels;
+			lower_labels.reserve(element.labels.size());
+			for (const auto &lbl : element.labels) {
+				lower_labels.push_back(StringUtil::Lower(lbl));
+			}
+			vertex_specs.push_back({qualified, "__gql_id", std::move(lower_labels), "", "", 0, 0});
 			v_idx++;
 		}
 		if (vertex_specs.empty()) {
@@ -756,8 +761,13 @@ static void MaterializeTypedGraph(Connection &connection, uint64_t graph_id, con
 			if (dst_it != node_alias_index.end()) {
 				dst_idx = dst_it->second;
 			}
-			edge_specs.push_back(
-			    {qualified, "__gql_edge_id", element.labels, "__gql_source_id", "__gql_target_id", src_idx, dst_idx});
+			vector<string> lower_labels;
+			lower_labels.reserve(element.labels.size());
+			for (const auto &lbl : element.labels) {
+				lower_labels.push_back(StringUtil::Lower(lbl));
+			}
+			edge_specs.push_back({qualified, "__gql_edge_id", std::move(lower_labels), "__gql_source_id",
+			                      "__gql_target_id", src_idx, dst_idx});
 			e_idx++;
 		}
 		if (edge_specs.empty()) {
@@ -1839,7 +1849,7 @@ static void CreateGraph(ClientContext &context, TableFunctionInput &input, DataC
 		if (data.referenced) {
 			GqlAttachReferencedGraphTables(connection, data.graph_name, data.referenced_mapping);
 		} else if (typed) {
-			string managed_storage = "wide";
+			string managed_storage = "partitioned";
 			context.TryGetCurrentSetting("gql_managed_storage", managed_storage);
 			MaterializeTypedGraph(connection, graph_id, data.graph_name, elements,
 			                      !copy_data && managed_storage == "partitioned");

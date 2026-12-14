@@ -1043,10 +1043,14 @@ static unique_ptr<TableRef> EdgeEndpointCheckBindReplace(ClientContext &context,
 		sql = "SELECT NULL::VARCHAR AS edge_type WHERE false";
 	} else {
 		auto vertex_key = GqlQuoteIdentifier(graph.vertex.key_column);
-		sql = "SELECT e." + GqlQuoteIdentifier(graph.edge.label_column) + " AS edge_type FROM " +
-		      QualifiedTableName(graph.edge) + " e JOIN " + QualifiedTableName(graph.vertex) + " s ON s." + vertex_key +
-		      " = " + edge_source + " JOIN " + QualifiedTableName(graph.vertex) + " t ON t." + vertex_key + " = " +
-		      edge_target + " WHERE (" + StringUtil::Join(touched, " OR ") + ") AND NOT (" + allowed + ")";
+		auto edge_source_ref =
+		    graph.edge.IsPartitionedManaged() ? "(" + graph.edge.relation_sql + ")" : QualifiedTableName(graph.edge);
+		auto vertex_source_ref =
+		    graph.vertex.IsPartitionedManaged() ? "(" + graph.vertex.relation_sql + ")" : QualifiedTableName(graph.vertex);
+		sql = "SELECT e." + GqlQuoteIdentifier(graph.edge.label_column) + " AS edge_type FROM " + edge_source_ref +
+		      " e JOIN " + vertex_source_ref + " s ON s." + vertex_key + " = " + edge_source + " JOIN " +
+		      vertex_source_ref + " t ON t." + vertex_key + " = " + edge_target + " WHERE (" +
+		      StringUtil::Join(touched, " OR ") + ") AND NOT (" + allowed + ")";
 	}
 	auto parser = Parser::GetBuiltinParser();
 	parser.ParseQuery(sql);
@@ -2192,13 +2196,20 @@ struct PartitionedWriter {
 		statements.push_back(DropSnapshot(ControlSnapshotName(command_id)));
 	}
 
-	vector<unique_ptr<SQLStatement>> Finish(unique_ptr<SQLStatement> final_result = nullptr) {
+	vector<unique_ptr<SQLStatement>> Finish(unique_ptr<SQLStatement> final_result = nullptr,
+	                                        const string &version_snapshot = "", bool bump_version = true) {
 		vector<unique_ptr<SQLStatement>> result;
 		for (auto &statement : statements) {
 			result.push_back(std::move(statement));
 		}
 		statements.clear();
-		result.push_back(UpdateGraphVersionAlways());
+		if (bump_version) {
+			if (!version_snapshot.empty()) {
+				result.push_back(UpdateGraphVersion(version_snapshot));
+			} else {
+				result.push_back(UpdateGraphVersionAlways());
+			}
+		}
 		if (final_result) {
 			result.push_back(std::move(final_result));
 			for (const auto &name : temporaries) {
@@ -2448,6 +2459,8 @@ vector<unique_ptr<SQLStatement>> GqlLowerPartitionedInsert(const GqlTableGraphBi
 		           StringUtil::Join(vals, ", ") + " FROM " + ids_table + " AS ids");
 	}
 
+	vector<string> edge_columns;
+	vector<string> edge_labels[2];
 	for (idx_t i = 0; i < insert.edges.size(); i++) {
 		const auto &edge = insert.edges[i];
 		const auto &part = *edge_parts[i];
@@ -2467,7 +2480,13 @@ vector<unique_ptr<SQLStatement>> GqlLowerPartitionedInsert(const GqlTableGraphBi
 		}
 		writer.Add("INSERT INTO " + PartitionTable(part) + " (" + StringUtil::Join(cols, ", ") + ") SELECT " +
 		           StringUtil::Join(vals, ", ") + " FROM " + ids_table + " AS ids");
+		edge_columns.push_back("e" + to_string(i));
+		for (const auto &label : edge.labels) {
+			edge_labels[edge.undirected ? 0 : 1].push_back(label.value);
+		}
 	}
+	CheckEdgeEndpoints(writer.statements, "_" + writer.command_id + "_ids", edge_columns, {}, edge_labels[0],
+	                   edge_labels[1]);
 
 	if (!insert.return_projections.empty()) {
 		vector<string> select_items;
@@ -2599,6 +2618,8 @@ vector<unique_ptr<SQLStatement>> GqlLowerPartitionedMatchInsert(const GqlTableGr
 		           StringUtil::Join(vals, ", ") + " FROM " + rows_table + " AS gql_rows");
 	}
 
+	vector<string> edge_columns;
+	vector<string> edge_labels[2];
 	for (idx_t i = 0; i < insert.edges.size(); i++) {
 		const auto &e = insert.edges[i];
 		const auto &part = *edge_parts[i];
@@ -2616,7 +2637,13 @@ vector<unique_ptr<SQLStatement>> GqlLowerPartitionedMatchInsert(const GqlTableGr
 		}
 		writer.Add("INSERT INTO " + PartitionTable(part) + " (" + StringUtil::Join(cols, ", ") + ") SELECT " +
 		           StringUtil::Join(vals, ", ") + " FROM " + rows_table + " AS gql_rows");
+		edge_columns.push_back("__gql_new_e_" + to_string(i));
+		for (const auto &label : e.labels) {
+			edge_labels[e.undirected ? 0 : 1].push_back(label);
+		}
 	}
+	CheckEdgeEndpoints(writer.statements, "_" + writer.command_id + "_rows", edge_columns, {}, edge_labels[0],
+	                   edge_labels[1]);
 
 	return writer.Finish();
 }
@@ -2749,7 +2776,19 @@ vector<unique_ptr<SQLStatement>> GqlLowerPartitionedMutation(const GqlTableGraph
 			           " = gql_s." + target_col);
 		}
 	}
-	return writer.Finish();
+	bool any_write = delete_program;
+	if (!delete_program) {
+		for (idx_t index = 0; index < mutations.size(); index++) {
+			const auto &mutation = mutations[index];
+			if (mutation.type != GqlMutationType::MERGE_PROPERTIES &&
+			    mutation.type != GqlMutationType::SET_LABEL &&
+			    mutation.type != GqlMutationType::REMOVE_LABEL) {
+				any_write = true;
+				break;
+			}
+		}
+	}
+	return writer.Finish(nullptr, snapshot_name, any_write);
 }
 
 vector<unique_ptr<SQLStatement>> GqlLowerPartitionedMerge(const GqlTableGraphBinding &graph,
@@ -2758,25 +2797,82 @@ vector<unique_ptr<SQLStatement>> GqlLowerPartitionedMerge(const GqlTableGraphBin
 	for (const auto &l : merge.vertex.labels) {
 		labels.push_back(l.value);
 	}
-	const auto &part = FindExactVertexPartition(graph, labels);
+	const auto &exact_part = FindExactVertexPartition(graph, labels);
+	auto matching_parts = graph.vertex.MatchingManagedPartitions(StringUtil::Join(labels, ";"));
 	PartitionedWriter writer(graph.graph_id, "gql_part_merge_");
 	writer.Begin();
 	const auto v_fallback = "graph_" + to_string(graph.graph_id) + "_vertex_id_seq";
 
-	vector<string> conditions;
-	vector<string> insert_cols {GqlQuoteIdentifier(part.key_column)};
-	vector<string> insert_vals {"src.__gql_new_id"};
+	auto build_part_conditions = [&](const GqlManagedPartition &part, bool &all_mapped) {
+		vector<string> conds;
+		all_mapped = true;
+		for (const auto &prop : merge.vertex.properties) {
+			auto *col = PartitionColumn(part, prop.name.value);
+			if (!col) {
+				auto lit = MergeLiteralValue(prop.value);
+				if (!lit.IsNull()) {
+					all_mapped = false;
+					return conds;
+				}
+				continue;
+			}
+			conds.push_back("tgt." + GqlQuoteIdentifier(*col) + " IS NOT DISTINCT FROM " +
+			                MergeLiteralValue(prop.value).ToSQLString());
+		}
+		return conds;
+	};
+
+	vector<string> found_queries;
+	for (const auto *part_ptr : matching_parts) {
+		bool all_mapped = true;
+		auto conds = build_part_conditions(*part_ptr, all_mapped);
+		if (!all_mapped) {
+			continue;
+		}
+		auto where_clause = conds.empty() ? string("true") : StringUtil::Join(conds, " AND ");
+		found_queries.push_back("(SELECT 1 AS hit FROM " + PartitionTable(*part_ptr) + " AS tgt WHERE " + where_clause +
+		                        " LIMIT 1)");
+	}
+	auto found_table = writer.Temporary("found");
+	if (found_queries.empty()) {
+		writer.Add("CREATE TEMP TABLE " + found_table + " AS SELECT 1 AS hit WHERE false");
+	} else {
+		writer.Add("CREATE TEMP TABLE " + found_table + " AS SELECT 1 AS hit FROM (" +
+		           StringUtil::Join(found_queries, " UNION ALL ") + ") AS m LIMIT 1");
+	}
+
+	if (!merge.on_match_properties.empty()) {
+		for (const auto *part_ptr : matching_parts) {
+			bool all_mapped = true;
+			auto conds = build_part_conditions(*part_ptr, all_mapped);
+			if (!all_mapped) {
+				continue;
+			}
+			vector<string> match_updates;
+			for (const auto &prop : merge.on_match_properties) {
+				auto *col = PartitionColumn(*part_ptr, prop.name.value);
+				if (!col) {
+					throw BinderException("Property '%s' is not mapped for vertex partition %s.%s", prop.name.value,
+					                      part_ptr->schema_name, part_ptr->table_name);
+				}
+				match_updates.push_back(GqlQuoteIdentifier(*col) + " = " + MergeLiteralValue(prop.value).ToSQLString());
+			}
+			auto where_clause = conds.empty() ? string("true") : StringUtil::Join(conds, " AND ");
+			writer.Add("UPDATE " + PartitionTable(*part_ptr) + " AS tgt SET " + StringUtil::Join(match_updates, ", ") +
+			           " WHERE " + where_clause);
+		}
+	}
+
+	vector<string> insert_cols {GqlQuoteIdentifier(exact_part.key_column)};
+	vector<string> insert_vals {PartitionNextIdExpr(exact_part, v_fallback)};
 	unordered_map<string, idx_t> insert_col_pos;
-	auto add_insert_prop = [&](const GqlPropertyAssignment &prop, bool add_match_cond) {
-		auto *col = PartitionColumn(part, prop.name.value);
+	auto add_insert_prop = [&](const GqlPropertyAssignment &prop) {
+		auto *col = PartitionColumn(exact_part, prop.name.value);
 		if (!col) {
 			throw BinderException("Property '%s' is not mapped for vertex partition %s.%s", prop.name.value,
-			                      part.schema_name, part.table_name);
+			                      exact_part.schema_name, exact_part.table_name);
 		}
 		auto lit = MergeLiteralValue(prop.value).ToSQLString();
-		if (add_match_cond) {
-			conditions.push_back("tgt." + GqlQuoteIdentifier(*col) + " IS NOT DISTINCT FROM " + lit);
-		}
 		auto lower = StringUtil::Lower(*col);
 		auto it = insert_col_pos.find(lower);
 		if (it != insert_col_pos.end()) {
@@ -2788,29 +2884,13 @@ vector<unique_ptr<SQLStatement>> GqlLowerPartitionedMerge(const GqlTableGraphBin
 		}
 	};
 	for (const auto &prop : merge.vertex.properties) {
-		add_insert_prop(prop, true);
+		add_insert_prop(prop);
 	}
 	for (const auto &prop : merge.on_create_properties) {
-		add_insert_prop(prop, false);
+		add_insert_prop(prop);
 	}
-	vector<string> match_updates;
-	for (const auto &prop : merge.on_match_properties) {
-		auto *col = PartitionColumn(part, prop.name.value);
-		if (!col) {
-			throw BinderException("Property '%s' is not mapped for vertex partition %s.%s", prop.name.value,
-			                      part.schema_name, part.table_name);
-		}
-		match_updates.push_back(GqlQuoteIdentifier(*col) + " = " + MergeLiteralValue(prop.value).ToSQLString());
-	}
-	auto on_clause = conditions.empty() ? string("true") : StringUtil::Join(conditions, " AND ");
-	string sql = "MERGE INTO " + PartitionTable(part) + " AS tgt USING (SELECT " + PartitionNextIdExpr(part, v_fallback) +
-	             " AS __gql_new_id) AS src ON " + on_clause;
-	if (!match_updates.empty()) {
-		sql += " WHEN MATCHED THEN UPDATE SET " + StringUtil::Join(match_updates, ", ");
-	}
-	sql += " WHEN NOT MATCHED THEN INSERT (" + StringUtil::Join(insert_cols, ", ") + ") VALUES (" +
-	       StringUtil::Join(insert_vals, ", ") + ")";
-	writer.Add(std::move(sql));
+	writer.Add("INSERT INTO " + PartitionTable(exact_part) + " (" + StringUtil::Join(insert_cols, ", ") + ") SELECT " +
+	           StringUtil::Join(insert_vals, ", ") + " WHERE NOT EXISTS (SELECT 1 FROM " + found_table + ")");
 	return writer.Finish();
 }
 

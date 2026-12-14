@@ -1059,7 +1059,8 @@ static unique_ptr<TableRef> TypedEdgeScan(const GqlTableGraphBinding &graph, con
                                           const string &alias, const string &type,
                                           const vector<GqlIdRange> *source_ranges, const string &source_labels,
                                           const vector<GqlIdRange> *target_ranges, const string &target_labels,
-                                          bool sized, bool source_exact = true, bool target_exact = true) {
+                                          bool sized, bool source_exact = true, bool target_exact = true,
+                                          const vector<string> &required_columns = {}) {
 	const auto estimate = layout.EdgeEstimate(type, source_ranges ? source_labels : string(),
 	                                          target_ranges ? target_labels : string(), source_exact, target_exact);
 	if (graph.edge.IsPartitionedManaged() && graph.vertex.IsPartitionedManaged()) {
@@ -1086,27 +1087,36 @@ static unique_ptr<TableRef> TypedEdgeScan(const GqlTableGraphBinding &graph, con
 			matched.push_back(ep);
 		}
 		if (matched.size() == 1) {
-			const auto &ep = *matched[0];
-			if (sized) {
-				vector<unique_ptr<ParsedExpression>> arguments;
-				arguments.push_back(Constant(Value(ep.catalog_name)));
-				arguments.push_back(Constant(Value(ep.schema_name)));
-				arguments.push_back(Constant(Value(ep.table_name)));
-				arguments.push_back(Constant(Value::DOUBLE(estimate.edges)));
-				arguments.push_back(Constant(Value::LIST(
-				    LogicalType::VARCHAR, {Value(ep.source_column), Value(ep.target_column), Value(ep.key_column)})));
-				arguments.push_back(Constant(Value::LIST(
-				    LogicalType::DOUBLE,
-				    {Value::DOUBLE(estimate.sources), Value::DOUBLE(estimate.targets), Value::DOUBLE(estimate.edges)})));
-				auto function = make_uniq<TableFunctionRef>();
-				function->function = make_uniq<FunctionExpression>("gql_element_scan", std::move(arguments));
-				function->alias = Identifier(alias);
-				return std::move(function);
+			bool all_native = true;
+			for (const auto &col : required_columns) {
+				if (!PartitionHasColumn(*matched[0], col, false)) {
+					all_native = false;
+					break;
+				}
 			}
-			auto result = make_uniq<BaseTableRef>();
-			result->SetQualifiedName(Identifier(ep.catalog_name), Identifier(ep.schema_name), Identifier(ep.table_name));
-			result->alias = Identifier(alias);
-			return std::move(result);
+			if (all_native) {
+				const auto &ep = *matched[0];
+				if (sized) {
+					vector<unique_ptr<ParsedExpression>> arguments;
+					arguments.push_back(Constant(Value(ep.catalog_name)));
+					arguments.push_back(Constant(Value(ep.schema_name)));
+					arguments.push_back(Constant(Value(ep.table_name)));
+					arguments.push_back(Constant(Value::DOUBLE(estimate.edges)));
+					arguments.push_back(Constant(Value::LIST(
+					    LogicalType::VARCHAR, {Value(ep.source_column), Value(ep.target_column), Value(ep.key_column)})));
+					arguments.push_back(Constant(Value::LIST(
+					    LogicalType::DOUBLE,
+					    {Value::DOUBLE(estimate.sources), Value::DOUBLE(estimate.targets), Value::DOUBLE(estimate.edges)})));
+					auto function = make_uniq<TableFunctionRef>();
+					function->function = make_uniq<FunctionExpression>("gql_element_scan", std::move(arguments));
+					function->alias = Identifier(alias);
+					return std::move(function);
+				}
+				auto result = make_uniq<BaseTableRef>();
+				result->SetQualifiedName(Identifier(ep.catalog_name), Identifier(ep.schema_name), Identifier(ep.table_name));
+				result->alias = Identifier(alias);
+				return std::move(result);
+			}
 		}
 		return ManagedPartitionUnionTable(graph.edge, matched, false, alias);
 	}
@@ -1155,29 +1165,40 @@ static unique_ptr<ParsedExpression> ElementHasLabel(const string &table_alias, c
 // The vertices with every one of these labels, at the size the layout records for them. IDs
 // test the labels when they can; the label column does otherwise.
 static unique_ptr<TableRef> LabeledVertexScan(const GqlTableGraphBinding &graph, const GqlGraphLayout &layout,
-                                              const string &alias, const string &labels, bool sized) {
+                                              const string &alias, const string &labels, bool sized,
+                                              const vector<string> &required_columns = {}) {
 	const auto population = layout.LabelPopulation(labels);
 	if (graph.vertex.IsPartitionedManaged()) {
 		auto matched = graph.vertex.MatchingManagedPartitions(labels);
-		if (matched.size() == 1) {
-			const auto &vp = *matched[0];
-			if (sized) {
-				vector<unique_ptr<ParsedExpression>> arguments;
-				arguments.push_back(Constant(Value(vp.catalog_name)));
-				arguments.push_back(Constant(Value(vp.schema_name)));
-				arguments.push_back(Constant(Value(vp.table_name)));
-				arguments.push_back(Constant(Value::DOUBLE(population)));
-				arguments.push_back(Constant(Value::LIST(LogicalType::VARCHAR, {Value(vp.key_column)})));
-				arguments.push_back(Constant(Value::LIST(LogicalType::DOUBLE, {Value::DOUBLE(population)})));
-				auto function = make_uniq<TableFunctionRef>();
-				function->function = make_uniq<FunctionExpression>("gql_element_scan", std::move(arguments));
-				function->alias = Identifier(alias);
-				return std::move(function);
+		if (matched.size() == 1 && !required_columns.empty()) {
+			bool all_native = true;
+			for (const auto &col : required_columns) {
+				if (!PartitionHasColumn(*matched[0], col, true)) {
+					all_native = false;
+					break;
+				}
 			}
-			auto result = make_uniq<BaseTableRef>();
-			result->SetQualifiedName(Identifier(vp.catalog_name), Identifier(vp.schema_name), Identifier(vp.table_name));
-			result->alias = Identifier(alias);
-			return std::move(result);
+			if (all_native) {
+				const auto &vp = *matched[0];
+				if (sized) {
+					vector<unique_ptr<ParsedExpression>> arguments;
+					arguments.push_back(Constant(Value(vp.catalog_name)));
+					arguments.push_back(Constant(Value(vp.schema_name)));
+					arguments.push_back(Constant(Value(vp.table_name)));
+					arguments.push_back(Constant(Value::DOUBLE(population)));
+					arguments.push_back(Constant(Value::LIST(LogicalType::VARCHAR, {Value(vp.key_column)})));
+					arguments.push_back(Constant(Value::LIST(LogicalType::DOUBLE, {Value::DOUBLE(population)})));
+					auto function = make_uniq<TableFunctionRef>();
+					function->function = make_uniq<FunctionExpression>("gql_element_scan", std::move(arguments));
+					function->alias = Identifier(alias);
+					return std::move(function);
+				}
+				auto result = make_uniq<BaseTableRef>();
+				result->SetQualifiedName(Identifier(vp.catalog_name), Identifier(vp.schema_name),
+				                         Identifier(vp.table_name));
+				result->alias = Identifier(alias);
+				return std::move(result);
+			}
 		}
 		return ManagedPartitionUnionTable(graph.vertex, matched, true, alias);
 	}
@@ -3516,6 +3537,16 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 	                                      : scans_typed_edges() ? GqlTryGetGraphLayout(context, graph) : nullptr;
 	// Vertices with no source of their own; an edge's endpoint column is their identity.
 	vector<bool> id_only_vertex(match.binding_types.size(), false);
+	// Labels already enforced by a partitioned scan of a binding across earlier stages.
+	vector<string> partition_scanned_labels(match.binding_types.size());
+	auto label_spec_contains = [](const string &spec, const string &target) {
+		for (const auto &part : StringUtil::Split(spec, ';')) {
+			if (!part.empty() && StringUtil::CIEquals(part, target)) {
+				return true;
+			}
+		}
+		return false;
+	};
 	auto typed_edge = [&](const RelationalPatternElement &edge) {
 		return layout && !edge.quantified && edge.shortest == 0 && !edge.label.empty() &&
 		       edge.label.find(';') == string::npos;
@@ -3536,7 +3567,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		return true;
 	};
 	auto typed_edge_scan = [&](const string &alias, const RelationalPatternElement &edge, const string &left_labels,
-	                           const string &right_labels, bool &left_tested, bool &right_tested, bool sized) {
+	                           const string &right_labels, bool &left_tested, bool &right_tested, bool sized,
+	                           const vector<string> &required_columns = {}) {
 		vector<GqlIdRange> left_ranges, right_ranges;
 		left_tested = (left_tested || !left_labels.empty()) && layout->LabelRanges(left_labels, left_ranges);
 		right_tested = (right_tested || !right_labels.empty()) && layout->LabelRanges(right_labels, right_ranges);
@@ -3554,7 +3586,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		                               ? (edge.reverse ? &left_ranges : &right_ranges)
 		                               : nullptr;
 		return TypedEdgeScan(graph, *layout, alias, edge.label, source_ranges, source_labels, target_ranges,
-		                     target_labels, sized, source_exact, target_exact);
+		                     target_labels, sized, source_exact, target_exact, required_columns);
 	};
 
 	// Apply single-binding literal checks before dependent graph expansion.
@@ -4197,6 +4229,26 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						}
 					}
 				}
+				// If a later stage requires a label on this binding not covered by this stage's partition_labels,
+				// we must expose the label column so the later stage can test it.
+				if (t.IsPartitionedManaged() && !t.label_column.empty()) {
+					for (idx_t s = 0; s < match.match_stages.size(); s++) {
+						if (s == stage_index) {
+							continue;
+						}
+						for (const auto &pat : match.match_stages[s].patterns) {
+							for (const auto &el : pat.elements) {
+								if (el.binding_index == b_idx && !el.label.empty()) {
+									for (const auto &lbl : StringUtil::Split(el.label, ';')) {
+										if (!lbl.empty() && !label_spec_contains(partition_labels[b_idx], lbl)) {
+											cols.push_back(t.label_column);
+										}
+									}
+								}
+							}
+						}
+					}
+				}
 				// If the query projects the whole graph element (e.g. RETURN v), fall back to full schema.
 				for (const auto &program : match.projections) {
 					for (idx_t n = 0; n < program.node_types.size(); n++) {
@@ -4226,6 +4278,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					    graph.vertex.IsPartitionedManaged() ? partition_labels[binding_index] : string());
 					if (graph.vertex.IsPartitionedManaged()) {
 						typed_scan[binding_index] = true;
+						partition_scanned_labels[binding_index] = partition_labels[binding_index];
 					}
 				} else {
 					bool feeds_expansion = false;
@@ -4254,6 +4307,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					                            binding_required_columns(binding_index, false), materialize_fence);
 					if (graph.vertex.IsPartitionedManaged()) {
 						typed_scan[binding_index] = true;
+						partition_scanned_labels[binding_index] = partition_labels[binding_index];
 					}
 				}
 			} else if (path.type == GqlBindingAccessPathType::CSR_EXPANSION) {
@@ -4381,7 +4435,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 							source = typed_edge_scan(identities[binding_index].table_alias, pattern.elements[index],
 							                         stage_labels[pattern.elements[index - 1].binding_index],
 							                         stage_labels[pattern.elements[index + 1].binding_index],
-							                         left_tested, right_tested, stage_sized(stage_index));
+							                         left_tested, right_tested, stage_sized(stage_index),
+							                         binding_required_columns(binding_index, true));
 						}
 					}
 				}
@@ -4389,8 +4444,12 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				    stage_plan.introduced[binding_index] && !stage_labels[binding_index].empty() &&
 				    path.label_postings.empty() && !needs_full_partition_schema) {
 					source = LabeledVertexScan(graph, *layout, identities[binding_index].table_alias,
-					                           stage_labels[binding_index], stage_sized(stage_index));
+					                           stage_labels[binding_index], stage_sized(stage_index),
+					                           binding_required_columns(binding_index, false));
 					typed_scan[binding_index] = true;
+					if (graph.vertex.IsPartitionedManaged()) {
+						partition_scanned_labels[binding_index] = stage_labels[binding_index];
+					}
 				}
 				if (!source) {
 					if (table.IsPartitionedManaged() && (!had_typed_scan || needs_full_partition_schema)) {
@@ -4398,6 +4457,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						                                 identities[binding_index].table_alias,
 						                                 binding_required_columns(binding_index, is_edge));
 						typed_scan[binding_index] = true;
+						partition_scanned_labels[binding_index] = partition_labels[binding_index];
 					} else {
 						source = ElementTable(table, identities[binding_index].table_alias);
 					}
@@ -4516,6 +4576,10 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				}
 				const auto &table = element.type == GqlPatternElementType::EDGE ? graph.edge : graph.vertex;
 				for (const auto &label : StringUtil::Split(element.label, ';')) {
+					if (table.IsPartitionedManaged() &&
+					    label_spec_contains(partition_scanned_labels[element.binding_index], label)) {
+						continue;
+					}
 					const auto &postings = stage_plan.bindings[element.binding_index].label_postings;
 					bool posting_selected = false;
 					for (const auto &posting : postings) {

@@ -7,6 +7,9 @@ require duckgql
 load __TEST_DIR__/gql_csr_eviction.db
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 SET threads=2
 
 # Each vertex links to the next and to one further on, with two edge types so that labels take space too.

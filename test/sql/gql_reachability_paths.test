@@ -4,6 +4,9 @@
 
 require duckgql
 
+statement ok
+SET gql_managed_storage = 'wide'
+
 # 1 -> 2 -> 3 -> 4, a shortcut 1 -> 3, 4 -> 1 closes a cycle, and 1 -> 2 is doubled.
 # 6 -> 5 is out of reach of the others.
 statement ok

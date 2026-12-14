@@ -5,6 +5,9 @@
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 COPY (
     SELECT * FROM (VALUES
         ('p1', 'Ada', 42, 'Person;Engineer'),

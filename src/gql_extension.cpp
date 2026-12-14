@@ -292,8 +292,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("gql_optimizer", "Graph access planner: cost-based search (default) or legacy",
 	                          LogicalType::VARCHAR, Value("cost"), SetGqlOptimizer);
 	config.AddExtensionOption("gql_managed_storage",
-	                          "Managed graph physical layout: 'wide' (shared tables) or 'partitioned' (per-label tables)",
-	                          LogicalType::VARCHAR, Value("wide"), SetGqlManagedStorage);
+	                          "Managed graph physical layout: 'partitioned' (default, per-label tables) or 'wide' (shared tables)",
+	                          LogicalType::VARCHAR, Value("partitioned"), SetGqlManagedStorage);
 	config.AddExtensionOption("query_dialect", "Graph query language dialect: 'gql' (default) or 'cypher'",
 	                          LogicalType::VARCHAR, Value("gql"), SetQueryDialect);
 	config.AddExtensionOption("gql_graph_layout",

@@ -5,6 +5,9 @@
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 SET threads=1
 
 # These are the CSR planner's estimates. A pattern no predicate anchors reaches that planner only

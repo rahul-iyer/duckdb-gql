@@ -164,7 +164,7 @@ RETURN count(*)
 statement error
 INSERT (:Person {name: 'Missing id'})
 ----
-<REGEX>:.*CHECK constraint failed.*
+<REGEX>:.*(CHECK|NOT NULL) constraint failed.*
 
 statement error
 INSERT (:Other {id: 30, name: 'Unknown type'})

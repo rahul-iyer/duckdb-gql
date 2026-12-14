@@ -5,6 +5,9 @@
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 COPY (SELECT * FROM (VALUES (1,'P',10),(2,'P',20),(3,'P',30)) v(":ID",":LABEL","score:int")) TO '{TEST_DIR}/wide_nodes.csv' (HEADER)
 
 statement ok

@@ -4,6 +4,9 @@
 
 require duckgql
 
+statement ok
+SET gql_managed_storage = 'wide'
+
 # These plan-shape checks cover the legacy planner, which cost mode does not
 # always match on small fixtures.
 statement ok

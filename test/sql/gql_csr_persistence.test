@@ -6,6 +6,9 @@ require duckgql
 
 load __TEST_DIR__/gql_csr_persistence.db
 
+statement ok
+SET gql_managed_storage = 'wide'
+
 # 1 -> 2 -> ... -> 100000, so arrays are large enough for pages, and 100000 -> 1 closes a cycle.
 statement ok
 COPY (SELECT i AS ":ID", 'P' AS ":LABEL", i::INTEGER AS "id:int" FROM range(1, 100001) t(i)) TO '{TEST_DIR}/saved_nodes.csv' (HEADER)

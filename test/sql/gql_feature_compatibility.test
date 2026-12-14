@@ -8,6 +8,9 @@
 
 require duckgql
 
+statement ok
+SET gql_managed_storage = 'wide'
+
 # Source: tck/features/clauses/match-where/MatchWhere1.feature:33 [1] Filter node with node label predicate on multi variables with multiple bindings
 # Generated candidate; semantic review required before promotion.
 

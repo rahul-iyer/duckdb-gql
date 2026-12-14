@@ -4,6 +4,9 @@
 
 require duckgql
 
+statement ok
+SET gql_managed_storage = 'wide'
+
 require parquet
 
 statement ok

@@ -7,6 +7,9 @@ load __TEST_DIR__/gql_fanout_statistics.db
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 COPY (SELECT i::VARCHAR AS ":ID", i AS "id:int", 'Node' AS ":LABEL" FROM range(1,7) t(i)) TO '__TEST_DIR__/fanout_nodes.csv' (HEADER)
 
 statement ok

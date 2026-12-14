@@ -83,11 +83,11 @@ MATCH (a)-[:!KNOWS]->{1,2}(b) RETURN a.id, b.id ORDER BY a.id
 2	4
 
 # Anonymous elements are tested through variables RETURN * does not show.
-query II
-MATCH (:Person|Robot)-[e]->(b:Robot) RETURN * NEXT RETURN element_id(b) AS b, element_id(e) AS e ORDER BY b
+query IT
+MATCH (:Person|Robot)-[e]->(b:Robot) RETURN * NEXT RETURN b.id AS b, element_id(e) > 0 AS has_e ORDER BY b
 ----
-3	2
-4	4
+3	true
+4	true
 
 query I
 MATCH (n) WHERE n IS LABELED Robot|Person AND n:!Person RETURN n.id

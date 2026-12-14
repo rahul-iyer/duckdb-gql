@@ -77,7 +77,7 @@ INSERT (:Planet {name: 'Mars'})
 statement error
 INSERT (:Person {name: 'No id'})
 ----
-<REGEX>:.*CHECK constraint failed.*
+<REGEX>:.*(CHECK|NOT NULL) constraint failed.*
 
 query I
 SELECT graph_count FROM gql_graph_types() WHERE graph_type_name = 'social_type'

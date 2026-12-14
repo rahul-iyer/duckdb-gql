@@ -2039,6 +2039,33 @@ static bool PruneAndNarrowPartitionedBranch(GqlMatchStatement &branch, const Gql
 			continue;
 		}
 		if (el.label_expression || el.labels.empty()) {
+			// Replacing el.label_expression with vp.static_labels is only exact when no other
+			// vertex partition is a superset of vp.static_labels (e.g. Person vs Person&Robot).
+			bool unique_to_partition = true;
+			for (idx_t other_p = 0; other_p < pcount; other_p++) {
+				if (other_p == only_p) {
+					continue;
+				}
+				const auto &other = edge_types.vertex_partitions[other_p];
+				bool is_superset = true;
+				for (const auto &sl : vp.static_labels) {
+					bool has = false;
+					for (const auto &ol : other.static_labels) {
+						if (StringUtil::CIEquals(ol, sl)) {
+							has = true;
+							break;
+						}
+					}
+					if (!has) {
+						is_superset = false;
+						break;
+					}
+				}
+				if (is_superset) {
+					unique_to_partition = false;
+					break;
+				}
+			}
 			el.labels.clear();
 			for (const auto &sl : vp.static_labels) {
 				GqlIdentifier id;
@@ -2046,7 +2073,9 @@ static bool PruneAndNarrowPartitionedBranch(GqlMatchStatement &branch, const Gql
 				id.source = el.source;
 				el.labels.push_back(std::move(id));
 			}
-			el.label_expression.reset();
+			if (unique_to_partition) {
+				el.label_expression.reset();
+			}
 		}
 	}
 	return true;

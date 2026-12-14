@@ -5,6 +5,9 @@
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 CREATE GRAPH g {
     (Person :Person {id INT64 NOT NULL}),
     (Employee :Person&Employee {id INT64 NOT NULL}),

@@ -5,6 +5,9 @@
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 COPY (
     SELECT * FROM (VALUES
         ('1', 'airport', 'ATL', 'Atlanta'),

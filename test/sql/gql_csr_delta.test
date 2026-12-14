@@ -4,6 +4,9 @@
 
 require duckgql
 
+statement ok
+SET gql_managed_storage = 'wide'
+
 # 1 -> 2 -> 3, where 3 has label B and the rest have label A.
 statement ok
 COPY (SELECT * FROM (VALUES (1,'A',10),(2,'A',20),(3,'B',30)) v(":ID",":LABEL","score:int")) TO '{TEST_DIR}/delta_nodes.csv' (HEADER)

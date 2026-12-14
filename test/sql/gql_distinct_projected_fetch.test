@@ -5,6 +5,9 @@
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 COPY (
     SELECT i AS ":ID", i AS "id:int", 'node-' || i AS "name:string",
            repeat('unused', 200) AS "unused:string",

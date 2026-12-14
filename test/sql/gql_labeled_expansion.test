@@ -5,6 +5,9 @@
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 COPY (SELECT * FROM (VALUES
  (1,'Hub',1),(2,'Post;Message',2),(3,'Comment;Message',3),(4,'Post;Message',4),(5,'Other',5)
 ) v(":ID",":LABEL","id:int")) TO '{TEST_DIR}/labeled_nodes.csv' (HEADER)

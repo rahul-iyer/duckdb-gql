@@ -461,6 +461,9 @@ static idx_t AnalyzeGraphTables(Connection &connection, const string &graph_name
 		auto label_meta = GqlQuery(connection, "SELECT mapping_kind, column_name, label_name FROM "
 		                                       "gql_internal.graph_label_mappings WHERE element_table_id = " +
 		                                           element_table_id);
+		if (label_meta->RowCount() == 0) {
+			continue;
+		}
 		string label_expr = "__gql_type";
 		if (label_meta->RowCount() == 1 && label_meta->GetValue(0, 0).GetValue<string>() == "STATIC") {
 			label_expr = GqlQuoteLiteral(label_meta->GetValue(2, 0).GetValue<string>());
@@ -594,7 +597,7 @@ static void CopyGraph(ClientContext &context, TableFunctionInput &input, DataChu
 
 		GqlQuery(connection, "CREATE SCHEMA IF NOT EXISTS gql_data");
 		auto current_catalog = GqlQuery(connection, "SELECT current_database()")->GetValue(0, 0).GetValue<string>();
-		string managed_storage = "wide";
+		string managed_storage = "partitioned";
 		context.TryGetCurrentSetting("gql_managed_storage", managed_storage);
 
 		auto start_id = ExternalId("r", edges.start_id);

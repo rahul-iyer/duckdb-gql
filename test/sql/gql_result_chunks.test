@@ -5,6 +5,9 @@
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 COPY (SELECT i::VARCHAR AS ":ID", i AS "id:int", 'Node' AS ":LABEL" FROM range(5000) r(i)) TO '__TEST_DIR__/chunk_nodes.csv' (HEADER)
 
 statement ok

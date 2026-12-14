@@ -5,6 +5,9 @@
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 COPY (SELECT * FROM (VALUES ('1','node;selected'), ('2','node;selected'),
 ('3','node;selected'), ('4','node;selected'), ('5','node'), ('6','node'))
 v("id:ID", ":LABEL")) TO '__TEST_DIR__/weighted_nodes.csv' (HEADER, FORMAT CSV)

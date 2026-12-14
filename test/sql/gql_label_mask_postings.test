@@ -5,6 +5,9 @@
 require duckgql
 
 statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
 COPY (SELECT i::VARCHAR AS "id:ID", CASE WHEN i = 5 THEN 'node' ELSE 'node;selected' END AS ":LABEL" FROM range(1, 7) r(i)) TO '__TEST_DIR__/postings_nodes.csv' (HEADER, FORMAT CSV)
 
 statement ok
