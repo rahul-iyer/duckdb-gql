@@ -1,150 +1,192 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 690" width="920" height="690" role="img" aria-label="DuckGQL Layered Architecture: L0 Parser through L6 DuckDB Vectorized Execution Engine">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 680" width="960" height="680" role="img" aria-label="DuckGQL Layered Architecture (L0 to L6)">
   <defs>
     <style>
-      .bg { fill: #0d1117; }
-      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #f0f6fc; letter-spacing: -0.02em; }
-      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; fill: #8b949e; }
-      .layer-box { rx: 10; ry: 10; stroke-width: 1.25; }
-      .badge { rx: 6; ry: 6; }
-      .badge-text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; font-weight: 700; fill: #0d1117; text-anchor: middle; }
-      .layer-name { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 700; fill: #f0f6fc; }
-      .layer-files { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; text-anchor: end; }
-      .chip { rx: 5; ry: 5; fill: #161b22; stroke: #30363d; stroke-width: 1; }
-      .chip-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 500; fill: #c9d1d9; text-anchor: middle; }
-      .chip-hi { fill: #f0f6fc; font-weight: 600; }
-      .arrow-line { stroke: #484f58; stroke-width: 1.5; }
-      .arrow-head { fill: #6e7681; }
+      .canvas { fill: #ffffff; stroke: #e2e8f0; stroke-width: 1.5; }
+      .h1 { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 19px; font-weight: 700; fill: #0f172a; letter-spacing: -0.02em; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; fill: #64748b; }
+      .ltag { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #475569; }
+      .lname { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 700; fill: #334155; text-transform: uppercase; letter-spacing: 0.04em; }
+      .box { rx: 8; ry: 8; stroke-width: 1.25; }
+      .box-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; font-weight: 650; fill: #0f172a; text-anchor: middle; }
+      .box-sub { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; fill: #475569; text-anchor: middle; }
+      .box-title-w { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #ffffff; text-anchor: middle; }
+      .box-sub-w { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; fill: #cbd5e1; text-anchor: middle; }
+      .pill-w { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 9.5px; fill: #f1f5f9; text-anchor: middle; }
+      .rail-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 700; fill: #0f172a; text-anchor: middle; }
+      .rail-item { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; fill: #334155; text-anchor: middle; }
+      .rail-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; fill: #64748b; text-anchor: middle; }
+      .line { stroke: #94a3b8; stroke-width: 1.4; fill: none; }
+      .line-dash { stroke: #94a3b8; stroke-width: 1.25; stroke-dasharray: 4 3; fill: none; }
+      .row-sep { stroke: #f1f5f9; stroke-width: 1; }
     </style>
-    <marker id="down" viewBox="0 0 10 10" refX="5" refY="8" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 1 2 L 5 8 L 9 2 z" class="arrow-head" />
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b" />
     </marker>
   </defs>
 
-  <!-- Outer Canvas -->
-  <rect x="0" y="0" width="920" height="690" rx="14" class="bg" stroke="#21262d" stroke-width="1.5" />
+  <!-- White editorial canvas -->
+  <rect x="1" y="1" width="958" height="678" rx="12" class="canvas" />
 
   <!-- Header -->
-  <text x="32" y="38" class="title">DuckGQL Architecture</text>
-  <text x="32" y="56" class="subtitle">Unified ISO GQL &amp; openCypher compiler stack over partitioned tables, persistent CSR, and DuckDB's vectorized engine</text>
+  <text x="28" y="34" class="h1">DuckGQL Layered Architecture</text>
+  <text x="28" y="52" class="sub">Dual-dialect graph compiler (ISO GQL + openCypher) over partitioned columnar storage, typed CSR, and DuckDB</text>
+  <line x1="28" y1="64" x2="932" y2="64" stroke="#e2e8f0" stroke-width="1" />
 
-  <!-- L0: Parser -->
-  <g transform="translate(28, 74)">
-    <rect width="864" height="68" class="layer-box" fill="#131c2e" stroke="#388bfd" />
-    <rect x="14" y="13" width="38" height="22" class="badge" fill="#58a6ff" />
-    <text x="33" y="28" class="badge-text">L0</text>
-    <text x="64" y="29" class="layer-name">Parser &amp; Dialect Frontends</text>
-    <text x="848" y="28" class="layer-files">GQL.g4 · Cypher.g4 · gql_parser.cpp</text>
-    <rect x="14" y="40" width="270" height="20" class="chip" />
-    <text x="149" y="54" class="chip-text chip-hi">ISO/IEC 39075:2024 GQL (ANTLR4, 571 rules)</text>
-    <rect x="296" y="40" width="272" height="20" class="chip" />
-    <text x="432" y="54" class="chip-text chip-hi">openCypher Dialect (query_dialect = 'cypher')</text>
-    <rect x="580" y="40" width="270" height="20" class="chip" />
-    <text x="715" y="54" class="chip-text">DuckDB Parser Extension Hook (SQL + GQL)</text>
-  </g>
-  <line x1="460" y1="142" x2="460" y2="156" class="arrow-line" marker-end="url(#down)" />
+  <!-- Left Gutter Layer Labels (x=28..148) -->
+  <!-- Main Column (x=156..740, width=584) -->
+  <!-- Right Metadata Rail (x=760..932, width=172) -->
 
-  <!-- L1: Transformer -->
-  <g transform="translate(28, 158)">
-    <rect width="864" height="68" class="layer-box" fill="#132229" stroke="#2ea043" />
-    <rect x="14" y="13" width="38" height="22" class="badge" fill="#3fb950" />
-    <text x="33" y="28" class="badge-text">L1</text>
-    <text x="64" y="29" class="layer-name">AST Transformers</text>
-    <text x="848" y="28" class="layer-files">gql_transformer.cpp · cypher_transformer.cpp · gql_ast.hpp</text>
-    <rect x="14" y="40" width="270" height="20" class="chip" />
-    <text x="149" y="54" class="chip-text">GQL Parse Tree → Unified GqlStatement AST</text>
-    <rect x="296" y="40" width="272" height="20" class="chip" />
-    <text x="432" y="54" class="chip-text">Cypher Parse Tree → Unified GqlStatement AST</text>
-    <rect x="580" y="40" width="270" height="20" class="chip" />
-    <text x="715" y="54" class="chip-text">MATCH · NEXT/WITH · FOR · EXISTS · Mutations</text>
-  </g>
-  <line x1="460" y1="226" x2="460" y2="240" class="arrow-line" marker-end="url(#down)" />
+  <!-- ==================== L0: PARSER ==================== -->
+  <text x="28" y="96" class="ltag">L0</text>
+  <text x="28" y="112" class="lname">Parser</text>
 
-  <!-- L2: Binder & Logical IR -->
-  <g transform="translate(28, 242)">
-    <rect width="864" height="68" class="layer-box" fill="#191b2e" stroke="#8957e5" />
-    <rect x="14" y="13" width="38" height="22" class="badge" fill="#a371f7" />
-    <text x="33" y="28" class="badge-text">L2</text>
-    <text x="64" y="29" class="layer-name">Semantic Binder &amp; Logical IR</text>
-    <text x="848" y="28" class="layer-files">gql_binder.cpp · gql_ir.hpp</text>
-    <rect x="14" y="40" width="202" height="20" class="chip" />
-    <text x="115" y="54" class="chip-text">Scopes &amp; Type Checking</text>
-    <rect x="228" y="40" width="202" height="20" class="chip" />
-    <text x="329" y="54" class="chip-text">Partition Endpoint Pruning</text>
-    <rect x="442" y="40" width="202" height="20" class="chip" />
-    <text x="543" y="54" class="chip-text">GqlLogicalPlan (APPLY/FILTER)</text>
-    <rect x="656" y="40" width="194" height="20" class="chip" />
-    <text x="753" y="54" class="chip-text">WITH / NEXT Seed Extraction</text>
-  </g>
-  <line x1="460" y1="310" x2="460" y2="324" class="arrow-line" marker-end="url(#down)" />
+  <rect x="156" y="76" width="284" height="52" class="box" fill="#eff6ff" stroke="#3b82f6" />
+  <text x="298" y="98" class="box-title">ISO/IEC 39075:2024 GQL Parser</text>
+  <text x="298" y="114" class="box-sub">ANTLR4 · GQL.g4 (571 rules, default)</text>
 
-  <!-- L3: Cost-Based Optimizer -->
-  <g transform="translate(28, 326)">
-    <rect width="864" height="68" class="layer-box" fill="#261c14" stroke="#d29922" />
-    <rect x="14" y="13" width="38" height="22" class="badge" fill="#e3b341" />
-    <text x="33" y="28" class="badge-text">L3</text>
-    <text x="64" y="29" class="layer-name">Cost-Based Graph Optimizer</text>
-    <text x="848" y="28" class="layer-files">gql_optimizer.cpp · gql_cost_model.cpp · gql_statistics.cpp · gql_layout.cpp</text>
-    <rect x="14" y="40" width="202" height="20" class="chip" />
-    <text x="115" y="54" class="chip-text">DP Access-Path Search</text>
-    <rect x="228" y="40" width="202" height="20" class="chip" />
-    <text x="329" y="54" class="chip-text">Fanout &amp; Cardinality Model</text>
-    <rect x="442" y="40" width="202" height="20" class="chip" />
-    <text x="543" y="54" class="chip-text">ID-Range &amp; Vertex Elision</text>
-    <rect x="656" y="40" width="194" height="20" class="chip" />
-    <text x="753" y="54" class="chip-text">CSR vs Relational Costing</text>
-  </g>
-  <line x1="460" y1="394" x2="460" y2="408" class="arrow-line" marker-end="url(#down)" />
+  <rect x="456" y="76" width="284" height="52" class="box" fill="#ecfdf5" stroke="#10b981" />
+  <text x="598" y="98" class="box-title">openCypher Parser</text>
+  <text x="598" y="114" class="box-sub">ANTLR4 · Cypher.g4 (query_dialect = 'cypher')</text>
 
-  <!-- L4: Physical Lowering -->
-  <g transform="translate(28, 410)">
-    <rect width="864" height="68" class="layer-box" fill="#26161d" stroke="#db61a2" />
-    <rect x="14" y="13" width="38" height="22" class="badge" fill="#f778ba" />
-    <text x="33" y="28" class="badge-text">L4</text>
-    <text x="64" y="29" class="layer-name">Physical Lowering &amp; Query / Mutation Compilation</text>
-    <text x="848" y="28" class="layer-files">gql_lowerer.cpp · gql_relational.cpp · gql_mutation.cpp</text>
-    <rect x="14" y="40" width="202" height="20" class="chip" />
-    <text x="115" y="54" class="chip-text">Direct Partition &amp; ART Scans</text>
-    <rect x="228" y="40" width="202" height="20" class="chip" />
-    <text x="329" y="54" class="chip-text">Materialized Hop &amp; Seed CTEs</text>
-    <rect x="442" y="40" width="202" height="20" class="chip" />
-    <text x="543" y="54" class="chip-text">Correlated CSR / SHORTEST</text>
-    <rect x="656" y="40" width="194" height="20" class="chip" />
-    <text x="753" y="54" class="chip-text">INSERT · SET · DELETE · MERGE</text>
-  </g>
-  <line x1="460" y1="478" x2="460" y2="492" class="arrow-line" marker-end="url(#down)" />
+  <!-- L0 -> L1 arrows -->
+  <line x1="298" y1="128" x2="298" y2="146" class="line" marker-end="url(#arr)" />
+  <line x1="598" y1="128" x2="598" y2="146" class="line" marker-end="url(#arr)" />
 
-  <!-- L5: Storage, Catalog & CSR -->
-  <g transform="translate(28, 494)">
-    <rect width="864" height="76" class="layer-box" fill="#122126" stroke="#39c5cf" />
-    <rect x="14" y="13" width="38" height="22" class="badge" fill="#56d4dd" />
-    <text x="33" y="28" class="badge-text">L5</text>
-    <text x="64" y="29" class="layer-name">Graph Catalog, Storage &amp; CSR Accelerator</text>
-    <text x="848" y="28" class="layer-files">gql_catalog.cpp · gql_storage.cpp · gql_csr.cpp · gql_algorithms.cpp</text>
-    <rect x="14" y="40" width="202" height="24" class="chip" />
-    <text x="115" y="56" class="chip-text chip-hi">Partitioned Tables (Default)</text>
-    <rect x="228" y="40" width="202" height="24" class="chip" />
-    <text x="329" y="56" class="chip-text">Zero-Copy DuckDB / DuckLake</text>
-    <rect x="442" y="40" width="202" height="24" class="chip" />
-    <text x="543" y="56" class="chip-text chip-hi">Persistent Typed CSR v5</text>
-    <rect x="656" y="40" width="194" height="24" class="chip" />
-    <text x="753" y="56" class="chip-text">Graph Algos (BFS/SSSP/Louvain)</text>
-  </g>
-  <line x1="460" y1="570" x2="460" y2="584" class="arrow-line" marker-end="url(#down)" />
+  <!-- ==================== L1: TRANSFORMER ==================== -->
+  <text x="28" y="170" class="ltag">L1</text>
+  <text x="28" y="186" class="lname">Transformer</text>
 
-  <!-- L6: DuckDB Execution Engine -->
-  <g transform="translate(28, 586)">
-    <rect width="864" height="76" class="layer-box" fill="#1f1b10" stroke="#f0b429" stroke-width="1.75" />
-    <rect x="14" y="13" width="38" height="22" class="badge" fill="#f0b429" />
-    <text x="33" y="28" class="badge-text">L6</text>
-    <text x="64" y="29" class="layer-name">DuckDB Vectorized Execution Engine</text>
-    <text x="848" y="28" class="layer-files">DuckDB v2.0.0 Runtime</text>
-    <rect x="14" y="40" width="202" height="24" class="chip" />
-    <text x="115" y="56" class="chip-text">Morsel-Driven Parallelism</text>
-    <rect x="228" y="40" width="202" height="24" class="chip" />
-    <text x="329" y="56" class="chip-text">Hash Joins &amp; Dynamic Filters</text>
-    <rect x="442" y="40" width="202" height="24" class="chip" />
-    <text x="543" y="56" class="chip-text">ART Indexes &amp; Zone Maps</text>
-    <rect x="656" y="40" width="194" height="24" class="chip" />
-    <text x="753" y="56" class="chip-text">ACID MVCC &amp; Compression</text>
-  </g>
+  <rect x="156" y="150" width="284" height="48" class="box" fill="#f8fafc" stroke="#64748b" />
+  <text x="298" y="171" class="box-title">GQL AST Transformer</text>
+  <text x="298" y="186" class="box-sub">gql_transformer.cpp</text>
+
+  <rect x="456" y="150" width="284" height="48" class="box" fill="#f8fafc" stroke="#64748b" />
+  <text x="598" y="171" class="box-title">Cypher AST Transformer</text>
+  <text x="598" y="186" class="box-sub">cypher_transformer.cpp</text>
+
+  <!-- Converging funnel L1 -> L2 -->
+  <path d="M 298 198 L 298 210 L 448 210 L 448 220" class="line" marker-end="url(#arr)" />
+  <path d="M 598 198 L 598 210 L 448 210" class="line" />
+
+  <!-- ==================== L2: BINDER & LOGICAL IR ==================== -->
+  <text x="28" y="246" class="ltag">L2</text>
+  <text x="28" y="262" class="lname">Binder &amp; IR</text>
+
+  <rect x="156" y="224" width="584" height="54" class="box" fill="#f5f3ff" stroke="#8b5cf6" />
+  <text x="448" y="246" class="box-title">Unified Semantic Binder &amp; Logical IR (GqlLogicalPlan)</text>
+  <text x="448" y="263" class="box-sub">Scopes · Types · Label &amp; Endpoint Pruning · APPLY / FILTER / PROJECT · WITH/NEXT Seeds</text>
+
+  <line x1="448" y1="278" x2="448" y2="296" class="line" marker-end="url(#arr)" />
+
+  <!-- ==================== L3: OPTIMIZER ==================== -->
+  <text x="28" y="322" class="ltag">L3</text>
+  <text x="28" y="338" class="lname">Optimizer</text>
+
+  <rect x="156" y="300" width="584" height="54" class="box" fill="#fffbeb" stroke="#f59e0b" />
+  <text x="448" y="322" class="box-title">Cost-Based Graph Access Planner</text>
+  <text x="448" y="339" class="box-sub">DP Join/Expand Search · Fanout &amp; Cardinality Costing · Vertex Elision · CSR vs Relational</text>
+
+  <!-- L3 -> L4 fan-out -->
+  <path d="M 448 354 L 448 366 M 248 366 L 648 366" class="line" />
+  <line x1="248" y1="366" x2="248" y2="378" class="line" marker-end="url(#arr)" />
+  <line x1="448" y1="366" x2="448" y2="378" class="line" marker-end="url(#arr)" />
+  <line x1="648" y1="366" x2="648" y2="378" class="line" marker-end="url(#arr)" />
+
+  <!-- ==================== L4: PHYSICAL LOWERING ==================== -->
+  <text x="28" y="404" class="ltag">L4</text>
+  <text x="28" y="420" class="lname">Lowering</text>
+
+  <rect x="156" y="382" width="186" height="58" class="box" fill="#fdf2f8" stroke="#ec4899" />
+  <text x="249" y="404" class="box-title">Relational SQL</text>
+  <text x="249" y="419" class="box-sub">Partition &amp; ART Scans</text>
+  <text x="249" y="432" class="box-sub">Hop CTEs · Anti-Joins</text>
+
+  <rect x="355" y="382" width="186" height="58" class="box" fill="#fdf2f8" stroke="#ec4899" />
+  <text x="448" y="404" class="box-title">CSR Traversal</text>
+  <text x="448" y="419" class="box-sub">gql_csr_expand</text>
+  <text x="448" y="432" class="box-sub">ANY / ALL SHORTEST</text>
+
+  <rect x="554" y="382" width="186" height="58" class="box" fill="#fdf2f8" stroke="#ec4899" />
+  <text x="647" y="404" class="box-title">MVCC Mutations</text>
+  <text x="647" y="419" class="box-sub">INSERT · SET · DELETE</text>
+  <text x="647" y="432" class="box-sub">Cypher MERGE</text>
+
+  <!-- L4 -> L5 arrows -->
+  <line x1="249" y1="440" x2="249" y2="458" class="line" marker-end="url(#arr)" />
+  <line x1="448" y1="440" x2="448" y2="458" class="line" marker-end="url(#arr)" />
+  <line x1="647" y1="440" x2="647" y2="458" class="line" marker-end="url(#arr)" />
+
+  <!-- ==================== L5: STORAGE & ACCELERATOR ==================== -->
+  <text x="28" y="484" class="ltag">L5</text>
+  <text x="28" y="500" class="lname">Storage</text>
+  <text x="28" y="514" class="lname">&amp; CSR</text>
+
+  <rect x="156" y="462" width="186" height="64" class="box" fill="#ecfeff" stroke="#06b6d4" />
+  <text x="249" y="484" class="box-title">Partitioned Tables</text>
+  <text x="249" y="499" class="box-sub">Default · Per-Label/Type</text>
+  <text x="249" y="513" class="box-sub">16K-Aligned ID Slabs</text>
+
+  <rect x="355" y="462" width="186" height="64" class="box" fill="#ecfeff" stroke="#06b6d4" />
+  <text x="448" y="484" class="box-title">Typed CSR v5 &amp; Algos</text>
+  <text x="448" y="499" class="box-sub">Persisted L2 Adjacency</text>
+  <text x="448" y="513" class="box-sub">BFS · SSSP · PageRank</text>
+
+  <rect x="554" y="462" width="186" height="64" class="box" fill="#ecfeff" stroke="#06b6d4" />
+  <text x="647" y="484" class="box-title">Zero-Copy Tables</text>
+  <text x="647" y="499" class="box-sub">DuckDB &amp; DuckLake</text>
+  <text x="647" y="513" class="box-sub">LIVE / PINNED Snapshots</text>
+
+  <!-- L5 -> L6 arrows -->
+  <line x1="249" y1="526" x2="249" y2="550" class="line" marker-end="url(#arr)" />
+  <line x1="448" y1="526" x2="448" y2="550" class="line" marker-end="url(#arr)" />
+  <line x1="647" y1="526" x2="647" y2="550" class="line" marker-end="url(#arr)" />
+
+  <!-- ==================== RIGHT SIDE RAIL: CATALOG & STATS ==================== -->
+  <rect x="764" y="224" width="168" height="302" class="box" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="4 3" />
+  <text x="848" y="248" class="rail-title">Catalog &amp; Metadata</text>
+  <text x="848" y="264" class="rail-mono">gql_internal.*</text>
+  <line x1="780" y1="276" x2="916" y2="276" stroke="#e2e8f0" stroke-width="1" />
+
+  <rect x="778" y="288" width="140" height="44" rx="6" fill="#ffffff" stroke="#cbd5e1" />
+  <text x="848" y="307" class="rail-item" font-weight="600">Graph Schemas</text>
+  <text x="848" y="322" class="rail-mono">TYPED / ANY Schemas</text>
+
+  <rect x="778" y="344" width="140" height="44" rx="6" fill="#ffffff" stroke="#cbd5e1" />
+  <text x="848" y="363" class="rail-item" font-weight="600">Fanout &amp; HLL Stats</text>
+  <text x="848" y="378" class="rail-mono">ANALYZE GRAPH</text>
+
+  <rect x="778" y="400" width="140" height="44" rx="6" fill="#ffffff" stroke="#cbd5e1" />
+  <text x="848" y="419" class="rail-item" font-weight="600">ID-Range Layout</text>
+  <text x="848" y="434" class="rail-mono">Partition Slab Bounds</text>
+
+  <rect x="778" y="456" width="140" height="54" rx="6" fill="#ffffff" stroke="#cbd5e1" />
+  <text x="848" y="476" class="rail-item" font-weight="600">CSR &amp; ART Index</text>
+  <text x="848" y="491" class="rail-mono">Versioned Snapshots</text>
+  <text x="848" y="503" class="rail-mono">Property Indexes</text>
+
+  <!-- Side rail dashed connectors to L2, L3, L5 -->
+  <line x1="764" y1="251" x2="744" y2="251" class="line-dash" marker-end="url(#arr)" />
+  <line x1="764" y1="327" x2="744" y2="327" class="line-dash" marker-end="url(#arr)" />
+  <line x1="764" y1="494" x2="744" y2="494" class="line-dash" marker-end="url(#arr)" />
+
+  <!-- ==================== L6: DUCKDB EXECUTION ENGINE ==================== -->
+  <text x="28" y="584" class="ltag">L6</text>
+  <text x="28" y="600" class="lname">Execution</text>
+  <text x="28" y="614" class="lname">Engine</text>
+
+  <rect x="156" y="554" width="776" height="96" class="box" fill="#0f172a" stroke="#334155" stroke-width="1.5" />
+  <text x="544" y="580" class="box-title-w">DuckDB v2.0.0 Vectorized Execution Engine</text>
+  <text x="544" y="597" class="box-sub-w">In-Process Analytical Runtime · ACID MVCC Transactions · Columnar Storage</text>
+
+  <rect x="176" y="610" width="174" height="28" rx="5" fill="#1e293b" stroke="#475569" />
+  <text x="263" y="628" class="pill-w">Morsel-Driven Parallelism</text>
+
+  <rect x="364" y="610" width="174" height="28" rx="5" fill="#1e293b" stroke="#475569" />
+  <text x="451" y="628" class="pill-w">Hash &amp; Dynamic-Filter Joins</text>
+
+  <rect x="552" y="610" width="174" height="28" rx="5" fill="#1e293b" stroke="#475569" />
+  <text x="639" y="628" class="pill-w">ART Indexes &amp; Zone Maps</text>
+
+  <rect x="740" y="610" width="174" height="28" rx="5" fill="#1e293b" stroke="#475569" />
+  <text x="827" y="628" class="pill-w">Compression &amp; Buffer Pool</text>
 </svg>
