@@ -41,7 +41,21 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+#include <xmmintrin.h>
+#endif
+
 namespace duckdb {
+
+static inline void GqlPrefetchRead(const void *ptr) {
+#if defined(__GNUC__) || defined(__clang__)
+	__builtin_prefetch(ptr, 0, 1);
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+	_mm_prefetch(reinterpret_cast<const char *>(ptr), _MM_HINT_T2);
+#else
+	(void)ptr;
+#endif
+}
 
 GqlCsrPages::GqlCsrPages(BufferManager &manager_p, idx_t byte_count) : manager(manager_p) {
 	const auto page_count = (byte_count + PAGE_BYTES - 1) >> PAGE_SHIFT;
@@ -3679,7 +3693,7 @@ static bool BeginCsrExpansionRow(ExecutionContext &context, const DataChunk &inp
 				const auto next_id = FlatVector::GetData<uint64_t>(fields[1])[row + 4];
 				const auto cnt = state.outgoing ? first->src_count : first->dst_count;
 				if (next_id >= base_id && next_id < base_id + cnt) {
-					__builtin_prefetch(&offsets[next_id - base_id], 0, 1);
+					GqlPrefetchRead(&offsets[next_id - base_id]);
 				}
 			}
 		}
@@ -3776,7 +3790,7 @@ static OperatorResultType CsrExpandFunction(ExecutionContext &context, TableFunc
 					if (r + 8 < input_size) {
 						const uint64_t pvid = vid_data[r + 8];
 						if (pvid >= base_id && pvid < base_id + cnt) {
-							__builtin_prefetch(&offsets[pvid - base_id], 0, 1);
+							GqlPrefetchRead(&offsets[pvid - base_id]);
 						}
 					}
 					const uint32_t lv = static_cast<uint32_t>(vid - base_id);
