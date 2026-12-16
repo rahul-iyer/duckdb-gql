@@ -863,10 +863,10 @@ CALL gql_build_csr('algo_graph')
 statement ok
 BEGIN
 
-statement error
-CALL algo.bfs('algo_graph', 1)
+query I
+SELECT count(*) FROM system.algo.bfs('algo_graph', 1)
 ----
-CSR algorithms are not eligible inside an explicit transaction
+5
 
 statement ok
 ROLLBACK

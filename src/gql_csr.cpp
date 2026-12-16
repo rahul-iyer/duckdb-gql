@@ -30,6 +30,7 @@
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/transaction/local_storage.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3262,12 +3263,429 @@ static GqlCsrLease AcquireFullLease(ClientContext &context, const string &graph_
 	return lease;
 }
 
-static GqlCsrLease GqlGetCsrLease(ClientContext &context, const string &graph_name) {
-	if (!context.transaction.IsAutoCommit()) {
-		throw NotImplementedException("CSR algorithms are not eligible inside an explicit transaction");
+static optional_ptr<DuckTableEntry> ResolveDuckTable(ClientContext &context, const string &catalog,
+                                                     const string &schema, const string &table) {
+	auto &cat = Catalog::GetCatalog(context, Identifier(catalog));
+	auto entry = cat.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(schema), Identifier(table),
+	                          OnEntryNotFound::RETURN_NULL);
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY || !entry->Cast<TableCatalogEntry>().IsDuckTable()) {
+		return nullptr;
 	}
+	return &entry->Cast<DuckTableEntry>();
+}
+
+static bool FindDuckTableColumn(const DuckTableEntry &table, const string &column_name, StorageIndex &out_index,
+                                LogicalType &out_type) {
+	for (const auto &col : table.GetColumns().Logical()) {
+		if (StringUtil::CIEquals(col.Name().GetIdentifierName(), column_name)) {
+			out_index = StorageIndex(col.StorageOid());
+			out_type = col.Type();
+			return true;
+		}
+	}
+	return false;
+}
+
+static uint64_t ReadUint64Cell(const Vector &vec, const UnifiedVectorFormat &fmt, idx_t row) {
+	const auto idx = fmt.sel->get_index(row);
+	switch (vec.GetType().id()) {
+	case LogicalTypeId::UBIGINT:
+		return UnifiedVectorFormat::GetData<uint64_t>(fmt)[idx];
+	case LogicalTypeId::BIGINT:
+		return static_cast<uint64_t>(UnifiedVectorFormat::GetData<int64_t>(fmt)[idx]);
+	case LogicalTypeId::UINTEGER:
+		return UnifiedVectorFormat::GetData<uint32_t>(fmt)[idx];
+	case LogicalTypeId::INTEGER:
+		return static_cast<uint64_t>(UnifiedVectorFormat::GetData<int32_t>(fmt)[idx]);
+	default:
+		return vec.GetValue(row).GetValue<uint64_t>();
+	}
+}
+
+// Builds a transaction-local CSR overlay (base snapshot + uncommitted inserts/deletes
+// visible to context's active DuckTransaction) without publishing anything to shared storage.
+// Returns {nullptr, nullptr} when no compatible base CSR exists or the diff cannot be represented.
+static GqlCsrLease TryBuildTransactionCsrLease(ClientContext &context, const string &graph_name,
+                                               GqlDerivedGraphStorageState &storage) {
+	GraphVersion graph;
+	if (!GqlTryGetCachedGraphVersion(context, graph_name, graph.graph_id, graph.graph_version)) {
+		try {
+			Connection connection(*context.db);
+			graph = ReadGraphVersion(connection, graph_name);
+		} catch (const std::exception &) {
+			return {nullptr, nullptr};
+		}
+	}
+
+	shared_ptr<GqlCsrSnapshot> snapshot;
+	shared_ptr<const GqlCsrDelta> base_delta;
+	{
+		lock_guard<mutex> guard(storage.lock);
+		auto entry = storage.snapshots.find(graph.graph_id);
+		if (entry != storage.snapshots.end()) {
+			for (const auto &candidate : entry->second) {
+				if (candidate->supports_delta && !candidate->has_source_snapshot &&
+				    (candidate->capabilities & GQL_CSR_FULL) == GQL_CSR_FULL) {
+					snapshot = candidate;
+					base_delta = candidate->delta;
+					break;
+				}
+			}
+		}
+	}
+	if (!snapshot) {
+		snapshot = TryLoadSavedSnapshot(context, graph.graph_id, storage);
+		if (!snapshot || !snapshot->supports_delta || snapshot->has_source_snapshot) {
+			return {nullptr, nullptr};
+		}
+		lock_guard<mutex> guard(storage.lock);
+		base_delta = snapshot->delta;
+	}
+
+	auto observer = context.registered_state->Get<GqlCsrWriteObserverState>(GQL_CSR_WRITE_OBSERVER_STATE_KEY);
+	const bool global_prepared_dirty = ReadCsrWriteGeneration(context) != snapshot->write_generation;
+
+	if (snapshot->partitioned_managed) {
+		vector<idx_t> dirty_vparts;
+		vector<idx_t> dirty_eparts;
+
+		for (idx_t p = 0; p < snapshot->vertex_partitions.size(); p++) {
+			const auto &vp = snapshot->vertex_partitions[p];
+			auto duck_table = ResolveDuckTable(context, vp.catalog_name, vp.schema_name, vp.table_name);
+			if (!duck_table) {
+				return {nullptr, nullptr};
+			}
+			const auto key = CsrTableKey(vp.catalog_name, vp.schema_name, vp.table_name);
+			uint64_t synced_wgen = 0;
+			if (base_delta) {
+				auto it = base_delta->partition_write_generations.find(vp.element_table_id);
+				if (it != base_delta->partition_write_generations.end()) {
+					synced_wgen = it->second;
+				} else {
+					auto sit = snapshot->source_write_generations.find(key);
+					if (sit != snapshot->source_write_generations.end()) {
+						synced_wgen = sit->second;
+					}
+				}
+			} else {
+				auto sit = snapshot->source_write_generations.find(key);
+				if (sit != snapshot->source_write_generations.end()) {
+					synced_wgen = sit->second;
+				}
+			}
+			const bool has_local = LocalStorage::Get(context, duck_table->catalog).GetStorage(duck_table->GetStorage()) !=
+			                       nullptr;
+			const bool planned_here = observer && observer->planned_table_writes.count(key) > 0;
+			const bool committed_dirty = ReadCsrTableWriteGeneration(context, key) != synced_wgen;
+			if (global_prepared_dirty || has_local || planned_here || committed_dirty) {
+				dirty_vparts.push_back(p);
+			}
+		}
+
+		for (idx_t p = 0; p < snapshot->edge_partitions.size(); p++) {
+			const auto &ep = snapshot->edge_partitions[p];
+			auto duck_table = ResolveDuckTable(context, ep.catalog_name, ep.schema_name, ep.table_name);
+			if (!duck_table) {
+				return {nullptr, nullptr};
+			}
+			const auto key = CsrTableKey(ep.catalog_name, ep.schema_name, ep.table_name);
+			uint64_t synced_wgen = 0;
+			if (base_delta) {
+				auto it = base_delta->partition_write_generations.find(ep.element_table_id);
+				if (it != base_delta->partition_write_generations.end()) {
+					synced_wgen = it->second;
+				} else {
+					auto sit = snapshot->source_write_generations.find(key);
+					if (sit != snapshot->source_write_generations.end()) {
+						synced_wgen = sit->second;
+					}
+				}
+			} else {
+				auto sit = snapshot->source_write_generations.find(key);
+				if (sit != snapshot->source_write_generations.end()) {
+					synced_wgen = sit->second;
+				}
+			}
+			const bool has_local = LocalStorage::Get(context, duck_table->catalog).GetStorage(duck_table->GetStorage()) !=
+			                       nullptr;
+			const bool planned_here = observer && observer->planned_table_writes.count(key) > 0;
+			const bool committed_dirty = ReadCsrTableWriteGeneration(context, key) != synced_wgen;
+			if (global_prepared_dirty || has_local || planned_here || committed_dirty) {
+				dirty_eparts.push_back(p);
+			}
+		}
+
+		if (dirty_vparts.empty() && dirty_eparts.empty()) {
+			return {snapshot, base_delta};
+		}
+
+		auto tx_delta = base_delta ? make_shared_ptr<GqlCsrDelta>(*base_delta) : make_shared_ptr<GqlCsrDelta>();
+		const idx_t base_vertices = snapshot->vertex_ids.size();
+
+		for (const auto part_idx : dirty_vparts) {
+			const auto &vp = snapshot->vertex_partitions[part_idx];
+			auto duck_table = ResolveDuckTable(context, vp.catalog_name, vp.schema_name, vp.table_name);
+			if (!duck_table) {
+				return {nullptr, nullptr};
+			}
+			StorageIndex key_col_idx;
+			LogicalType key_col_type;
+			if (!FindDuckTableColumn(*duck_table, vp.key_column, key_col_idx, key_col_type)) {
+				return {nullptr, nullptr};
+			}
+			vector<StorageIndex> storage_ids {key_col_idx, StorageIndex(COLUMN_IDENTIFIER_ROW_ID)};
+			vector<LogicalType> scan_types {key_col_type, LogicalType::ROW_TYPE};
+			auto &tx = DuckTransaction::Get(context, duck_table->catalog);
+			TableScanState scan_state;
+			duck_table->GetStorage().InitializeScan(context, tx, scan_state, storage_ids);
+			DataChunk chunk;
+			chunk.Initialize(context, scan_types);
+
+			vector<uint8_t> seen_contig;
+			unordered_set<uint64_t> seen_base_ids;
+			unordered_set<uint64_t> seen_delta_ids;
+			if (vp.ids_match_rowids && vp.row_count > 0) {
+				seen_contig.assign(NumericCast<idx_t>(vp.row_count), 0);
+			}
+
+			while (true) {
+				chunk.Reset();
+				duck_table->GetStorage().Scan(tx, chunk, scan_state);
+				if (chunk.size() == 0) {
+					break;
+				}
+				UnifiedVectorFormat id_fmt;
+				UnifiedVectorFormat rid_fmt;
+				chunk.data[0].ToUnifiedFormat(id_fmt);
+				chunk.data[1].ToUnifiedFormat(rid_fmt);
+				for (idx_t r = 0; r < chunk.size(); r++) {
+					const auto ii = id_fmt.sel->get_index(r);
+					if (!id_fmt.validity.RowIsValid(ii)) {
+						return {nullptr, nullptr};
+					}
+					const uint64_t id = ReadUint64Cell(chunk.data[0], id_fmt, r);
+					const uint64_t row_id = ReadUint64Cell(chunk.data[1], rid_fmt, r);
+					tx_delta->deleted_vertex_ids.erase(id);
+					if (vp.ids_match_rowids && vp.row_count > 0 && id >= vp.min_id && id <= vp.max_id) {
+						seen_contig[NumericCast<idx_t>(id - vp.min_id)] = 1;
+						if (row_id != id - vp.min_id) {
+							tx_delta->updated_vertex_row_ids[id] = {NumericCast<uint32_t>(part_idx), row_id};
+						}
+					} else {
+						idx_t base_ord = 0;
+						if (GqlTryGetCsrOrdinal(*snapshot, id, base_ord)) {
+							seen_base_ids.insert(id);
+							tx_delta->updated_vertex_row_ids[id] = {NumericCast<uint32_t>(part_idx), row_id};
+						} else {
+							auto dit = tx_delta->ordinal_by_id.find(id);
+							if (dit != tx_delta->ordinal_by_id.end()) {
+								seen_delta_ids.insert(id);
+								if (dit->second >= base_vertices) {
+									tx_delta->vertex_row_ids[dit->second - base_vertices] = row_id;
+								}
+							} else {
+								const idx_t new_ord = base_vertices + tx_delta->vertex_ids.size();
+								tx_delta->ordinal_by_id.emplace(id, new_ord);
+								tx_delta->vertex_ids.push_back(id);
+								tx_delta->vertex_row_ids.push_back(row_id);
+								tx_delta->vertex_partition_indices.push_back(NumericCast<uint32_t>(part_idx));
+								tx_delta->vertex_labels.push_back(vp.static_label_ids);
+								for (auto lid : vp.static_label_ids) {
+									tx_delta->vertex_ids_by_label[lid].push_back(id);
+								}
+								seen_delta_ids.insert(id);
+							}
+						}
+					}
+				}
+			}
+
+			if (vp.ids_match_rowids) {
+				for (uint64_t k = 0; k < vp.row_count; k++) {
+					if (!seen_contig[NumericCast<idx_t>(k)]) {
+						tx_delta->deleted_vertex_ids.insert(vp.min_id + k);
+					}
+				}
+			} else {
+				for (uint64_t k = 0; k < vp.row_count; k++) {
+					const auto vid = snapshot->vertex_ids[NumericCast<idx_t>(vp.base_ordinal + k)];
+					if (seen_base_ids.find(vid) == seen_base_ids.end()) {
+						tx_delta->deleted_vertex_ids.insert(vid);
+					}
+				}
+			}
+			for (idx_t k = 0; k < tx_delta->vertex_ids.size(); k++) {
+				if (tx_delta->vertex_partition_indices[k] == part_idx &&
+				    seen_delta_ids.find(tx_delta->vertex_ids[k]) == seen_delta_ids.end()) {
+					tx_delta->deleted_vertex_ids.insert(tx_delta->vertex_ids[k]);
+				}
+			}
+		}
+
+		for (const auto part_idx : dirty_eparts) {
+			const auto &ep = snapshot->edge_partitions[part_idx];
+			if (ep.static_label_ids.size() != 1) {
+				return {nullptr, nullptr};
+			}
+			const auto edge_label_id = ep.static_label_ids[0];
+			auto duck_table = ResolveDuckTable(context, ep.catalog_name, ep.schema_name, ep.table_name);
+			if (!duck_table) {
+				return {nullptr, nullptr};
+			}
+			StorageIndex key_idx, src_idx, dst_idx;
+			LogicalType key_type, src_type, dst_type;
+			if (!FindDuckTableColumn(*duck_table, ep.key_column, key_idx, key_type) ||
+			    !FindDuckTableColumn(*duck_table, ep.source_column, src_idx, src_type) ||
+			    !FindDuckTableColumn(*duck_table, ep.target_column, dst_idx, dst_type)) {
+				return {nullptr, nullptr};
+			}
+			vector<StorageIndex> storage_ids {key_idx, src_idx, dst_idx, StorageIndex(COLUMN_IDENTIFIER_ROW_ID)};
+			vector<LogicalType> scan_types {key_type, src_type, dst_type, LogicalType::ROW_TYPE};
+			auto &tx = DuckTransaction::Get(context, duck_table->catalog);
+			TableScanState scan_state;
+			duck_table->GetStorage().InitializeScan(context, tx, scan_state, storage_ids);
+			DataChunk chunk;
+			chunk.Initialize(context, scan_types);
+
+			auto is_base_edge_of_part = [&](uint64_t eid) -> bool {
+				if (ep.ids_match_rowids) {
+					return ep.row_count > 0 && eid >= ep.min_id && eid <= ep.max_id;
+				}
+				auto it = snapshot->noncontiguous_edge_row_ids.find(eid);
+				return it != snapshot->noncontiguous_edge_row_ids.end() && it->second.first == part_idx;
+			};
+
+			vector<uint8_t> seen_contig;
+			unordered_set<uint64_t> seen_base_eids;
+			unordered_set<uint64_t> seen_delta_eids;
+			if (ep.ids_match_rowids && ep.row_count > 0) {
+				seen_contig.assign(NumericCast<idx_t>(ep.row_count), 0);
+			}
+
+			while (true) {
+				chunk.Reset();
+				duck_table->GetStorage().Scan(tx, chunk, scan_state);
+				if (chunk.size() == 0) {
+					break;
+				}
+				UnifiedVectorFormat eid_fmt, src_fmt, dst_fmt, rid_fmt;
+				chunk.data[0].ToUnifiedFormat(eid_fmt);
+				chunk.data[1].ToUnifiedFormat(src_fmt);
+				chunk.data[2].ToUnifiedFormat(dst_fmt);
+				chunk.data[3].ToUnifiedFormat(rid_fmt);
+				for (idx_t r = 0; r < chunk.size(); r++) {
+					const auto ei = eid_fmt.sel->get_index(r);
+					const auto si = src_fmt.sel->get_index(r);
+					const auto di = dst_fmt.sel->get_index(r);
+					if (!eid_fmt.validity.RowIsValid(ei) || !src_fmt.validity.RowIsValid(si) ||
+					    !dst_fmt.validity.RowIsValid(di)) {
+						return {nullptr, nullptr};
+					}
+					const uint64_t eid = ReadUint64Cell(chunk.data[0], eid_fmt, r);
+					const uint64_t src_id = ReadUint64Cell(chunk.data[1], src_fmt, r);
+					const uint64_t dst_id = ReadUint64Cell(chunk.data[2], dst_fmt, r);
+					const uint64_t row_id = ReadUint64Cell(chunk.data[3], rid_fmt, r);
+					tx_delta->deleted_edge_ids.erase(eid);
+					if (is_base_edge_of_part(eid)) {
+						if (ep.ids_match_rowids) {
+							seen_contig[NumericCast<idx_t>(eid - ep.min_id)] = 1;
+							if (row_id != eid - ep.min_id) {
+								tx_delta->edge_partition_row_ids[eid] = {NumericCast<uint32_t>(part_idx), row_id};
+							}
+						} else {
+							seen_base_eids.insert(eid);
+							tx_delta->edge_partition_row_ids[eid] = {NumericCast<uint32_t>(part_idx), row_id};
+						}
+					} else {
+						auto dit = tx_delta->edge_partition_row_ids.find(eid);
+						if (dit != tx_delta->edge_partition_row_ids.end()) {
+							seen_delta_eids.insert(eid);
+							dit->second = {NumericCast<uint32_t>(part_idx), row_id};
+						} else {
+							idx_t src_ord = 0;
+							idx_t dst_ord = 0;
+							if (!CsrTryGetOrdinal(*snapshot, tx_delta.get(), src_id, src_ord) ||
+							    !CsrTryGetOrdinal(*snapshot, tx_delta.get(), dst_id, dst_ord)) {
+								return {nullptr, nullptr};
+							}
+							tx_delta->outgoing[src_ord].push_back({dst_ord, eid, edge_label_id});
+							tx_delta->incoming[dst_ord].push_back({src_ord, eid, edge_label_id});
+							tx_delta->edge_partition_row_ids[eid] = {NumericCast<uint32_t>(part_idx), row_id};
+							seen_delta_eids.insert(eid);
+							tx_delta->edge_count++;
+						}
+					}
+				}
+			}
+
+			if (ep.ids_match_rowids) {
+				for (uint64_t k = 0; k < ep.row_count; k++) {
+					if (!seen_contig[NumericCast<idx_t>(k)]) {
+						tx_delta->deleted_edge_ids.insert(ep.min_id + k);
+					}
+				}
+			} else {
+				for (const auto &entry : snapshot->noncontiguous_edge_row_ids) {
+					if (entry.second.first == part_idx && seen_base_eids.find(entry.first) == seen_base_eids.end()) {
+						tx_delta->deleted_edge_ids.insert(entry.first);
+					}
+				}
+			}
+			for (const auto &entry : tx_delta->edge_partition_row_ids) {
+				if (entry.second.first == part_idx && !is_base_edge_of_part(entry.first) &&
+				    seen_delta_eids.find(entry.first) == seen_delta_eids.end()) {
+					tx_delta->deleted_edge_ids.insert(entry.first);
+				}
+			}
+		}
+
+		return {snapshot, tx_delta};
+	}
+
+	// Wide managed graph: fast O(1) reuse when no writes touched its tables in or before this transaction.
+	auto v_table = ResolveDuckTable(context, snapshot->vertex_catalog_name, snapshot->vertex_schema_name,
+	                                snapshot->vertex_table_name);
+	auto e_table =
+	    ResolveDuckTable(context, snapshot->edge_catalog_name, snapshot->edge_schema_name, snapshot->edge_table_name);
+	if (!v_table || !e_table) {
+		return {nullptr, nullptr};
+	}
+	const bool v_dirty = global_prepared_dirty ||
+	                     LocalStorage::Get(context, v_table->catalog).GetStorage(v_table->GetStorage()) != nullptr ||
+	                     (observer && observer->planned_table_writes.count(snapshot->vertex_table_key) > 0) ||
+	                     ReadCsrTableWriteGeneration(context, snapshot->vertex_table_key) !=
+	                         snapshot->vertex_write_generation;
+	const bool e_dirty = global_prepared_dirty ||
+	                     LocalStorage::Get(context, e_table->catalog).GetStorage(e_table->GetStorage()) != nullptr ||
+	                     (observer && observer->planned_table_writes.count(snapshot->edge_table_key) > 0) ||
+	                     ReadCsrTableWriteGeneration(context, snapshot->edge_table_key) !=
+	                         snapshot->edge_write_generation;
+	if (!v_dirty && !e_dirty) {
+		return {snapshot, base_delta};
+	}
+	return {nullptr, nullptr};
+}
+
+static GqlCsrLease GqlGetCsrLease(ClientContext &context, const string &graph_name) {
 	auto storage = GetDerivedGraphStorageState(context);
 	storage->acquisition_count++;
+	if (!context.transaction.IsAutoCommit()) {
+		auto leases = context.registered_state->GetOrCreate<GqlCsrQueryLeases>("gql_csr_query_leases");
+		{
+			lock_guard<mutex> guard(leases->lock);
+			auto entry = leases->leases.find(graph_name);
+			if (entry != leases->leases.end()) {
+				return entry->second;
+			}
+		}
+		auto lease = TryBuildTransactionCsrLease(context, graph_name, *storage);
+		if (!lease.snapshot) {
+			throw NotImplementedException("CSR algorithms are not eligible inside an explicit transaction");
+		}
+		lock_guard<mutex> guard(leases->lock);
+		leases->leases[graph_name] = lease;
+		return lease;
+	}
 	return AcquireFullLease(context, graph_name, *storage);
 }
 
@@ -3284,18 +3702,197 @@ shared_ptr<const GqlCsrSnapshot> GqlGetUnchangedCsrSnapshot(ClientContext &conte
 	return GetPreparedTableSnapshot(context, graph_name, *storage, GQL_CSR_FULL);
 }
 
+// Materializes a private, compact CSR snapshot merging a committed base snapshot with a
+// transaction-local delta (inserts + vertex/edge tombstones) so graph algorithms can run
+// inside explicit transactions without branching on deltas in their hot loops.
+static shared_ptr<GqlCsrSnapshot> MaterializeSnapshotWithDelta(const GqlCsrSnapshot &base, const GqlCsrDelta &delta,
+                                                               GqlCsrCapabilities capabilities) {
+	auto out = make_shared_ptr<GqlCsrSnapshot>();
+	out->capabilities = base.capabilities | capabilities;
+	out->graph_id = base.graph_id;
+	out->graph_version = base.graph_version;
+	out->schema_version = base.schema_version;
+	out->label_ids = base.label_ids;
+	out->supports_delta = false;
+
+	const idx_t base_v = base.vertex_ids.size();
+	const idx_t delta_v = delta.vertex_ids.size();
+	const idx_t total_old_v = base_v + delta_v;
+	vector<idx_t> old_to_new(total_old_v, DConstants::INVALID_INDEX);
+
+	const bool check_del_v = delta.HasDeletedVertices();
+	const bool check_del_e = delta.HasDeletedEdges();
+	const bool has_vlabels = base.vertex_label_offsets.size() == base_v + 1;
+
+	vector<vector<uint32_t>> new_vlabels;
+	out->vertex_ids.reserve(total_old_v);
+	new_vlabels.reserve(total_old_v);
+
+	for (idx_t ord = 0; ord < base_v; ord++) {
+		const uint64_t vid = base.vertex_ids[ord];
+		if (check_del_v && delta.IsVertexDeleted(vid)) {
+			continue;
+		}
+		const idx_t new_ord = out->vertex_ids.size();
+		old_to_new[ord] = new_ord;
+		out->vertex_ids.push_back(vid);
+		out->ordinal_by_id.emplace(vid, new_ord);
+		vector<uint32_t> labels;
+		if (has_vlabels) {
+			const auto ls = base.vertex_label_offsets[ord];
+			const auto le = base.vertex_label_offsets[ord + 1];
+			labels.reserve(le - ls);
+			for (idx_t p = ls; p < le; p++) {
+				labels.push_back(base.vertex_label_ids[p]);
+			}
+		}
+		new_vlabels.push_back(std::move(labels));
+	}
+	for (idx_t d = 0; d < delta_v; d++) {
+		const uint64_t vid = delta.vertex_ids[d];
+		if (check_del_v && delta.IsVertexDeleted(vid)) {
+			continue;
+		}
+		const idx_t new_ord = out->vertex_ids.size();
+		old_to_new[base_v + d] = new_ord;
+		out->vertex_ids.push_back(vid);
+		out->ordinal_by_id.emplace(vid, new_ord);
+		new_vlabels.push_back(d < delta.vertex_labels.size() ? delta.vertex_labels[d] : vector<uint32_t>());
+	}
+
+	const idx_t new_v = out->vertex_ids.size();
+	out->vertex_label_offsets.resize(new_v + 1);
+	idx_t label_cursor = 0;
+	for (idx_t v = 0; v < new_v; v++) {
+		out->vertex_label_offsets[v] = label_cursor;
+		for (auto lid : new_vlabels[v]) {
+			out->vertex_label_ids.push_back(lid);
+			label_cursor++;
+		}
+	}
+	out->vertex_label_offsets[new_v] = label_cursor;
+
+	struct LiveEdge {
+		idx_t src;
+		idx_t dst;
+		uint64_t eid;
+		uint32_t lid;
+	};
+	vector<LiveEdge> live_edges;
+	live_edges.reserve(base.edge_count + delta.edge_count);
+
+	const bool has_eids = !base.outgoing_edge_ids.empty();
+	const bool has_elabels = base.outgoing_label_ids.size() == base.edge_count;
+	for (idx_t old_src = 0; old_src < base_v; old_src++) {
+		const idx_t new_src = old_to_new[old_src];
+		if (new_src == DConstants::INVALID_INDEX) {
+			continue;
+		}
+		const idx_t es = base.outgoing_offsets[old_src];
+		const idx_t ee = base.outgoing_offsets[old_src + 1];
+		for (idx_t p = es; p < ee; p++) {
+			const idx_t old_dst = base.outgoing_neighbors[p];
+			const idx_t new_dst = old_dst < total_old_v ? old_to_new[old_dst] : DConstants::INVALID_INDEX;
+			if (new_dst == DConstants::INVALID_INDEX) {
+				continue;
+			}
+			const uint64_t eid = has_eids ? base.outgoing_edge_ids[p] : 0;
+			if (check_del_e && has_eids && delta.IsEdgeDeleted(eid)) {
+				continue;
+			}
+			const uint32_t lid = has_elabels ? base.outgoing_label_ids[p] : 0;
+			live_edges.push_back({new_src, new_dst, eid, lid});
+		}
+	}
+	for (const auto &entry : delta.outgoing) {
+		const idx_t old_src = entry.first;
+		const idx_t new_src = old_src < total_old_v ? old_to_new[old_src] : DConstants::INVALID_INDEX;
+		if (new_src == DConstants::INVALID_INDEX) {
+			continue;
+		}
+		for (const auto &edge : entry.second) {
+			const idx_t new_dst = edge.neighbor < total_old_v ? old_to_new[edge.neighbor] : DConstants::INVALID_INDEX;
+			if (new_dst == DConstants::INVALID_INDEX) {
+				continue;
+			}
+			if (check_del_e && delta.IsEdgeDeleted(edge.edge_id)) {
+				continue;
+			}
+			live_edges.push_back({new_src, new_dst, edge.edge_id, edge.label_id});
+		}
+	}
+
+	const idx_t new_e = live_edges.size();
+	out->edge_count = new_e;
+	const bool compact_nbrs = new_v <= NumericLimits<uint32_t>::Maximum();
+	out->outgoing_offsets.assign(new_v + 1, 0);
+	out->incoming_offsets.assign(new_v + 1, 0);
+	out->outgoing_degrees.Resize(new_v, compact_nbrs);
+	for (const auto &e : live_edges) {
+		out->outgoing_offsets[e.src + 1]++;
+		out->incoming_offsets[e.dst + 1]++;
+	}
+	for (idx_t v = 0; v < new_v; v++) {
+		out->outgoing_degrees.Set(v, out->outgoing_offsets[v + 1]);
+		out->outgoing_offsets[v + 1] += out->outgoing_offsets[v];
+		out->incoming_offsets[v + 1] += out->incoming_offsets[v];
+	}
+	out->outgoing_neighbors.Resize(new_e, compact_nbrs);
+	out->incoming_neighbors.Resize(new_e, compact_nbrs);
+	out->outgoing_edge_ids.Resize(new_e, false);
+	out->incoming_edge_ids.Resize(new_e, false);
+	out->outgoing_label_ids.Reset(new_e, false, 0);
+	out->incoming_label_ids.Reset(new_e, false, 0);
+
+	vector<uint64_t> out_cursor(new_v);
+	vector<uint64_t> in_cursor(new_v);
+	for (idx_t v = 0; v < new_v; v++) {
+		out_cursor[v] = out->outgoing_offsets[v];
+		in_cursor[v] = out->incoming_offsets[v];
+	}
+	for (const auto &e : live_edges) {
+		const auto op = out_cursor[e.src]++;
+		out->outgoing_neighbors.Set(op, e.dst);
+		out->outgoing_edge_ids.Set(op, e.eid);
+		out->outgoing_label_ids.Set(op, e.lid);
+		const auto ip = in_cursor[e.dst]++;
+		out->incoming_neighbors.Set(ip, e.src);
+		out->incoming_edge_ids.Set(ip, e.eid);
+		out->incoming_label_ids.Set(ip, e.lid);
+	}
+	out->memory_bytes = out->outgoing_offsets.AllocatedBytes() + out->outgoing_neighbors.AllocatedBytes() +
+	                    out->incoming_offsets.AllocatedBytes() + out->incoming_neighbors.AllocatedBytes();
+	return out;
+}
+
 shared_ptr<const GqlCsrSnapshot> GqlGetOrBuildCsrSnapshot(ClientContext &context, const string &graph_name,
                                                           GqlCsrCapabilities capabilities, bool *built,
                                                           const string &weight_property) {
-	if (!context.transaction.IsAutoCommit()) {
-		throw NotImplementedException("CSR algorithms are not eligible inside an explicit transaction");
-	}
 	capabilities = NormalizeCsrCapabilities(capabilities);
 	if (built) {
 		*built = false;
 	}
 	auto storage = GetDerivedGraphStorageState(context);
 	storage->acquisition_count++;
+	if (!context.transaction.IsAutoCommit()) {
+		if (!weight_property.empty()) {
+			throw NotImplementedException("CSR algorithms are not eligible inside an explicit transaction");
+		}
+		auto lease = TryBuildTransactionCsrLease(context, graph_name, *storage);
+		if (!lease.snapshot) {
+			throw NotImplementedException("CSR algorithms are not eligible inside an explicit transaction");
+		}
+		const bool has_delta = lease.delta && (lease.delta->HasDeletedVertices() || lease.delta->HasDeletedEdges() ||
+		                                       !lease.delta->vertex_ids.empty() || lease.delta->edge_count > 0);
+		if (!has_delta && CsrHasCapabilities(lease.snapshot->capabilities, capabilities)) {
+			return lease.snapshot;
+		}
+		if (!has_delta) {
+			GqlCsrDelta empty_delta;
+			return MaterializeSnapshotWithDelta(*lease.snapshot, empty_delta, capabilities);
+		}
+		return MaterializeSnapshotWithDelta(*lease.snapshot, *lease.delta, capabilities);
+	}
 	bool performed_build = false;
 	bool tried_saved = false;
 	while (true) {
@@ -3324,10 +3921,14 @@ shared_ptr<const GqlCsrSnapshot> GqlGetOrBuildCsrSnapshot(ClientContext &context
 }
 
 shared_ptr<const GqlCsrSnapshot> GqlTryGetCsrSnapshot(ClientContext &context, const string &graph_name) {
-	if (!context.transaction.IsAutoCommit()) {
-		return nullptr;
-	}
 	auto storage = GetDerivedGraphStorageState(context);
+	if (!context.transaction.IsAutoCommit()) {
+		try {
+			return GqlGetCsrLease(context, graph_name).snapshot;
+		} catch (const Exception &) {
+			return nullptr;
+		}
+	}
 	try {
 		return AcquireFullLease(context, graph_name, *storage).snapshot;
 	} catch (const InvalidInputException &) {
