@@ -1,0 +1,163 @@
+# name: test/sql/gql_csr_has_edge.test
+# description: Single-edge EXISTS / NOT EXISTS lowers to vectorized gql_csr_has_edge probe when CSR is active
+# group: [gql]
+
+require duckgql
+
+# ------------------------------------------------------------------
+# 1. Partitioned managed graph (default) with CSR
+# ------------------------------------------------------------------
+statement ok
+CREATE GRAPH social TYPED {
+    (Person :Person {id INT64 NOT NULL, name STRING}),
+    (Person)-[:KNOWS]->(Person),
+    (Person)-[:FOLLOWS]->(Person)
+}
+
+statement ok
+SESSION SET GRAPH social
+
+statement ok
+INSERT (p1:Person {id: 1, name: 'Alice'})-[:KNOWS]->(p2:Person {id: 2, name: 'Bob'}),
+       (p2)-[:KNOWS]->(p3:Person {id: 3, name: 'Carol'}),
+       (p2)-[:KNOWS]->(p4:Person {id: 4, name: 'Dave'}),
+       (p1)-[:KNOWS]->(p4),
+       (p3)-[:FOLLOWS]->(p1),
+       (p4)-[:FOLLOWS]->(p4)
+
+statement ok
+CALL gql_build_csr('social')
+
+# Verify EXPLAIN uses gql_csr_has_edge instead of a hash LEFT/ANTI JOIN.
+query II
+EXPLAIN MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)
+WHERE element_id(a) <> element_id(c) AND NOT EXISTS { MATCH (a)-[:KNOWS]-(c) }
+RETURN a.name, b.name, c.name
+----
+physical_plan	<REGEX>:.*gql_csr_has_edge.*
+
+# LSQB Q9 shape: 2-hop KNOWS where (a) does NOT know (c) in either direction.
+# Alice->Bob->Carol (Alice does not know Carol) matches; Alice->Bob->Dave is excluded by Alice->Dave.
+query TTT
+MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)
+WHERE element_id(a) <> element_id(c) AND NOT EXISTS { MATCH (a)-[:KNOWS]-(c) }
+RETURN a.name, b.name, c.name
+----
+Alice	Bob	Carol
+
+# Positive EXISTS with directed (->) and reverse (<-) edges.
+query TT rowsort
+MATCH (a:Person), (b:Person)
+WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(b) }
+RETURN a.name, b.name
+----
+Carol	Alice
+Dave	Dave
+
+query TT rowsort
+MATCH (a:Person), (b:Person)
+WHERE EXISTS { MATCH (a)<-[:FOLLOWS]-(b) }
+RETURN a.name, b.name
+----
+Alice	Carol
+Dave	Dave
+
+# Unlabeled edge existence probe.
+query TT rowsort
+MATCH (a:Person), (b:Person)
+WHERE a.name = 'Carol' AND EXISTS { MATCH (a)-[]->(b) }
+RETURN a.name, b.name
+----
+Carol	Alice
+
+# openCypher pattern predicate lowers through the same CSR probe.
+statement ok
+SET query_dialect = 'cypher'
+
+query TTT
+MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)
+WHERE a <> c AND NOT (a)-[:KNOWS]-(c)
+RETURN a.name, b.name, c.name
+----
+Alice	Bob	Carol
+
+statement ok
+SET query_dialect = 'gql'
+
+# Delta insert after CSR build is observed by gql_csr_has_edge immediately.
+statement ok
+MATCH (a:Person), (c:Person) WHERE a.id = 1 AND c.id = 3 INSERT (a)-[:KNOWS]->(c)
+
+query TTT
+MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)
+WHERE element_id(a) <> element_id(c) AND NOT EXISTS { MATCH (a)-[:KNOWS]-(c) }
+RETURN a.name, b.name, c.name
+----
+
+# Inside an explicit transaction, EXISTS falls back cleanly to relational execution.
+statement ok
+BEGIN
+
+query TT rowsort
+MATCH (a:Person), (b:Person)
+WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(b) }
+RETURN a.name, b.name
+----
+Carol	Alice
+Dave	Dave
+
+statement ok
+ROLLBACK
+
+# ------------------------------------------------------------------
+# 2. Wide managed graph with CSR + delta
+# ------------------------------------------------------------------
+statement ok
+SET gql_managed_storage = 'wide'
+
+statement ok
+CREATE GRAPH wide_social TYPED {
+    (Person :Person {id INT64 NOT NULL, name STRING}),
+    (Person)-[:KNOWS]->(Person)
+}
+
+statement ok
+SESSION SET GRAPH wide_social
+
+statement ok
+INSERT (p1:Person {id: 1, name: 'A'})-[:KNOWS]->(p2:Person {id: 2, name: 'B'}),
+       (p2)-[:KNOWS]->(p3:Person {id: 3, name: 'C'}),
+       (p2)-[:KNOWS]->(p4:Person {id: 4, name: 'D'}),
+       (p1)-[:KNOWS]->(p4)
+
+statement ok
+CALL gql_build_csr('wide_social')
+
+query TTT
+MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)
+WHERE element_id(a) <> element_id(c) AND NOT EXISTS { MATCH (a)-[:KNOWS]-(c) }
+RETURN a.name, b.name, c.name
+----
+A	B	C
+
+statement ok
+MATCH (a:Person), (c:Person) WHERE a.id = 3 AND c.id = 1 INSERT (a)-[:KNOWS]->(c)
+
+# Undirected / ANY direction excludes A->B->C (due to C->A in delta), leaving C->A->D.
+query TTT rowsort
+MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)
+WHERE element_id(a) <> element_id(c) AND NOT EXISTS { MATCH (a)-[:KNOWS]-(c) }
+RETURN a.name, b.name, c.name
+----
+C	A	D
+
+# Directed probe A->C sees no forward edge for any of the 3-cycle chords or C->A->D.
+query TTT rowsort
+MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)
+WHERE element_id(a) <> element_id(c) AND NOT EXISTS { MATCH (a)-[:KNOWS]->(c) }
+RETURN a.name, b.name, c.name
+----
+A	B	C
+B	C	A
+C	A	B
+C	A	D

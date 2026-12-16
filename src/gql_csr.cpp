@@ -6484,4 +6484,329 @@ TableFunction GqlCsrEdgeStatsFunction() {
 	return function;
 }
 
+static inline bool SortedContainsU32(const uint32_t *data, uint32_t begin, uint32_t end, uint32_t target) {
+	const uint32_t count = end - begin;
+	if (count == 0) {
+		return false;
+	}
+	const uint32_t *first = data + begin;
+	const uint32_t *last = data + end;
+	if (count <= 8) {
+		for (const uint32_t *ptr = first; ptr < last; ++ptr) {
+			if (*ptr == target) {
+				return true;
+			}
+			if (*ptr > target) {
+				return false;
+			}
+		}
+		return false;
+	}
+	return std::binary_search(first, last, target);
+}
+
+static inline bool SortedContainsLiveU32(const uint32_t *data, const vector<uint64_t> &eids, uint32_t begin,
+                                         uint32_t end, uint32_t target, const GqlCsrDelta *delta) {
+	if (!delta || !delta->HasDeletedEdges() || eids.empty()) {
+		return SortedContainsU32(data, begin, end, target);
+	}
+	const uint32_t *first = data + begin;
+	const uint32_t *last = data + end;
+	const uint32_t *it = std::lower_bound(first, last, target);
+	while (it < last && *it == target) {
+		const auto pos = static_cast<idx_t>(it - data);
+		if (!delta->IsEdgeDeleted(eids[pos])) {
+			return true;
+		}
+		++it;
+	}
+	return false;
+}
+
+static inline bool TypedSliceHasDirectedEdge(const GqlTypedCsrSlice &slice, uint64_t src_id, uint64_t dst_id,
+                                             const GqlCsrDelta *delta = nullptr) {
+	if (delta && (delta->IsVertexDeleted(src_id) || delta->IsVertexDeleted(dst_id))) {
+		return false;
+	}
+	if (src_id < slice.src_base_id || src_id - slice.src_base_id >= slice.src_count || dst_id < slice.dst_base_id ||
+	    dst_id - slice.dst_base_id >= slice.dst_count) {
+		return false;
+	}
+	const auto local_src = static_cast<uint32_t>(src_id - slice.src_base_id);
+	const auto local_dst = static_cast<uint32_t>(dst_id - slice.dst_base_id);
+	const uint32_t out_s = slice.out_offsets[local_src];
+	const uint32_t out_e = slice.out_offsets[local_src + 1];
+	const uint32_t out_deg = out_e - out_s;
+	if (out_deg == 0) {
+		return false;
+	}
+	if (!slice.in_offsets.empty()) {
+		const uint32_t in_s = slice.in_offsets[local_dst];
+		const uint32_t in_e = slice.in_offsets[local_dst + 1];
+		const uint32_t in_deg = in_e - in_s;
+		if (in_deg == 0) {
+			return false;
+		}
+		if (in_deg < out_deg) {
+			return SortedContainsLiveU32(slice.in_neighbors.data(), slice.in_edge_ids, in_s, in_e, local_src, delta);
+		}
+	}
+	return SortedContainsLiveU32(slice.out_neighbors.data(), slice.out_edge_ids, out_s, out_e, local_dst, delta);
+}
+
+static inline bool DeltaHasDirectedEdge(const GqlCsrDelta &delta, idx_t src_ord, idx_t dst_ord, bool has_label,
+                                        uint32_t label_id) {
+	auto it = delta.outgoing.find(src_ord);
+	if (it == delta.outgoing.end()) {
+		return false;
+	}
+	const bool check_del_e = delta.HasDeletedEdges();
+	for (const auto &edge : it->second) {
+		if (edge.neighbor == dst_ord && (!has_label || edge.label_id == label_id) &&
+		    (!check_del_e || !delta.IsEdgeDeleted(edge.edge_id))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline bool WideCsrHasDirectedEdge(const GqlCsrSnapshot &snapshot, const GqlCsrDelta *delta, uint64_t src_id,
+                                          uint64_t dst_id, bool has_label, uint32_t label_id) {
+	if (delta && (delta->IsVertexDeleted(src_id) || delta->IsVertexDeleted(dst_id))) {
+		return false;
+	}
+	idx_t src_ord = 0;
+	idx_t dst_ord = 0;
+	if (!CsrTryGetOrdinal(snapshot, delta, src_id, src_ord) || !CsrTryGetOrdinal(snapshot, delta, dst_id, dst_ord)) {
+		return false;
+	}
+	const bool check_del_e = delta && delta->HasDeletedEdges();
+	const idx_t base_vertices = snapshot.vertex_ids.size();
+	if (src_ord < base_vertices && dst_ord < base_vertices) {
+		const idx_t out_s = snapshot.outgoing_offsets[src_ord];
+		const idx_t out_e = snapshot.outgoing_offsets[src_ord + 1];
+		const idx_t out_deg = out_e - out_s;
+		if (out_deg > 0) {
+			const bool has_in = snapshot.incoming_offsets.size() == base_vertices + 1;
+			if (has_in) {
+				const idx_t in_s = snapshot.incoming_offsets[dst_ord];
+				const idx_t in_e = snapshot.incoming_offsets[dst_ord + 1];
+				const idx_t in_deg = in_e - in_s;
+				if (in_deg == 0) {
+					goto check_delta;
+				}
+				if (in_deg < out_deg) {
+					for (idx_t pos = in_s; pos < in_e; pos++) {
+						if (snapshot.incoming_neighbors[pos] == src_ord &&
+						    (!has_label || snapshot.incoming_label_ids[pos] == label_id) &&
+						    (!check_del_e || !delta->IsEdgeDeleted(snapshot.incoming_edge_ids[pos]))) {
+							return true;
+						}
+					}
+					goto check_delta;
+				}
+			}
+			for (idx_t pos = out_s; pos < out_e; pos++) {
+				if (snapshot.outgoing_neighbors[pos] == dst_ord &&
+				    (!has_label || snapshot.outgoing_label_ids[pos] == label_id) &&
+				    (!check_del_e || !delta->IsEdgeDeleted(snapshot.outgoing_edge_ids[pos]))) {
+					return true;
+				}
+			}
+		}
+	}
+check_delta:
+	if (delta && delta->edge_count > 0) {
+		return DeltaHasDirectedEdge(*delta, src_ord, dst_ord, has_label, label_id);
+	}
+	return false;
+}
+
+struct CsrHasEdgeLocalState : FunctionLocalState {
+	string graph_name;
+	GqlCsrLease lease;
+};
+
+static unique_ptr<FunctionLocalState> CsrHasEdgeInitLocalState(ExpressionState &, const BoundFunctionExpression &,
+                                                               FunctionData *) {
+	return make_uniq<CsrHasEdgeLocalState>();
+}
+
+static void CsrHasEdgeExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	const auto count = args.size();
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto output = FlatVector::GetDataMutable<bool>(result);
+	FlatVector::ValidityMutable(result).SetAllValid(count);
+	if (count == 0) {
+		return;
+	}
+
+	auto graph_val = args.data[0].GetValue(0);
+	auto label_val = args.data[3].GetValue(0);
+	auto dir_val = args.data[4].GetValue(0);
+	if (graph_val.IsNull() || dir_val.IsNull()) {
+		memset(output, 0, count * sizeof(bool));
+		return;
+	}
+	const auto graph_name = graph_val.GetValue<string>();
+	const auto edge_label = label_val.IsNull() ? string() : label_val.GetValue<string>();
+	const auto direction = StringUtil::Lower(dir_val.GetValue<string>());
+	const bool check_out = direction == "out" || direction == "any";
+	const bool check_in = direction == "in" || direction == "any";
+
+	auto &local = ExecuteFunctionState::GetFunctionState(state)->Cast<CsrHasEdgeLocalState>();
+	if (!local.lease.snapshot || local.graph_name != graph_name) {
+		auto &context = state.GetContext();
+		local.lease = GqlGetCsrLease(context, graph_name);
+		local.graph_name = graph_name;
+	}
+	const auto &snapshot = *local.lease.snapshot;
+	const auto *delta = local.lease.delta.get();
+
+	const bool has_label = !edge_label.empty();
+	uint32_t label_id = 0;
+	if (has_label) {
+		auto it = snapshot.label_ids.find(edge_label);
+		if (it == snapshot.label_ids.end()) {
+			memset(output, 0, count * sizeof(bool));
+			return;
+		}
+		label_id = it->second;
+	}
+
+	UnifiedVectorFormat src_fmt;
+	UnifiedVectorFormat dst_fmt;
+	args.data[1].ToUnifiedFormat(src_fmt);
+	args.data[2].ToUnifiedFormat(dst_fmt);
+	const auto src_data = UnifiedVectorFormat::GetData<uint64_t>(src_fmt);
+	const auto dst_data = UnifiedVectorFormat::GetData<uint64_t>(dst_fmt);
+	const bool all_valid = src_fmt.validity.CannotHaveNull() && dst_fmt.validity.CannotHaveNull();
+	const bool has_delta = delta && delta->edge_count > 0;
+
+	if (snapshot.partitioned_managed && !snapshot.typed_csr_slices.empty()) {
+		vector<const GqlTypedCsrSlice *> slices;
+		if (has_label) {
+			auto it = snapshot.typed_csr_by_edge_label.find(label_id);
+			if (it != snapshot.typed_csr_by_edge_label.end()) {
+				slices.reserve(it->second.size());
+				for (auto idx : it->second) {
+					slices.push_back(&snapshot.typed_csr_slices[idx]);
+				}
+			}
+		} else {
+			slices.reserve(snapshot.typed_csr_slices.size());
+			for (const auto &slice : snapshot.typed_csr_slices) {
+				slices.push_back(&slice);
+			}
+		}
+
+		auto check_delta_pair = [&](uint64_t u_id, uint64_t v_id) -> bool {
+			idx_t u_ord = 0;
+			idx_t v_ord = 0;
+			if (!CsrTryGetOrdinal(snapshot, delta, u_id, u_ord) || !CsrTryGetOrdinal(snapshot, delta, v_id, v_ord)) {
+				return false;
+			}
+			return DeltaHasDirectedEdge(*delta, u_ord, v_ord, has_label, label_id);
+		};
+
+		const bool has_deletions = delta && (delta->HasDeletedVertices() || delta->HasDeletedEdges());
+		if (slices.size() == 1 && !has_delta && !has_deletions) {
+			const auto &slice = *slices[0];
+			if (all_valid && !src_fmt.sel->IsSet() && !dst_fmt.sel->IsSet()) {
+				for (idx_t row = 0; row < count; row++) {
+					const uint64_t u = src_data[row];
+					const uint64_t v = dst_data[row];
+					bool found = false;
+					if (check_out) {
+						found = TypedSliceHasDirectedEdge(slice, u, v);
+					}
+					if (!found && check_in) {
+						found = TypedSliceHasDirectedEdge(slice, v, u);
+					}
+					output[row] = found;
+				}
+				return;
+			}
+			for (idx_t row = 0; row < count; row++) {
+				const auto si = src_fmt.sel->get_index(row);
+				const auto di = dst_fmt.sel->get_index(row);
+				if (!all_valid && (!src_fmt.validity.RowIsValid(si) || !dst_fmt.validity.RowIsValid(di))) {
+					output[row] = false;
+					continue;
+				}
+				const uint64_t u = src_data[si];
+				const uint64_t v = dst_data[di];
+				bool found = false;
+				if (check_out) {
+					found = TypedSliceHasDirectedEdge(slice, u, v);
+				}
+				if (!found && check_in) {
+					found = TypedSliceHasDirectedEdge(slice, v, u);
+				}
+				output[row] = found;
+			}
+			return;
+		}
+
+		for (idx_t row = 0; row < count; row++) {
+			const auto si = src_fmt.sel->get_index(row);
+			const auto di = dst_fmt.sel->get_index(row);
+			if (!all_valid && (!src_fmt.validity.RowIsValid(si) || !dst_fmt.validity.RowIsValid(di))) {
+				output[row] = false;
+				continue;
+			}
+			const uint64_t u = src_data[si];
+			const uint64_t v = dst_data[di];
+			bool found = false;
+			for (const auto *slice : slices) {
+				if (check_out && TypedSliceHasDirectedEdge(*slice, u, v, delta)) {
+					found = true;
+					break;
+				}
+				if (check_in && TypedSliceHasDirectedEdge(*slice, v, u, delta)) {
+					found = true;
+					break;
+				}
+			}
+			if (!found && has_delta && (!has_deletions || (!delta->IsVertexDeleted(u) && !delta->IsVertexDeleted(v)))) {
+				if (check_out && check_delta_pair(u, v)) {
+					found = true;
+				} else if (check_in && check_delta_pair(v, u)) {
+					found = true;
+				}
+			}
+			output[row] = found;
+		}
+		return;
+	}
+
+	for (idx_t row = 0; row < count; row++) {
+		const auto si = src_fmt.sel->get_index(row);
+		const auto di = dst_fmt.sel->get_index(row);
+		if (!all_valid && (!src_fmt.validity.RowIsValid(si) || !dst_fmt.validity.RowIsValid(di))) {
+			output[row] = false;
+			continue;
+		}
+		const uint64_t u = src_data[si];
+		const uint64_t v = dst_data[di];
+		bool found = false;
+		if (check_out) {
+			found = WideCsrHasDirectedEdge(snapshot, delta, u, v, has_label, label_id);
+		}
+		if (!found && check_in) {
+			found = WideCsrHasDirectedEdge(snapshot, delta, v, u, has_label, label_id);
+		}
+		output[row] = found;
+	}
+}
+
+ScalarFunction GqlCsrHasEdgeFunction() {
+	ScalarFunction function(
+	    "gql_csr_has_edge",
+	    {LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	    LogicalType::BOOLEAN, CsrHasEdgeExecute, nullptr, nullptr, CsrHasEdgeInitLocalState);
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	return function;
+}
+
 } // namespace duckdb

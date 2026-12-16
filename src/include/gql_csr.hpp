@@ -966,5 +966,6 @@ TableFunction GqlBuildCsrFunction();
 TableFunction GqlCsrStatsFunction();
 TableFunction GqlCsrEdgeStatsFunction();
 TableFunction GqlCsrEndpointStatsFunction();
+ScalarFunction GqlCsrHasEdgeFunction();
 
 } // namespace duckdb

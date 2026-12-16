@@ -42,6 +42,7 @@
 #include "cypher_transformer.hpp"
 #include "gql_binder.hpp"
 #include "gql_catalog.hpp"
+#include "gql_csr.hpp"
 #include "gql_import.hpp"
 #include "gql_lowerer.hpp"
 #include "gql_mutation.hpp"
@@ -2883,6 +2884,101 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 
 	const string outer_alias = "__gql_call_outer";
 	auto outer_column = [&](idx_t column) { return "__gql_outer_" + to_string(column); };
+
+	// Fast path: single-edge existence probe `(v0)-[e]->(v1)` (or `<-` / `-`) between two
+	// incoming outer nodes with no extra filters, lowered directly to a vectorized CSR probe
+	// instead of materializing `SELECT DISTINCT` + a full-table LEFT/ANTI hash join.
+	if (options.context && body_match.predicates.empty() &&
+	    body_match.patterns.size() == 1 && body_match.patterns[0].elements.size() == 3) {
+		const auto &elems = body_match.patterns[0].elements;
+		const auto &v0 = elems[0];
+		const auto &e = elems[1];
+		const auto &v1 = elems[2];
+		const bool simple_direction = e.edge_direction == GqlEdgeDirection::RIGHT ||
+		                              e.edge_direction == GqlEdgeDirection::LEFT ||
+		                              e.edge_direction == GqlEdgeDirection::ANY;
+		if (v0.type == GqlPatternElementType::VERTEX && e.type == GqlPatternElementType::EDGE &&
+		    v1.type == GqlPatternElementType::VERTEX && simple_direction && v0.labels.empty() && !v0.label_expression &&
+		    v1.labels.empty() && !v1.label_expression && e.labels.size() <= 1 && !e.label_expression &&
+		    !v0.variable.IsEmpty() && !v1.variable.IsEmpty()) {
+			idx_t v0_col = DConstants::INVALID_INDEX;
+			idx_t v1_col = DConstants::INVALID_INDEX;
+			for (auto key : keys) {
+				if (outer_columns[key].second.id != GqlTypeId::NODE) {
+					continue;
+				}
+				if (outer_columns[key].first == v0.variable.value) {
+					v0_col = key;
+				}
+				if (outer_columns[key].first == v1.variable.value) {
+					v1_col = key;
+				}
+			}
+			const idx_t expected_keys = v0_col == v1_col ? 1 : 2;
+			if (v0_col != DConstants::INVALID_INDEX && v1_col != DConstants::INVALID_INDEX &&
+			    keys.size() == expected_keys) {
+				bool direction_compatible = true;
+				if (e.edge_direction != GqlEdgeDirection::ANY) {
+					auto edge_types = ReadEdgeTypes(options);
+					if (e.labels.size() == 1) {
+						auto it = edge_types.undirected.find(e.labels[0].value);
+						if (it != edge_types.undirected.end() && it->second) {
+							direction_compatible = false;
+						}
+					} else {
+						for (const auto &entry : edge_types.undirected) {
+							if (entry.second) {
+								direction_compatible = false;
+								break;
+							}
+						}
+					}
+				}
+				auto graph_name = GqlGetSelectedGraph(*options.context);
+				if (direction_compatible && !graph_name.empty() &&
+				    GqlTryGetCsrSnapshot(*options.context, graph_name)) {
+					const string direction = e.edge_direction == GqlEdgeDirection::RIGHT  ? "out"
+					                         : e.edge_direction == GqlEdgeDirection::LEFT ? "in"
+					                                                                      : "any";
+					const string edge_label = e.labels.empty() ? string() : e.labels[0].value;
+					const string incoming_alias = "__gql_exists_incoming";
+					auto incoming = make_uniq<SubqueryRef>(
+					    unique_ptr_cast<SQLStatement, SelectStatement>(std::move(outer)), Identifier(incoming_alias));
+					for (idx_t column = 0; column < outer_columns.size(); column++) {
+						incoming->column_name_alias.emplace_back(outer_column(column));
+					}
+					vector<unique_ptr<ParsedExpression>> probe_args;
+					probe_args.push_back(ConstantExpression::FromValue(Value(graph_name)));
+					probe_args.push_back(ElementKey(incoming_alias, outer_column(v0_col), GqlTypeId::NODE));
+					probe_args.push_back(ElementKey(incoming_alias, outer_column(v1_col), GqlTypeId::NODE));
+					probe_args.push_back(ConstantExpression::FromValue(Value(edge_label)));
+					probe_args.push_back(ConstantExpression::FromValue(Value(direction)));
+					auto has_edge = make_uniq<FunctionExpression>("gql_csr_has_edge", std::move(probe_args));
+
+					auto count = make_uniq<CaseExpression>();
+					CaseCheck check;
+					check.when_expr = std::move(has_edge);
+					check.then_expr = ConstantExpression::FromValue(Value::BIGINT(1));
+					count->CaseChecksMutable().push_back(std::move(check));
+					count->ElseMutable() = ConstantExpression::FromValue(Value::BIGINT(0));
+
+					auto probed = make_uniq<SelectNode>();
+					for (idx_t column = 0; column < outer_columns.size(); column++) {
+						probed->select_list.push_back(
+						    make_uniq<ColumnRefExpression>(Identifier(outer_column(column)), Identifier(incoming_alias)));
+					}
+					probed->select_list.push_back(std::move(count));
+					probed->from_table = std::move(incoming);
+
+					pair<string, GqlType> count_column {body_match.projections[0].alias.value,
+					                                    {GqlTypeId::INTEGER, false}};
+					columns = outer_columns;
+					columns.push_back(count_column);
+					return AsSelectStatement(std::move(probed));
+				}
+			}
+		}
+	}
 
 	// The body on its own, its key variables bound afresh: RETURN element_id(k1), ... per match.
 	// Matching a key afresh and keeping the matches with its incoming id equals matching it bound,

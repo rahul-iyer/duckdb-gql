@@ -266,6 +266,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(GqlCsrStatsFunction());
 	loader.RegisterFunction(GqlCsrEdgeStatsFunction());
 	loader.RegisterFunction(GqlCsrEndpointStatsFunction());
+	loader.RegisterFunction(GqlCsrHasEdgeFunction());
 	loader.RegisterFunction(GqlAlgorithmStatsFunction());
 	loader.RegisterFunction(GqlElementScanFunction());
 	loader.RegisterFunction(GqlGraphLayoutFunction());
