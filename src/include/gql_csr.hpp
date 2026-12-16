@@ -610,8 +610,22 @@ struct GqlCsrPartitionMapping {
 	uint64_t target_table_id = 0;
 };
 
+//! Fixed-size horizontal NodeGroup partition for chunked CSR (Kuzu / GraphAr / DuckDB row-group scale).
+static constexpr idx_t GQL_CSR_NODE_GROUP_SHIFT = 17;
+static constexpr idx_t GQL_CSR_NODE_GROUP_SIZE = idx_t(1) << GQL_CSR_NODE_GROUP_SHIFT;
+
+struct GqlCsrNodeGroupMeta {
+	uint32_t node_group_id = 0;
+	uint32_t vertex_start = 0;
+	uint32_t vertex_count = 0;
+	uint32_t out_edge_start = 0;
+	uint32_t out_edge_count = 0;
+	uint32_t in_edge_start = 0;
+	uint32_t in_edge_count = 0;
+};
+
 //! L2/L3-cache-friendly per-edge-partition CSR slice with partition-local uint32_t
-//! offsets and sorted local neighbor IDs (zero edge-label or vertex-label array scans).
+//! offsets, sorted local neighbor IDs, and 2^17-vertex NodeGroup chunk metadata.
 struct GqlTypedCsrSlice {
 	uint32_t edge_partition_idx = 0;
 	uint32_t src_vpart_idx = 0;
@@ -631,6 +645,7 @@ struct GqlTypedCsrSlice {
 	vector<uint32_t> in_offsets;
 	vector<uint32_t> in_neighbors;
 	vector<uint64_t> in_edge_ids;
+	vector<GqlCsrNodeGroupMeta> node_groups;
 };
 
 //! Rows inserted since a full snapshot was built, which stays immutable underneath. New
@@ -968,6 +983,8 @@ TableFunction GqlBuildCsrFunction();
 TableFunction GqlCsrStatsFunction();
 TableFunction GqlCsrEdgeStatsFunction();
 TableFunction GqlCsrEndpointStatsFunction();
+TableFunction GqlCsrNodeGroupsFunction();
+TableFunction GqlExportCsrParquetFunction();
 ScalarFunction GqlCsrHasEdgeFunction();
 
 } // namespace duckdb

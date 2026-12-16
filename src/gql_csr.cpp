@@ -1115,6 +1115,28 @@ static void BuildTypedCsrSlices(GqlCsrSnapshot &snapshot) {
 		if (has_incoming) {
 			sort_adj(slice.in_offsets, slice.in_neighbors, slice.in_edge_ids);
 		}
+		// Partition this typed slice into 2^17-vertex NodeGroup chunks for O(1) chunk
+		// addressing, fine-grained observability, and GraphAr-style Parquet CSR export.
+		const idx_t ng_count =
+		    slice.src_count == 0 ? 0 : ((slice.src_count + GQL_CSR_NODE_GROUP_SIZE - 1) >> GQL_CSR_NODE_GROUP_SHIFT);
+		slice.node_groups.reserve(ng_count);
+		for (idx_t ng = 0; ng < ng_count; ng++) {
+			const auto v_start = static_cast<uint32_t>(ng << GQL_CSR_NODE_GROUP_SHIFT);
+			const auto v_end =
+			    static_cast<uint32_t>(MinValue<idx_t>(slice.src_count, (ng + 1) << GQL_CSR_NODE_GROUP_SHIFT));
+			GqlCsrNodeGroupMeta meta;
+			meta.node_group_id = static_cast<uint32_t>(ng);
+			meta.vertex_start = v_start;
+			meta.vertex_count = v_end - v_start;
+			meta.out_edge_start = slice.out_offsets[v_start];
+			meta.out_edge_count = slice.out_offsets[v_end] - slice.out_offsets[v_start];
+			if (has_incoming && v_start < slice.in_offsets.size()) {
+				const auto in_end = MinValue<idx_t>(v_end, slice.in_offsets.size() - 1);
+				meta.in_edge_start = slice.in_offsets[v_start];
+				meta.in_edge_count = slice.in_offsets[in_end] - slice.in_offsets[v_start];
+			}
+			slice.node_groups.push_back(meta);
+		}
 		const auto slice_idx = snapshot.typed_csr_slices.size();
 		snapshot.typed_csr_by_edge_label[slice.edge_label_id].push_back(slice_idx);
 		snapshot.typed_csr_slices.push_back(std::move(slice));
@@ -3168,6 +3190,129 @@ static bool ScanCsrDelta(ClientContext &context, const string &graph_name, const
 	return true;
 }
 
+// Attempts incremental DuckLake Change Data Feed (CDF) catch-up between old_snapshot_id
+// and new_snapshot_id so LIVE DuckLake graphs avoid full Parquet CSR rebuilds on small commits.
+static bool TryCatchUpDuckLakeCsrCdf(ClientContext &context, const string &graph_name, const GqlCsrSnapshot &snapshot,
+                                     uint64_t new_snapshot_id, const shared_ptr<const GqlCsrDelta> &previous,
+                                     shared_ptr<const GqlCsrDelta> &result) {
+	if (!snapshot.has_source_snapshot || snapshot.source_catalog.empty() ||
+	    new_snapshot_id <= snapshot.source_snapshot_id) {
+		return false;
+	}
+	GqlTableGraphBinding binding;
+	if (!GqlTryLoadTableGraph(context, graph_name, binding) || !binding.capabilities.supports_cdf_delta ||
+	    binding.vertex.referenced_sources.size() != 1 || binding.edge.referenced_sources.size() != 1) {
+		return false;
+	}
+	const auto &vsrc = binding.vertex.referenced_sources[0];
+	const auto &esrc = binding.edge.referenced_sources[0];
+	if (esrc.labels.size() != 1) {
+		return false;
+	}
+	auto elabel_it = snapshot.label_ids.find(esrc.labels[0]);
+	if (elabel_it == snapshot.label_ids.end()) {
+		return false;
+	}
+	const uint32_t edge_label_id = elabel_it->second;
+	vector<uint32_t> vlabel_ids;
+	for (const auto &lbl : vsrc.labels) {
+		auto it = snapshot.label_ids.find(lbl);
+		if (it == snapshot.label_ids.end()) {
+			return false;
+		}
+		vlabel_ids.push_back(it->second);
+	}
+
+	const auto delta_limit = CsrDeltaRowLimit(snapshot);
+	auto delta = previous ? make_shared_ptr<GqlCsrDelta>(*previous) : make_shared_ptr<GqlCsrDelta>();
+	const idx_t base_vertices = snapshot.vertex_ids.size();
+	const auto old_snap = to_string(snapshot.source_snapshot_id);
+	const auto new_snap = to_string(new_snapshot_id);
+
+	try {
+		Connection connection(*context.db);
+		auto v_dels = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(vsrc.key_column) +
+		                                       " AS UBIGINT) FROM ducklake_table_deletions(" +
+		                                       GqlQuoteLiteral(vsrc.catalog_name) + ", " +
+		                                       GqlQuoteLiteral(vsrc.schema_name) + ", " +
+		                                       GqlQuoteLiteral(vsrc.table_name) + ", " + old_snap + ", " + new_snap +
+		                                       ")");
+		auto v_ins = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(vsrc.key_column) +
+		                                      " AS UBIGINT) FROM ducklake_table_insertions(" +
+		                                      GqlQuoteLiteral(vsrc.catalog_name) + ", " +
+		                                      GqlQuoteLiteral(vsrc.schema_name) + ", " +
+		                                      GqlQuoteLiteral(vsrc.table_name) + ", " + old_snap + ", " + new_snap +
+		                                      ")");
+		auto e_dels = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(esrc.key_column) +
+		                                       " AS UBIGINT) FROM ducklake_table_deletions(" +
+		                                       GqlQuoteLiteral(esrc.catalog_name) + ", " +
+		                                       GqlQuoteLiteral(esrc.schema_name) + ", " +
+		                                       GqlQuoteLiteral(esrc.table_name) + ", " + old_snap + ", " + new_snap +
+		                                       ")");
+		auto e_ins = GqlQuery(connection,
+		                      "SELECT CAST(" + GqlQuoteIdentifier(esrc.key_column) + " AS UBIGINT), CAST(" +
+		                          GqlQuoteIdentifier(esrc.source_column) + " AS UBIGINT), CAST(" +
+		                          GqlQuoteIdentifier(esrc.target_column) +
+		                          " AS UBIGINT) FROM ducklake_table_insertions(" + GqlQuoteLiteral(esrc.catalog_name) +
+		                          ", " + GqlQuoteLiteral(esrc.schema_name) + ", " + GqlQuoteLiteral(esrc.table_name) +
+		                          ", " + old_snap + ", " + new_snap + ")");
+
+		const idx_t total_changes = v_dels->RowCount() + v_ins->RowCount() + e_dels->RowCount() + e_ins->RowCount();
+		if (total_changes > delta_limit) {
+			return false;
+		}
+		for (idx_t r = 0; r < v_dels->RowCount(); r++) {
+			if (!v_dels->GetValue(0, r).IsNull()) {
+				delta->deleted_vertex_ids.insert(v_dels->GetValue(0, r).GetValue<uint64_t>());
+			}
+		}
+		for (idx_t r = 0; r < v_ins->RowCount(); r++) {
+			if (v_ins->GetValue(0, r).IsNull()) {
+				return false;
+			}
+			const uint64_t vid = v_ins->GetValue(0, r).GetValue<uint64_t>();
+			delta->deleted_vertex_ids.erase(vid);
+			idx_t existing = 0;
+			if (!GqlTryGetCsrOrdinal(snapshot, vid, existing) && delta->ordinal_by_id.find(vid) == delta->ordinal_by_id.end()) {
+				const idx_t new_ord = base_vertices + delta->vertex_ids.size();
+				delta->ordinal_by_id.emplace(vid, new_ord);
+				delta->vertex_ids.push_back(vid);
+				delta->vertex_labels.push_back(vlabel_ids);
+				for (auto lid : vlabel_ids) {
+					delta->vertex_ids_by_label[lid].push_back(vid);
+				}
+			}
+		}
+		for (idx_t r = 0; r < e_dels->RowCount(); r++) {
+			if (!e_dels->GetValue(0, r).IsNull()) {
+				delta->deleted_edge_ids.insert(e_dels->GetValue(0, r).GetValue<uint64_t>());
+			}
+		}
+		for (idx_t r = 0; r < e_ins->RowCount(); r++) {
+			if (e_ins->GetValue(0, r).IsNull() || e_ins->GetValue(1, r).IsNull() || e_ins->GetValue(2, r).IsNull()) {
+				return false;
+			}
+			const uint64_t eid = e_ins->GetValue(0, r).GetValue<uint64_t>();
+			const uint64_t src_id = e_ins->GetValue(1, r).GetValue<uint64_t>();
+			const uint64_t dst_id = e_ins->GetValue(2, r).GetValue<uint64_t>();
+			delta->deleted_edge_ids.erase(eid);
+			idx_t src_ord = 0;
+			idx_t dst_ord = 0;
+			if (!CsrTryGetOrdinal(snapshot, delta.get(), src_id, src_ord) ||
+			    !CsrTryGetOrdinal(snapshot, delta.get(), dst_id, dst_ord)) {
+				return false;
+			}
+			delta->outgoing[src_ord].push_back({dst_ord, eid, edge_label_id});
+			delta->incoming[dst_ord].push_back({src_ord, eid, edge_label_id});
+			delta->edge_count++;
+		}
+		result = std::move(delta);
+		return true;
+	} catch (const std::exception &) {
+		return false;
+	}
+}
+
 static GqlCsrLease ResolveFullLease(ClientContext &context, const string &graph_name,
                                     GqlDerivedGraphStorageState &storage) {
 	bool rebuilt = false;
@@ -3191,6 +3336,38 @@ static GqlCsrLease ResolveFullLease(ClientContext &context, const string &graph_
 							break;
 						}
 					}
+				}
+			}
+		}
+		// DuckLake LIVE incremental CDF catch-up when snapshot advanced.
+		if (!snapshot && graph.has_source_snapshot) {
+			shared_ptr<GqlCsrSnapshot> stale_lake;
+			shared_ptr<const GqlCsrDelta> prev_delta;
+			{
+				lock_guard<mutex> guard(storage.lock);
+				auto entry = storage.snapshots.find(graph.graph_id);
+				if (entry != storage.snapshots.end()) {
+					for (const auto &candidate : entry->second) {
+						if (candidate->has_source_snapshot &&
+						    StringUtil::CIEquals(candidate->source_catalog, graph.source_catalog) &&
+						    candidate->source_snapshot_id < graph.source_snapshot_id &&
+						    (candidate->capabilities & GQL_CSR_FULL) == GQL_CSR_FULL) {
+							stale_lake = candidate;
+							prev_delta = candidate->delta;
+							break;
+						}
+					}
+				}
+			}
+			if (stale_lake) {
+				lock_guard<mutex> catch_up(storage.delta_catch_up_lock);
+				shared_ptr<const GqlCsrDelta> new_delta;
+				if (TryCatchUpDuckLakeCsrCdf(context, graph_name, *stale_lake, graph.source_snapshot_id, prev_delta,
+				                             new_delta)) {
+					lock_guard<mutex> guard(storage.lock);
+					stale_lake->delta = new_delta;
+					stale_lake->source_snapshot_id = graph.source_snapshot_id;
+					return {stale_lake, new_delta};
 				}
 			}
 		}
@@ -7511,6 +7688,213 @@ ScalarFunction GqlCsrHasEdgeFunction() {
 	    LogicalType::BOOLEAN, CsrHasEdgeExecute, nullptr, nullptr, CsrHasEdgeInitLocalState);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	return function;
+}
+
+struct CsrNodeGroupsState : GlobalTableFunctionState {
+	struct Row {
+		uint32_t edge_partition_idx;
+		string edge_label;
+		uint32_t node_group_id;
+		uint32_t vertex_start;
+		uint32_t vertex_count;
+		uint32_t out_edge_count;
+		uint32_t in_edge_count;
+		uint64_t estimated_bytes;
+	};
+	vector<Row> rows;
+	idx_t offset = 0;
+};
+
+static unique_ptr<FunctionData> CsrNodeGroupsBind(ClientContext &, TableFunctionBindInput &input,
+                                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs.size() != 1 || input.inputs[0].IsNull()) {
+		throw BinderException("gql_csr_node_groups requires a graph name");
+	}
+	auto result = make_uniq<CsrBindData>();
+	result->graph_name = input.inputs[0].GetValue<string>();
+	names = {"edge_partition_idx", "edge_label",     "node_group_id", "vertex_start",
+	         "vertex_count",       "out_edge_count", "in_edge_count", "estimated_bytes"};
+	return_types = {LogicalType::UINTEGER, LogicalType::VARCHAR,  LogicalType::UINTEGER, LogicalType::UINTEGER,
+	                LogicalType::UINTEGER, LogicalType::UINTEGER, LogicalType::UINTEGER, LogicalType::UBIGINT};
+	return std::move(result);
+}
+
+static unique_ptr<GlobalTableFunctionState> CsrNodeGroupsInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &data = input.bind_data->Cast<CsrBindData>();
+	auto lease = GqlGetCsrLease(context, data.graph_name);
+	const auto &snapshot = *lease.snapshot;
+	auto state = make_uniq<CsrNodeGroupsState>();
+
+	unordered_map<uint32_t, string> label_by_id;
+	for (const auto &entry : snapshot.label_ids) {
+		label_by_id[entry.second] = entry.first;
+	}
+	for (const auto &slice : snapshot.typed_csr_slices) {
+		auto it = label_by_id.find(slice.edge_label_id);
+		const string label = it != label_by_id.end() ? it->second : string();
+		const uint64_t eid_bytes = slice.out_edge_ids.empty() ? 0 : sizeof(uint64_t);
+		for (const auto &ng : slice.node_groups) {
+			const uint64_t bytes =
+			    static_cast<uint64_t>(ng.vertex_count + 1) * sizeof(uint32_t) * (slice.in_offsets.empty() ? 1 : 2) +
+			    static_cast<uint64_t>(ng.out_edge_count) * (sizeof(uint32_t) + eid_bytes) +
+			    static_cast<uint64_t>(ng.in_edge_count) * (sizeof(uint32_t) + eid_bytes);
+			state->rows.push_back({slice.edge_partition_idx, label, ng.node_group_id, ng.vertex_start, ng.vertex_count,
+			                       ng.out_edge_count, ng.in_edge_count, bytes});
+		}
+	}
+	return std::move(state);
+}
+
+static void CsrNodeGroupsExecute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<CsrNodeGroupsState>();
+	const auto remaining = state.rows.size() - state.offset;
+	const auto count = MinValue<idx_t>(remaining, STANDARD_VECTOR_SIZE);
+	if (count == 0) {
+		output.SetCardinality(0);
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		const auto &r = state.rows[state.offset + i];
+		output.data[0].SetValue(i, Value::UINTEGER(r.edge_partition_idx));
+		output.data[1].SetValue(i, Value(r.edge_label));
+		output.data[2].SetValue(i, Value::UINTEGER(r.node_group_id));
+		output.data[3].SetValue(i, Value::UINTEGER(r.vertex_start));
+		output.data[4].SetValue(i, Value::UINTEGER(r.vertex_count));
+		output.data[5].SetValue(i, Value::UINTEGER(r.out_edge_count));
+		output.data[6].SetValue(i, Value::UINTEGER(r.in_edge_count));
+		output.data[7].SetValue(i, Value::UBIGINT(r.estimated_bytes));
+	}
+	state.offset += count;
+	output.SetCardinality(count);
+}
+
+TableFunction GqlCsrNodeGroupsFunction() {
+	return TableFunction("gql_csr_node_groups", {LogicalType::VARCHAR}, CsrNodeGroupsExecute, CsrNodeGroupsBind,
+	                     CsrNodeGroupsInit);
+}
+
+struct ExportCsrParquetBindData : TableFunctionData {
+	string graph_name;
+	string output_prefix;
+};
+
+struct ExportCsrParquetState : GlobalTableFunctionState {
+	struct Row {
+		string edge_label;
+		uint32_t node_group_count;
+		uint64_t edge_count;
+		string edges_path;
+		string offsets_path;
+	};
+	vector<Row> rows;
+	idx_t offset = 0;
+};
+
+static unique_ptr<FunctionData> ExportCsrParquetBind(ClientContext &, TableFunctionBindInput &input,
+                                                     vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs.size() != 2 || input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+		throw BinderException("gql_export_csr_parquet requires (graph_name, output_prefix)");
+	}
+	auto result = make_uniq<ExportCsrParquetBindData>();
+	result->graph_name = input.inputs[0].GetValue<string>();
+	result->output_prefix = input.inputs[1].GetValue<string>();
+	names = {"edge_label", "node_group_count", "edge_count", "edges_path", "offsets_path"};
+	return_types = {LogicalType::VARCHAR, LogicalType::UINTEGER, LogicalType::UBIGINT, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR};
+	return std::move(result);
+}
+
+static unique_ptr<GlobalTableFunctionState> ExportCsrParquetInit(ClientContext &context,
+                                                                 TableFunctionInitInput &input) {
+	auto &data = input.bind_data->Cast<ExportCsrParquetBindData>();
+	auto lease = GqlGetCsrLease(context, data.graph_name);
+	const auto &snapshot = *lease.snapshot;
+	auto state = make_uniq<ExportCsrParquetState>();
+
+	unordered_map<uint32_t, string> label_by_id;
+	for (const auto &entry : snapshot.label_ids) {
+		label_by_id[entry.second] = entry.first;
+	}
+
+	Connection connection(*context.db);
+	for (idx_t sidx = 0; sidx < snapshot.typed_csr_slices.size(); sidx++) {
+		const auto &slice = snapshot.typed_csr_slices[sidx];
+		auto it = label_by_id.find(slice.edge_label_id);
+		const string label = it != label_by_id.end() ? it->second : ("edge_" + to_string(sidx));
+		const string safe_label = StringUtil::Replace(label, "/", "_");
+		const string edges_path =
+		    data.output_prefix + "_csr_edges_" + safe_label + "_p" + to_string(slice.edge_partition_idx) + ".parquet";
+		const string offsets_path =
+		    data.output_prefix + "_csr_offsets_" + safe_label + "_p" + to_string(slice.edge_partition_idx) + ".parquet";
+
+		GqlQuery(connection,
+		         "CREATE TEMP TABLE __gql_export_edges (node_group_id UINTEGER, src_local_id UINTEGER, "
+		         "dst_local_id UINTEGER, edge_id UBIGINT)");
+		GqlQuery(connection,
+		         "CREATE TEMP TABLE __gql_export_offsets (node_group_id UINTEGER, src_local_id UINTEGER, "
+		         "out_offset UINTEGER, out_degree UINTEGER)");
+		{
+			Appender eapp(connection, "temp", "main", "__gql_export_edges");
+			Appender oapp(connection, "temp", "main", "__gql_export_offsets");
+			const bool has_eids = !slice.out_edge_ids.empty();
+			for (uint32_t v = 0; v < slice.src_count; v++) {
+				const uint32_t ng = v >> GQL_CSR_NODE_GROUP_SHIFT;
+				const uint32_t os = slice.out_offsets[v];
+				const uint32_t oe = slice.out_offsets[v + 1];
+				oapp.BeginRow();
+				oapp.Append<uint32_t>(ng);
+				oapp.Append<uint32_t>(v);
+				oapp.Append<uint32_t>(os);
+				oapp.Append<uint32_t>(oe - os);
+				oapp.EndRow();
+				for (uint32_t p = os; p < oe; p++) {
+					eapp.BeginRow();
+					eapp.Append<uint32_t>(ng);
+					eapp.Append<uint32_t>(v);
+					eapp.Append<uint32_t>(slice.out_neighbors[p]);
+					eapp.Append<uint64_t>(has_eids ? slice.out_edge_ids[p] : 0);
+					eapp.EndRow();
+				}
+			}
+			eapp.Close();
+			oapp.Close();
+		}
+		GqlQuery(connection, "COPY (SELECT * FROM __gql_export_edges ORDER BY node_group_id, src_local_id, dst_local_id) "
+		                     "TO " + GqlQuoteLiteral(edges_path) + " (FORMAT PARQUET, COMPRESSION ZSTD)");
+		GqlQuery(connection, "COPY (SELECT * FROM __gql_export_offsets ORDER BY node_group_id, src_local_id) "
+		                     "TO " + GqlQuoteLiteral(offsets_path) + " (FORMAT PARQUET, COMPRESSION ZSTD)");
+		GqlQuery(connection, "DROP TABLE __gql_export_edges");
+		GqlQuery(connection, "DROP TABLE __gql_export_offsets");
+
+		state->rows.push_back({label, static_cast<uint32_t>(slice.node_groups.size()),
+		                       static_cast<uint64_t>(slice.out_neighbors.size()), edges_path, offsets_path});
+	}
+	return std::move(state);
+}
+
+static void ExportCsrParquetExecute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<ExportCsrParquetState>();
+	const auto remaining = state.rows.size() - state.offset;
+	const auto count = MinValue<idx_t>(remaining, STANDARD_VECTOR_SIZE);
+	if (count == 0) {
+		output.SetCardinality(0);
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		const auto &r = state.rows[state.offset + i];
+		output.data[0].SetValue(i, Value(r.edge_label));
+		output.data[1].SetValue(i, Value::UINTEGER(r.node_group_count));
+		output.data[2].SetValue(i, Value::UBIGINT(r.edge_count));
+		output.data[3].SetValue(i, Value(r.edges_path));
+		output.data[4].SetValue(i, Value(r.offsets_path));
+	}
+	state.offset += count;
+	output.SetCardinality(count);
+}
+
+TableFunction GqlExportCsrParquetFunction() {
+	return TableFunction("gql_export_csr_parquet", {LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                     ExportCsrParquetExecute, ExportCsrParquetBind, ExportCsrParquetInit);
 }
 
 } // namespace duckdb
