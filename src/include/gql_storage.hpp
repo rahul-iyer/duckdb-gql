@@ -19,6 +19,8 @@ TableFunction GqlDropPropertyIndexFunction();
 TableFunction GqlPropertyIndexesFunction();
 TableFunction GqlMutationControlFunction();
 TableFunction GqlCompactGraphFunction();
+TableFunction GqlPublishGraphCatalogFunction();
+TableFunction GqlSyncGraphCatalogFunction();
 ScalarFunction GqlNextPartitionIdFunction();
 uint64_t GqlPartitionSlabSize(uint64_t row_count);
 void GqlCreatePartitionSequence(Connection &connection, const string &table_name, uint64_t start_id, uint64_t max_id);

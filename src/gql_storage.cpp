@@ -3264,4 +3264,352 @@ TableFunction GqlCompactGraphFunction() {
 	return function;
 }
 
+struct PublishCatalogBindData : TableFunctionData {
+	string graph_name;
+	string target_catalog;
+};
+
+static unique_ptr<FunctionData> PublishCatalogBind(ClientContext &, TableFunctionBindInput &input,
+                                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs.size() != 2 || input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+		throw BinderException("gql_publish_graph_catalog requires (graph_name, target_catalog)");
+	}
+	auto result = make_uniq<PublishCatalogBindData>();
+	result->graph_name = input.inputs[0].GetValue<string>();
+	result->target_catalog = input.inputs[1].GetValue<string>();
+	names = {"graph_name", "target_catalog", "element_tables_published"};
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::UBIGINT};
+	return std::move(result);
+}
+
+static void EnsureSharedCatalogTables(Connection &connection, const string &target_catalog) {
+	auto qcat = GqlQuoteIdentifier(target_catalog);
+	GqlQuery(connection, "CREATE SCHEMA IF NOT EXISTS " + qcat + ".__duckgql");
+	GqlQuery(connection, "CREATE TABLE IF NOT EXISTS " + qcat +
+	                         ".__duckgql.graph_definitions ("
+	                         "graph_name VARCHAR, "
+	                         "storage_mode VARCHAR, "
+	                         "schema_kind VARCHAR, "
+	                         "is_typed BOOLEAN, "
+	                         "source_kind VARCHAR, "
+	                         "source_catalog VARCHAR, "
+	                         "snapshot_policy VARCHAR, "
+	                         "access_mode VARCHAR, "
+	                         "schema_fingerprint VARCHAR)");
+	GqlQuery(connection, "CREATE TABLE IF NOT EXISTS " + qcat +
+	                         ".__duckgql.graph_element_mappings ("
+	                         "graph_name VARCHAR, "
+	                         "element_kind VARCHAR, "
+	                         "catalog_name VARCHAR, "
+	                         "schema_name VARCHAR, "
+	                         "table_name VARCHAR, "
+	                         "key_column VARCHAR, "
+	                         "ownership VARCHAR, "
+	                         "access_mode VARCHAR, "
+	                         "static_labels VARCHAR[], "
+	                         "label_column VARCHAR, "
+	                         "label_is_list BOOLEAN, "
+	                         "source_column VARCHAR, "
+	                         "target_column VARCHAR, "
+	                         "property_names VARCHAR[], "
+	                         "property_columns VARCHAR[])");
+}
+
+static void PublishCatalogExecute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SingleRowState>();
+	if (state.done) {
+		return;
+	}
+	state.done = true;
+	auto &data = input.bind_data->Cast<PublishCatalogBindData>();
+	GqlTableGraphBinding binding;
+	if (!GqlTryLoadTableGraph(context, data.graph_name, binding)) {
+		throw InvalidInputException("Graph '%s' does not exist or has no table storage", data.graph_name);
+	}
+	Connection connection(*context.db);
+	EnsureSharedCatalogTables(connection, data.target_catalog);
+	auto qcat = GqlQuoteIdentifier(data.target_catalog);
+	auto qname = GqlQuoteLiteral(data.graph_name);
+
+	auto schema_row = GqlQuery(connection, "SELECT coalesce(gs.storage_mode, 'TABLE_BACKED'), "
+	                                       "coalesce(sc.schema_kind, 'ANY'), coalesce(sc.is_typed, false), "
+	                                       "coalesce(src.schema_fingerprint, '') "
+	                                       "FROM gql_internal.graphs g "
+	                                       "LEFT JOIN gql_internal.graph_storage gs USING (graph_id) "
+	                                       "LEFT JOIN gql_internal.graph_schemas sc USING (graph_id) "
+	                                       "LEFT JOIN gql_internal.graph_sources src USING (graph_id) "
+	                                       "WHERE g.graph_id = " + to_string(binding.graph_id));
+	const string storage_mode = schema_row->RowCount() > 0 ? schema_row->GetValue(0, 0).GetValue<string>() : "TABLE_BACKED";
+	const string schema_kind = schema_row->RowCount() > 0 ? schema_row->GetValue(1, 0).GetValue<string>() : "ANY";
+	const bool is_typed = schema_row->RowCount() > 0 ? schema_row->GetValue(2, 0).GetValue<bool>() : false;
+	const string schema_fingerprint = schema_row->RowCount() > 0 ? schema_row->GetValue(3, 0).GetValue<string>() : "";
+
+	auto format_str_list = [](const vector<string> &items) {
+		string s = "[";
+		for (idx_t i = 0; i < items.size(); i++) {
+			if (i > 0) {
+				s += ", ";
+			}
+			s += GqlQuoteLiteral(items[i]);
+		}
+		s += "]::VARCHAR[]";
+		return s;
+	};
+
+	GqlQuery(connection, "DELETE FROM " + qcat + ".__duckgql.graph_element_mappings WHERE graph_name = " + qname);
+	GqlQuery(connection, "DELETE FROM " + qcat + ".__duckgql.graph_definitions WHERE graph_name = " + qname);
+	GqlQuery(connection, "INSERT INTO " + qcat +
+	                         ".__duckgql.graph_definitions VALUES (" + qname + ", " + GqlQuoteLiteral(storage_mode) +
+	                         ", " + GqlQuoteLiteral(schema_kind) + ", " + (is_typed ? "true" : "false") + ", " +
+	                         GqlQuoteLiteral(binding.source_kind) + ", " + GqlQuoteLiteral(binding.source_catalog) +
+	                         ", " + GqlQuoteLiteral(binding.snapshot_policy) + ", " +
+	                         GqlQuoteLiteral(binding.access_mode) + ", " + GqlQuoteLiteral(schema_fingerprint) + ")");
+
+	uint64_t published_tables = 0;
+	auto insert_mapping = [&](const char *kind, const string &cat, const string &sch, const string &tbl,
+	                          const string &key_col, const string &ownership, const string &access,
+	                          const vector<string> &static_labels, const string &label_col, bool label_is_list,
+	                          const string &src_col, const string &dst_col,
+	                          const unordered_map<string, string> &props) {
+		vector<string> pnames, pcols;
+		for (const auto &entry : props) {
+			pnames.push_back(entry.first);
+			pcols.push_back(entry.second);
+		}
+		GqlQuery(connection,
+		         "INSERT INTO " + qcat + ".__duckgql.graph_element_mappings VALUES (" + qname + ", " +
+		             GqlQuoteLiteral(kind) + ", " + GqlQuoteLiteral(cat) + ", " + GqlQuoteLiteral(sch) + ", " +
+		             GqlQuoteLiteral(tbl) + ", " + GqlQuoteLiteral(key_col) + ", " + GqlQuoteLiteral(ownership) + ", " +
+		             GqlQuoteLiteral(access) + ", " + format_str_list(static_labels) + ", " +
+		             GqlQuoteLiteral(label_col) + ", " + (label_is_list ? "true" : "false") + ", " +
+		             GqlQuoteLiteral(src_col) + ", " + GqlQuoteLiteral(dst_col) + ", " + format_str_list(pnames) +
+		             ", " + format_str_list(pcols) + ")");
+		published_tables++;
+	};
+
+	auto publish_element = [&](const char *kind, const GqlElementTableBinding &elem, bool is_edge) {
+		if (!elem.referenced_sources.empty()) {
+			for (const auto &rs : elem.referenced_sources) {
+				insert_mapping(kind, rs.catalog_name, rs.schema_name, rs.table_name, rs.key_column, elem.ownership,
+				               binding.access_mode.empty() ? "READ_ONLY" : binding.access_mode, rs.labels, "", false,
+				               rs.source_column, rs.target_column, rs.property_columns);
+			}
+		} else if (elem.IsPartitionedManaged()) {
+			for (const auto &mp : elem.managed_partitions) {
+				insert_mapping(kind, mp.catalog_name, mp.schema_name, mp.table_name, mp.key_column, elem.ownership,
+				               "READ_WRITE", mp.static_labels, "", false, mp.source_column, mp.target_column,
+				               mp.property_columns);
+			}
+		} else {
+			insert_mapping(kind, elem.catalog_name, elem.schema_name, elem.table_name, elem.key_column, elem.ownership,
+			               "READ_WRITE", elem.static_labels, elem.label_column, elem.label_is_list,
+			               is_edge ? binding.edge_source_column : "", is_edge ? binding.edge_target_column : "",
+			               elem.property_columns);
+		}
+	};
+	publish_element("VERTEX", binding.vertex, false);
+	publish_element("EDGE", binding.edge, true);
+
+	output.data[0].SetValue(0, Value(data.graph_name));
+	output.data[1].SetValue(0, Value(data.target_catalog));
+	output.data[2].SetValue(0, Value::UBIGINT(published_tables));
+	output.SetCardinality(1);
+}
+
+TableFunction GqlPublishGraphCatalogFunction() {
+	TableFunction function("gql_publish_graph_catalog", {LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                       PublishCatalogExecute, PublishCatalogBind, SingleRowInit);
+	return function;
+}
+
+struct SyncCatalogBindData : TableFunctionData {
+	string source_catalog;
+};
+
+struct SyncCatalogState : GlobalTableFunctionState {
+	vector<pair<string, string>> rows;
+	idx_t offset = 0;
+};
+
+static unique_ptr<FunctionData> SyncCatalogBind(ClientContext &, TableFunctionBindInput &input,
+                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs.size() != 1 || input.inputs[0].IsNull()) {
+		throw BinderException("gql_sync_graph_catalog requires a catalog name");
+	}
+	auto result = make_uniq<SyncCatalogBindData>();
+	result->source_catalog = input.inputs[0].GetValue<string>();
+	names = {"graph_name", "status"};
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+	return std::move(result);
+}
+
+static unique_ptr<GlobalTableFunctionState> SyncCatalogInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &data = input.bind_data->Cast<SyncCatalogBindData>();
+	auto state = make_uniq<SyncCatalogState>();
+	Connection connection(*context.db);
+	GqlEnsureStorage(connection);
+	auto qcat = GqlQuoteIdentifier(data.source_catalog);
+	auto defs = GqlQuery(connection, "SELECT graph_name, storage_mode, schema_kind, is_typed, source_kind, "
+	                                 "source_catalog, snapshot_policy, access_mode, schema_fingerprint FROM " +
+	                                     qcat + ".__duckgql.graph_definitions ORDER BY graph_name");
+	for (idx_t r = 0; r < defs->RowCount(); r++) {
+		const auto gname = defs->GetValue(0, r).GetValue<string>();
+		uint64_t existing_id = 0;
+		if (TryGetGraphId(connection, gname, existing_id)) {
+			state->rows.emplace_back(gname, "already_exists");
+			continue;
+		}
+		const auto storage_mode = defs->GetValue(1, r).GetValue<string>();
+		const auto schema_kind = defs->GetValue(2, r).GetValue<string>();
+		const bool is_typed = defs->GetValue(3, r).GetValue<bool>();
+		const auto source_kind = defs->GetValue(4, r).IsNull() ? string() : defs->GetValue(4, r).GetValue<string>();
+		const auto src_cat = defs->GetValue(5, r).IsNull() ? string() : defs->GetValue(5, r).GetValue<string>();
+		const auto snap_policy = defs->GetValue(6, r).IsNull() ? string() : defs->GetValue(6, r).GetValue<string>();
+		const auto access_mode = defs->GetValue(7, r).IsNull() ? string() : defs->GetValue(7, r).GetValue<string>();
+
+		auto maps = GqlQuery(connection,
+		                     "SELECT element_kind, catalog_name, schema_name, table_name, key_column, ownership, "
+		                     "access_mode, static_labels, label_column, label_is_list, source_column, target_column, "
+		                     "property_names, property_columns FROM " +
+		                         qcat + ".__duckgql.graph_element_mappings WHERE graph_name = " + GqlQuoteLiteral(gname));
+		connection.BeginTransaction();
+		try {
+			auto gid = GqlQuery(connection, "INSERT INTO gql_internal.graphs (graph_name) VALUES (" +
+			                                    GqlQuoteLiteral(gname) + ") RETURNING graph_id")
+			               ->GetValue(0, 0)
+			               .GetValue<uint64_t>();
+			GqlQuery(connection, "INSERT INTO gql_internal.graph_storage (graph_id, storage_mode, schema_version, "
+			                     "csr_policy) VALUES (" +
+			                         to_string(gid) + ", " + GqlQuoteLiteral(storage_mode) + ", 1, 'MANUAL')");
+			GqlQuery(connection, "INSERT INTO gql_internal.graph_schemas (graph_id, schema_kind, is_typed) VALUES (" +
+			                         to_string(gid) + ", " + GqlQuoteLiteral(schema_kind) + ", " +
+			                         (is_typed ? "true" : "false") + ")");
+			vector<pair<uint64_t, string>> vertex_etids;
+			struct PendingEdge {
+				uint64_t etid;
+				string src_col;
+				string dst_col;
+				string key_col;
+			};
+			vector<PendingEdge> pending_edges;
+			for (idx_t m = 0; m < maps->RowCount(); m++) {
+				const auto kind = maps->GetValue(0, m).GetValue<string>();
+				const auto cat = maps->GetValue(1, m).GetValue<string>();
+				const auto sch = maps->GetValue(2, m).GetValue<string>();
+				const auto tbl = maps->GetValue(3, m).GetValue<string>();
+				const auto key_col = maps->GetValue(4, m).GetValue<string>();
+				const auto ownership = maps->GetValue(5, m).GetValue<string>();
+				const auto acc = maps->GetValue(6, m).GetValue<string>();
+				const auto static_labels_val = maps->GetValue(7, m);
+				const auto label_col = maps->GetValue(8, m).IsNull() ? string() : maps->GetValue(8, m).GetValue<string>();
+				const bool label_is_list = !maps->GetValue(9, m).IsNull() && maps->GetValue(9, m).GetValue<bool>();
+				const auto src_col = maps->GetValue(10, m).IsNull() ? string() : maps->GetValue(10, m).GetValue<string>();
+				const auto dst_col = maps->GetValue(11, m).IsNull() ? string() : maps->GetValue(11, m).GetValue<string>();
+				const auto pnames_val = maps->GetValue(12, m);
+				const auto pcols_val = maps->GetValue(13, m);
+
+				auto key_arr = key_col.empty() ? "[]" : "[" + GqlQuoteLiteral(key_col) + "]";
+				auto etid = GqlQuery(connection,
+				                     "INSERT INTO gql_internal.graph_element_tables (graph_id, element_kind, "
+				                     "catalog_name, schema_name, table_name, key_columns, ownership, access_mode) "
+				                     "VALUES (" +
+				                         to_string(gid) + ", " + GqlQuoteLiteral(kind) + ", " + GqlQuoteLiteral(cat) +
+				                         ", " + GqlQuoteLiteral(sch) + ", " + GqlQuoteLiteral(tbl) + ", " + key_arr +
+				                         ", " + GqlQuoteLiteral(ownership) + ", " + GqlQuoteLiteral(acc) +
+				                         ") RETURNING element_table_id")
+				                ->GetValue(0, 0)
+				                .GetValue<uint64_t>();
+				if (!label_col.empty()) {
+					GqlQuery(connection, "INSERT INTO gql_internal.graph_label_mappings (element_table_id, "
+					                     "mapping_kind, column_name) VALUES (" +
+					                         to_string(etid) + ", " +
+					                         GqlQuoteLiteral(label_is_list ? "LIST_COLUMN" : "SCALAR_COLUMN") + ", " +
+					                         GqlQuoteLiteral(label_col) + ")");
+				} else if (!static_labels_val.IsNull()) {
+					for (const auto &lbl : ListValue::GetChildren(static_labels_val)) {
+						if (!lbl.IsNull()) {
+							GqlQuery(connection, "INSERT INTO gql_internal.graph_label_mappings (element_table_id, "
+							                     "mapping_kind, label_name) VALUES (" +
+							                         to_string(etid) + ", 'STATIC', " +
+							                         GqlQuoteLiteral(lbl.GetValue<string>()) + ")");
+						}
+					}
+				}
+				if (!pnames_val.IsNull() && !pcols_val.IsNull()) {
+					const auto &pnames = ListValue::GetChildren(pnames_val);
+					const auto &pcols = ListValue::GetChildren(pcols_val);
+					for (idx_t p = 0; p < MinValue(pnames.size(), pcols.size()); p++) {
+						GqlQuery(connection,
+						         "INSERT INTO gql_internal.graph_property_mappings (element_table_id, property_name, "
+						         "column_name, gql_type, nullable, writable) VALUES (" +
+						             to_string(etid) + ", " + GqlQuoteLiteral(pnames[p].GetValue<string>()) + ", " +
+						             GqlQuoteLiteral(pcols[p].GetValue<string>()) + ", 'VARCHAR', true, " +
+						             (StringUtil::CIEquals(acc, "READ_WRITE") ? "true" : "false") + ")");
+					}
+				}
+				if (kind == "VERTEX") {
+					vertex_etids.emplace_back(etid, key_col);
+				} else {
+					pending_edges.push_back({etid, src_col, dst_col, key_col});
+				}
+			}
+			const uint64_t default_v_etid = vertex_etids.empty() ? 0 : vertex_etids[0].first;
+			const string default_v_key =
+			    (vertex_etids.empty() || vertex_etids[0].second.empty()) ? "__gql_id" : vertex_etids[0].second;
+			for (const auto &pe : pending_edges) {
+				if (default_v_etid > 0 && !pe.src_col.empty() && !pe.dst_col.empty()) {
+					GqlQuery(connection,
+					         "INSERT INTO gql_internal.graph_edge_endpoints (edge_table_id, source_vertex_table_id, "
+					         "target_vertex_table_id, source_columns, target_columns, source_key_columns, "
+					         "target_key_columns) VALUES (" +
+					             to_string(pe.etid) + ", " + to_string(default_v_etid) + ", " +
+					             to_string(default_v_etid) + ", [" + GqlQuoteLiteral(pe.src_col) + "], [" +
+					             GqlQuoteLiteral(pe.dst_col) + "], [" + GqlQuoteLiteral(default_v_key) + "], [" +
+					             GqlQuoteLiteral(default_v_key) + "])");
+				}
+			}
+			if (!source_kind.empty()) {
+				const auto fp = GqlBuildReferencedSchemaFingerprint(connection, gid, source_kind);
+				GqlQuery(connection,
+				         "INSERT INTO gql_internal.graph_sources (graph_id, source_kind, source_catalog, "
+				         "snapshot_policy, access_mode, schema_fingerprint) VALUES (" +
+				             to_string(gid) + ", " + GqlQuoteLiteral(source_kind) + ", " + GqlQuoteLiteral(src_cat) +
+				             ", " + GqlQuoteLiteral(snap_policy.empty() ? "LIVE" : snap_policy) + ", " +
+				             GqlQuoteLiteral(access_mode.empty() ? "READ_ONLY" : access_mode) + ", " +
+				             GqlQuoteLiteral(fp) + ")");
+			}
+			connection.Commit();
+			state->rows.emplace_back(gname, "synced");
+		} catch (...) {
+			if (connection.HasActiveTransaction()) {
+				connection.Rollback();
+			}
+			throw;
+		}
+	}
+	GqlInvalidateTableGraphCache(context);
+	return std::move(state);
+}
+
+static void SyncCatalogExecute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SyncCatalogState>();
+	const auto remaining = state.rows.size() - state.offset;
+	const auto count = MinValue<idx_t>(remaining, STANDARD_VECTOR_SIZE);
+	if (count == 0) {
+		output.SetCardinality(0);
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		output.data[0].SetValue(i, Value(state.rows[state.offset + i].first));
+		output.data[1].SetValue(i, Value(state.rows[state.offset + i].second));
+	}
+	state.offset += count;
+	output.SetCardinality(count);
+}
+
+TableFunction GqlSyncGraphCatalogFunction() {
+	return TableFunction("gql_sync_graph_catalog", {LogicalType::VARCHAR}, SyncCatalogExecute, SyncCatalogBind,
+	                     SyncCatalogInit);
+}
+
 } // namespace duckdb

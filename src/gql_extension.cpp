@@ -270,6 +270,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(GqlCsrStatsFunction());
 	loader.RegisterFunction(GqlCsrEdgeStatsFunction());
 	loader.RegisterFunction(GqlCsrEndpointStatsFunction());
+	loader.RegisterFunction(GqlCsrNodeGroupsFunction());
+	loader.RegisterFunction(GqlExportCsrParquetFunction());
 	loader.RegisterFunction(GqlCsrHasEdgeFunction());
 	loader.RegisterFunction(GqlAlgorithmStatsFunction());
 	loader.RegisterFunction(GqlElementScanFunction());
@@ -297,6 +299,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(GqlEdgeEndpointCheckFunction());
 	loader.RegisterFunction(GqlMutationControlFunction());
 	loader.RegisterFunction(GqlCompactGraphFunction());
+	loader.RegisterFunction(GqlPublishGraphCatalogFunction());
+	loader.RegisterFunction(GqlSyncGraphCatalogFunction());
 	loader.RegisterFunction(GqlNextPartitionIdFunction());
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	config.AddExtensionOption("gql_optimizer", "Graph access planner: cost-based search (default) or legacy",

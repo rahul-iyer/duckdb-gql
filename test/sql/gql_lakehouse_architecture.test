@@ -1,0 +1,158 @@
+# name: test/sql/gql_lakehouse_architecture.test
+# description: Emergent-schema partition cap, NodeGroup-chunked CSR inspection, GraphAr Parquet export, and shared catalog sync
+# group: [gql]
+
+require duckgql
+
+require parquet
+
+# ------------------------------------------------------------------
+# 1. Emergent-Schema Partition Cap (40 distinct label combinations -> <= 32 vertex tables)
+# ------------------------------------------------------------------
+statement ok
+COPY (
+    SELECT i AS ":ID",
+           'Tag' || (i % 40)::VARCHAR AS ":LABEL",
+           'node_' || i::VARCHAR AS "name:string"
+    FROM range(1, 201) t(i)
+) TO '{TEST_DIR}/many_labels_nodes.csv' (HEADER)
+
+statement ok
+COPY (
+    SELECT i AS ":START_ID", (i % 200) + 1 AS ":END_ID", 'LINK' AS ":TYPE"
+    FROM range(1, 201) t(i)
+) TO '{TEST_DIR}/many_labels_edges.csv' (HEADER)
+
+statement ok
+CREATE GRAPH many_labels ANY
+
+statement ok
+COPY GRAPH many_labels FROM (
+    VERTICES '{TEST_DIR}/many_labels_nodes.csv',
+    EDGES '{TEST_DIR}/many_labels_edges.csv'
+) FORMAT GRAPH
+
+# Physical vertex partitions are capped at 32 (31 hot + 1 overflow).
+query I
+SELECT count(*) <= 32
+FROM gql_internal.graph_element_tables et
+JOIN gql_internal.graphs g USING (graph_id)
+WHERE g.graph_name = 'many_labels' AND et.element_kind = 'VERTEX'
+----
+true
+
+statement ok
+SESSION SET GRAPH many_labels
+
+# Rare labels folded into the overflow partition remain 100% queryable.
+query I
+MATCH (n:Tag39) RETURN count(*)
+----
+5
+
+query I
+MATCH (n:Tag0) RETURN count(*)
+----
+5
+
+# ------------------------------------------------------------------
+# 2. NodeGroup-Chunked CSR (2^17) + GraphAr-style Parquet CSR export
+# ------------------------------------------------------------------
+statement ok
+CREATE GRAPH social TYPED {
+    (Person :Person {id INT64 NOT NULL, name STRING}),
+    (Person)-[:KNOWS]->(Person)
+}
+
+statement ok
+SESSION SET GRAPH social
+
+statement ok
+INSERT (a:Person {id: 1, name: 'Ada'})-[:KNOWS]->(b:Person {id: 2, name: 'Grace'}),
+       (b)-[:KNOWS]->(c:Person {id: 3, name: 'Alan'}),
+       (a)-[:KNOWS]->(c)
+
+statement ok
+CALL gql_build_csr('social')
+
+# Inspect NodeGroup metadata on the built CSR.
+query TIIIII
+SELECT edge_label, node_group_id, vertex_start, vertex_count, out_edge_count, in_edge_count
+FROM gql_csr_node_groups('social')
+----
+knows	0	0	3	3	3
+
+# Export NodeGroup-chunked CSR as GraphAr-style sorted Parquet files.
+query TII
+SELECT edge_label, node_group_count, edge_count
+FROM gql_export_csr_parquet('social', '{TEST_DIR}/social_out')
+----
+knows	1	3
+
+# Verify exported Parquet edge & offset chunks are readable directly by DuckDB.
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/social_out_csr_edges_knows_p0.parquet')
+----
+3
+
+query II
+SELECT count(*), sum(out_degree)::BIGINT FROM read_parquet('{TEST_DIR}/social_out_csr_offsets_knows_p0.parquet')
+----
+3	3
+
+# ------------------------------------------------------------------
+# 3. Shared Catalog-Resident Graph Metadata (publish + drop + sync)
+# ------------------------------------------------------------------
+statement ok
+ATTACH '{TEST_DIR}/shared_lake.db' AS shared_lake
+
+statement ok
+CREATE TABLE shared_lake.main.people (pid BIGINT, full_name VARCHAR)
+
+statement ok
+INSERT INTO shared_lake.main.people VALUES (1, 'Ada'), (2, 'Grace')
+
+statement ok
+CREATE TABLE shared_lake.main.knows (eid BIGINT, src BIGINT, dst BIGINT)
+
+statement ok
+INSERT INTO shared_lake.main.knows VALUES (10, 1, 2)
+
+statement ok
+CREATE GRAPH lake_social TYPED {
+    (Person :Person {id INT64 NOT NULL, name STRING}),
+    (Person)-[:KNOWS {id INT64 NOT NULL}]->(Person)
+} FROM TABLES (
+    VERTEX TABLE shared_lake.main.people MAP TO NODE TYPE Person KEY (pid) PROPERTIES (pid AS id, full_name AS name),
+    EDGE TABLE shared_lake.main.knows MAP TO EDGE TYPE KNOWS KEY (eid) SOURCE (src) REFERENCES NODE TYPE Person DESTINATION (dst) REFERENCES NODE TYPE Person PROPERTIES (eid AS id)
+)
+
+query TTI
+SELECT graph_name, target_catalog, element_tables_published
+FROM gql_publish_graph_catalog('lake_social', 'shared_lake')
+----
+lake_social	shared_lake	2
+
+# Drop local graph registration (simulating a fresh client attaching shared_lake).
+statement ok
+DROP GRAPH lake_social
+
+# Sync graph definitions back from shared_lake.__duckgql.
+query TT
+SELECT graph_name, status FROM gql_sync_graph_catalog('shared_lake')
+----
+lake_social	synced
+
+# Syncing again is idempotent.
+query TT
+SELECT graph_name, status FROM gql_sync_graph_catalog('shared_lake')
+----
+lake_social	already_exists
+
+statement ok
+SESSION SET GRAPH lake_social
+
+query TT
+MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name, b.name
+----
+Ada	Grace
