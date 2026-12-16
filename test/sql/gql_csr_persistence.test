@@ -153,9 +153,17 @@ SELECT count(*) FROM gql_neighbors('saved', 1, 'out')
 ----
 has not been built
 
-# So does an update, even one that rolls back, because the rebuild is the safe side of that.
+# EXPLAIN and rolled-back updates do not drop the saved copy; only committed destructive writes do.
 statement ok
 CALL gql_build_csr('saved')
+
+statement ok
+EXPLAIN DELETE FROM gql_data.graph_1_edges WHERE __gql_source_id = 1 AND __gql_target_id = 2
+
+query I
+SELECT count(*) FROM gql_internal.csr_snapshots
+----
+1
 
 statement ok
 BEGIN
@@ -165,6 +173,20 @@ UPDATE gql_data.graph_1_vertices SET id = id WHERE id = 1
 
 statement ok
 ROLLBACK
+
+query I
+SELECT count(*) FROM gql_internal.csr_snapshots
+----
+1
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE gql_data.graph_1_vertices SET id = id WHERE id = 1
+
+statement ok
+COMMIT
 
 query I
 SELECT count(*) FROM gql_internal.csr_snapshots

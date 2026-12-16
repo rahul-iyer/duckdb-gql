@@ -105,9 +105,9 @@ public:
 
 	//! The page's data, pinning it if needed.
 	data_ptr_t Page(idx_t page) const {
-		// Reads through the pointer depend on its value, which CPUs order without a barrier. A
-		// barrier on this path slows every read of a graph-wide search.
-		auto data = pointers[page].load(std::memory_order_relaxed);
+		// Pair with memory_order_release stores in Pin() and constructor so page contents
+		// are guaranteed visible before any dereference under the C++17 memory model.
+		auto data = pointers[page].load(std::memory_order_acquire);
 		return data ? data : Pin(page);
 	}
 
@@ -759,6 +759,8 @@ struct GqlCsrSnapshot {
 	idx_t auxiliary_bytes = 0;
 	idx_t build_auxiliary_bytes = 0;
 	idx_t memory_bytes = 0;
+	//! Monotonic access sequence updated on publication and lease acquisition for LRU eviction.
+	mutable atomic<uint64_t> last_access_seq {0};
 
 	bool HasVertexRowIds() const {
 		return vertex_ids_match_rowids || has_vertex_row_ids;

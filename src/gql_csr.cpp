@@ -201,8 +201,8 @@ static void AdvanceCsrTableWriteGeneration(ClientContext &context, const string 
 	}
 }
 
-// Deletes saved CSRs, in its own transaction. A write that needs this calls it before it can commit, so
-// a crash at any point can't leave a saved CSR describing rows that are gone. Empty: every graph's.
+// Deletes saved CSRs, in its own transaction, once a destructive write commits.
+// Empty table_key drops every graph's saved CSR.
 static void DropSavedCsrs(ClientContext &context, const string &table_key = string()) {
 	auto state = GetCsrGenerationState(context);
 	{
@@ -240,16 +240,39 @@ static void DropSavedCsrs(ClientContext &context, const string &table_key = stri
 // Generations also advance after the commit. Otherwise a snapshot built between the plan
 // and the commit would record the new generation and read the old rows.
 struct GqlCsrWriteObserverState : ClientContextState {
+	struct PlannedTableWrite {
+		bool inserts_only = true;
+		bool topology_update = false;
+		bool is_gql_data = false;
+	};
+
 	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override {
+		const bool modified_database = transaction.ModifiedDatabase();
+		bool drop_all_saved_csrs = false;
+		vector<string> drop_saved_csr_tables;
 		for (const auto &table : planned_table_writes) {
-			AdvanceCsrTableWriteGeneration(context, table.first, table.second.first, table.second.second);
+			AdvanceCsrTableWriteGeneration(context, table.first, table.second.inserts_only,
+			                               table.second.topology_update);
+			if (modified_database && !table.second.inserts_only && table.second.is_gql_data) {
+				drop_saved_csr_tables.push_back(table.first);
+			}
 		}
 		if (planned_prepared_write) {
 			AdvanceCsrWriteGeneration(context);
+			if (modified_database) {
+				drop_all_saved_csrs = true;
+			}
 		}
 		ClearPlannedWrites();
-		if (transaction.ModifiedDatabase()) {
+		if (modified_database) {
 			GqlInvalidateTableGraphCache(context);
+		}
+		if (drop_all_saved_csrs) {
+			DropSavedCsrs(context);
+		} else {
+			for (const auto &table_key : drop_saved_csr_tables) {
+				DropSavedCsrs(context, table_key);
+			}
 		}
 	}
 
@@ -272,7 +295,6 @@ struct GqlCsrWriteObserverState : ClientContextState {
 			AdvanceCsrWriteGeneration(context);
 			planned_prepared_write = true;
 			GqlInvalidateTableGraphCache(context);
-			DropSavedCsrs(context);
 		}
 		return current_rebind;
 	}
@@ -300,8 +322,8 @@ struct GqlCsrWriteObserverState : ClientContextState {
 
 	shared_ptr<GqlCsrGenerationState> in_flight;
 
-	//! Table to {inserts_only, topology_update} for writes in this transaction.
-	unordered_map<string, pair<bool, bool>> planned_table_writes;
+	//! Table write metadata for writes planned in this transaction.
+	unordered_map<string, PlannedTableWrite> planned_table_writes;
 	bool planned_prepared_write = false;
 };
 
@@ -313,14 +335,15 @@ void GqlNotifyCsrTableWritePlanned(ClientContext &context, const string &catalog
                                    const string &table_name, bool inserts_only, bool topology_update) {
 	auto observer = context.registered_state->GetOrCreate<GqlCsrWriteObserverState>(GQL_CSR_WRITE_OBSERVER_STATE_KEY);
 	auto key = CsrTableKey(catalog_name, schema_name, table_name);
+	const bool is_gql_data = StringUtil::CIEquals(schema_name, "gql_data");
 	observer->NoteWriteInFlight(context);
 	AdvanceCsrTableWriteGeneration(context, key, inserts_only, topology_update);
-	if (!inserts_only && StringUtil::CIEquals(schema_name, "gql_data")) {
-		DropSavedCsrs(context, key);
-	}
-	auto planned = observer->planned_table_writes.emplace(key, make_pair(inserts_only, topology_update));
-	planned.first->second.first = planned.first->second.first && inserts_only;
-	planned.first->second.second = planned.first->second.second || topology_update;
+	auto planned =
+	    observer->planned_table_writes.emplace(key, GqlCsrWriteObserverState::PlannedTableWrite {
+	                                                    inserts_only, topology_update, is_gql_data});
+	planned.first->second.inserts_only = planned.first->second.inserts_only && inserts_only;
+	planned.first->second.topology_update = planned.first->second.topology_update || topology_update;
+	planned.first->second.is_gql_data = planned.first->second.is_gql_data || is_gql_data;
 }
 
 void GqlNotifyCsrPreparedWriteExecution(ClientContext &context) {
@@ -328,7 +351,6 @@ void GqlNotifyCsrPreparedWriteExecution(ClientContext &context) {
 	observer->NoteWriteInFlight(context);
 	AdvanceCsrWriteGeneration(context);
 	observer->planned_prepared_write = true;
-	DropSavedCsrs(context);
 }
 
 bool GqlNoWriteSinceQueryBegin(ClientContext &context) {
@@ -386,10 +408,7 @@ struct GqlDerivedGraphStorageState : ObjectCacheEntry {
 	}
 
 	optional_idx GetEstimatedCacheMemory() const override {
-		// The manager is intentionally non-evictable in this first slice. It
-		// eagerly removes stale and dominated projections below; bounded,
-		// reservation-backed LRU eviction is the next storage slice.
-		return optional_idx {};
+		return optional_idx(cached_memory_bytes.load(std::memory_order_relaxed));
 	}
 
 	mutex lock;
@@ -402,7 +421,75 @@ struct GqlDerivedGraphStorageState : ObjectCacheEntry {
 	unordered_map<uint64_t, uint64_t> no_saved_csr_at;
 	uint64_t build_count = 0;
 	atomic<uint64_t> acquisition_count {0};
+	atomic<uint64_t> access_clock {0};
+	atomic<idx_t> cached_memory_bytes {0};
 };
+
+static void RecomputeCachedMemoryLocked(GqlDerivedGraphStorageState &storage) {
+	idx_t total = 0;
+	for (const auto &entry : storage.snapshots) {
+		for (const auto &snap : entry.second) {
+			total += snap->memory_bytes;
+		}
+	}
+	storage.cached_memory_bytes.store(total, std::memory_order_relaxed);
+}
+
+static idx_t CsrCacheMemoryBudget(ClientContext &context) {
+	const auto max_mem = BufferManager::GetBufferManager(context).GetMaxMemory();
+	// Cap resident derived CSR state at 50% of DuckDB's memory_limit (with a 16MB floor
+	// so single-graph queries in tight limits still retain their active snapshot).
+	const auto half = max_mem / 2;
+	return MaxValue<idx_t>(half, idx_t(16) * 1024 * 1024);
+}
+
+static void EvictColdSnapshotsLocked(GqlDerivedGraphStorageState &storage, idx_t budget_bytes,
+                                     const GqlCsrSnapshot *pinned = nullptr) {
+	RecomputeCachedMemoryLocked(storage);
+	idx_t total = storage.cached_memory_bytes.load(std::memory_order_relaxed);
+	if (total <= budget_bytes) {
+		return;
+	}
+	struct Candidate {
+		uint64_t graph_id;
+		const GqlCsrSnapshot *ptr;
+		uint64_t last_access;
+		idx_t bytes;
+	};
+	vector<Candidate> candidates;
+	for (const auto &entry : storage.snapshots) {
+		for (const auto &snap : entry.second) {
+			if (snap.get() != pinned && snap.use_count() == 1) {
+				candidates.push_back(
+				    {entry.first, snap.get(), snap->last_access_seq.load(std::memory_order_relaxed), snap->memory_bytes});
+			}
+		}
+	}
+	std::sort(candidates.begin(), candidates.end(),
+	          [](const Candidate &a, const Candidate &b) { return a.last_access < b.last_access; });
+	for (const auto &cand : candidates) {
+		if (total <= budget_bytes) {
+			break;
+		}
+		auto it = storage.snapshots.find(cand.graph_id);
+		if (it == storage.snapshots.end()) {
+			continue;
+		}
+		auto &vec = it->second;
+		for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
+			if (vit->get() == cand.ptr && vit->use_count() == 1) {
+				(*vit)->ReleasePages();
+				total = total > cand.bytes ? total - cand.bytes : 0;
+				vec.erase(vit);
+				break;
+			}
+		}
+		if (vec.empty()) {
+			storage.snapshots.erase(it);
+		}
+	}
+	storage.cached_memory_bytes.store(total, std::memory_order_relaxed);
+}
 
 static shared_ptr<GqlDerivedGraphStorageState> GetDerivedGraphStorageState(ClientContext &context) {
 	return ObjectCache::GetObjectCache(context).GetOrCreate<GqlDerivedGraphStorageState>(
@@ -1879,6 +1966,10 @@ FindPreparedTableSnapshotLocked(ClientContext &context, GqlDerivedGraphStorageSt
 	if (snapshots.empty()) {
 		storage.snapshots.erase(entry);
 	}
+	if (best) {
+		best->last_access_seq.store(storage.access_clock.fetch_add(1, std::memory_order_relaxed) + 1,
+		                            std::memory_order_relaxed);
+	}
 	return best;
 }
 
@@ -1903,7 +1994,8 @@ static shared_ptr<GqlCsrSnapshot> GetPreparedTableSnapshot(ClientContext &contex
 }
 
 static shared_ptr<GqlCsrSnapshot> PublishTableSnapshot(GqlDerivedGraphStorageState &storage,
-                                                       shared_ptr<GqlCsrSnapshot> snapshot) {
+                                                       shared_ptr<GqlCsrSnapshot> snapshot,
+                                                       idx_t memory_budget_bytes = NumericLimits<idx_t>::Maximum()) {
 	lock_guard<mutex> guard(storage.lock);
 	auto &snapshots = storage.snapshots[snapshot->graph_id];
 	auto same_generations = [&](const GqlCsrSnapshot &entry) {
@@ -1938,9 +2030,15 @@ static shared_ptr<GqlCsrSnapshot> PublishTableSnapshot(GqlDerivedGraphStorageSta
 		}
 	}
 	if (best) {
+		best->last_access_seq.store(storage.access_clock.fetch_add(1, std::memory_order_relaxed) + 1,
+		                            std::memory_order_relaxed);
+		EvictColdSnapshotsLocked(storage, memory_budget_bytes, best.get());
 		return best;
 	}
+	snapshot->last_access_seq.store(storage.access_clock.fetch_add(1, std::memory_order_relaxed) + 1,
+	                                std::memory_order_relaxed);
 	snapshots.push_back(snapshot);
+	EvictColdSnapshotsLocked(storage, memory_budget_bytes, snapshot.get());
 	return snapshot;
 }
 
@@ -2330,7 +2428,10 @@ static shared_ptr<GqlCsrSnapshot> TryLoadSavedSnapshot(ClientContext &context, u
 			return existing;
 		}
 	}
+	snapshot->last_access_seq.store(storage.access_clock.fetch_add(1, std::memory_order_relaxed) + 1,
+	                                std::memory_order_relaxed);
 	snapshots.push_back(snapshot);
+	EvictColdSnapshotsLocked(storage, CsrCacheMemoryBudget(context), snapshot.get());
 	return snapshot;
 }
 
@@ -2378,7 +2479,8 @@ static bool BuildAndPublishTableSnapshot(ClientContext &context, GqlDerivedGraph
 		storage.builds_in_progress.insert(graph_id);
 	}
 	try {
-		PublishTableSnapshot(storage, BuildTableSnapshot(context, graph_name, capabilities, weight_property));
+		PublishTableSnapshot(storage, BuildTableSnapshot(context, graph_name, capabilities, weight_property),
+		                     CsrCacheMemoryBudget(context));
 	} catch (...) {
 		{
 			lock_guard<mutex> guard(storage.lock);
@@ -6114,7 +6216,8 @@ static void BuildCsrFunction(ClientContext &context, TableFunctionInput &input, 
 	}
 	PublishTableSnapshot(*storage,
 	                     BuildTableSnapshot(context, data.graph_name,
-	                                        GQL_CSR_FULL | (data.endpoint_statistics ? GQL_CSR_ENDPOINT_STATS : 0)));
+	                                        GQL_CSR_FULL | (data.endpoint_statistics ? GQL_CSR_ENDPOINT_STATS : 0)),
+	                     CsrCacheMemoryBudget(context));
 	// Publication is followed by the same acquisition used by consumers. If a write
 	// raced construction, CALL must not report a stale projection as successfully
 	// prepared, unless a delta follows it.

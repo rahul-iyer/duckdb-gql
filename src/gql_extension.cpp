@@ -129,6 +129,10 @@ static bool MergeOnlyInserts(const LogicalMergeInto &merge) {
 
 static void ObserveWrites(ClientContext &context, const LogicalOperator &operation) {
 	switch (operation.type) {
+	case LogicalOperatorType::LOGICAL_EXPLAIN:
+	case LogicalOperatorType::LOGICAL_PREPARE:
+		// EXPLAIN and PREPARE plan their child statement without executing writes.
+		return;
 	case LogicalOperatorType::LOGICAL_INSERT: {
 		const auto &insert = operation.Cast<LogicalInsert>();
 		const auto conflict = insert.on_conflict_info.action_type;
