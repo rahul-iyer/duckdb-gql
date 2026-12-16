@@ -1220,6 +1220,13 @@ static const string *FindPartitionPropertyColumn(const GqlManagedPartition &part
 
 vector<const GqlManagedPartition *> GqlElementTableBinding::MatchingManagedPartitions(const string &label_spec) const {
 	vector<const GqlManagedPartition *> result;
+	if (has_dynamic_labels) {
+		result.reserve(managed_partitions.size());
+		for (const auto &partition : managed_partitions) {
+			result.push_back(&partition);
+		}
+		return result;
+	}
 	vector<string> required;
 	for (const auto &part : StringUtil::Split(label_spec, ';')) {
 		if (!part.empty()) {
@@ -1274,14 +1281,22 @@ string GqlBuildManagedPartitionUnionSql(const GqlElementTableBinding &table,
 		sql += "SELECT " + GqlQuoteIdentifier(alias) + "." + GqlQuoteIdentifier(partition.key_column) + " AS " +
 		       GqlQuoteIdentifier(table.key_column);
 		if (is_vertex) {
-			sql += ", [";
+			string static_list = "[";
 			for (idx_t l = 0; l < partition.static_labels.size(); l++) {
 				if (l > 0) {
-					sql += ", ";
+					static_list += ", ";
 				}
-				sql += GqlQuoteLiteral(partition.static_labels[l]);
+				static_list += GqlQuoteLiteral(partition.static_labels[l]);
 			}
-			sql += "]::VARCHAR[] AS " + GqlQuoteIdentifier(table.label_column);
+			static_list += "]::VARCHAR[]";
+			if (table.has_dynamic_labels) {
+				sql += ", list_distinct(list_concat(list_filter(" + static_list +
+				       ", lambda __gql_l: NOT list_contains(COALESCE(__gql_dl.__gql_removed, []::VARCHAR[]), __gql_l)), "
+				       "COALESCE(__gql_dl.__gql_added, []::VARCHAR[]))) AS " +
+				       GqlQuoteIdentifier(table.label_column);
+			} else {
+				sql += ", " + static_list + " AS " + GqlQuoteIdentifier(table.label_column);
+			}
 		} else {
 			auto edge_type = partition.static_labels.empty() ? string() : partition.static_labels[0];
 			sql += ", " + GqlQuoteLiteral(edge_type) + "::VARCHAR AS " + GqlQuoteIdentifier(table.label_column) +
@@ -1299,6 +1314,13 @@ string GqlBuildManagedPartitionUnionSql(const GqlElementTableBinding &table,
 		sql += " FROM " + GqlQuoteIdentifier(partition.catalog_name) + "." +
 		       GqlQuoteIdentifier(partition.schema_name) + "." + GqlQuoteIdentifier(partition.table_name) + " AS " +
 		       GqlQuoteIdentifier(alias);
+		if (is_vertex && table.has_dynamic_labels) {
+			sql += " LEFT JOIN (SELECT vertex_id AS __gql_dl_vid, list(label) FILTER (WHERE op = 1) AS __gql_added, "
+			       "list(label) FILTER (WHERE op = 0) AS __gql_removed FROM gql_internal.graph_dynamic_labels WHERE "
+			       "graph_id = " +
+			       to_string(table.graph_id) + " GROUP BY vertex_id) AS __gql_dl ON __gql_dl.__gql_dl_vid = " +
+			       GqlQuoteIdentifier(alias) + "." + GqlQuoteIdentifier(partition.key_column);
+		}
 	}
 	return sql;
 }
@@ -1307,7 +1329,17 @@ static GqlElementTableBinding BuildPartitionedManagedBinding(Connection &connect
                                                              const string &kind,
                                                              const vector<ReferencedPhysicalBinding> &tables) {
 	GqlElementTableBinding result;
+	result.graph_id = graph_id;
 	const bool is_vertex = kind == "VERTEX";
+	if (is_vertex) {
+		try {
+			auto dyn = GqlQuery(connection, "SELECT 1 FROM gql_internal.graph_dynamic_labels WHERE graph_id = " +
+			                                    to_string(graph_id) + " LIMIT 1");
+			result.has_dynamic_labels = dyn->RowCount() > 0;
+		} catch (const std::exception &) {
+			result.has_dynamic_labels = false;
+		}
+	}
 	result.catalog_name = tables[0].table.catalog_name;
 	result.schema_name = tables[0].table.schema_name;
 	result.table_name = "graph_" + to_string(graph_id) + "_partitioned_" + StringUtil::Lower(kind) + "_union";

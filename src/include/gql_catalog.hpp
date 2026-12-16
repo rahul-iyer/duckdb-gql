@@ -64,7 +64,9 @@ struct GqlManagedPartitionSpec {
 };
 
 struct GqlElementTableBinding {
+	uint64_t graph_id = 0;
 	uint64_t element_table_id = 0;
+	bool has_dynamic_labels = false;
 	string catalog_name;
 	string schema_name;
 	string table_name;

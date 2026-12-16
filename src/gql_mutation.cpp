@@ -2724,6 +2724,11 @@ vector<unique_ptr<SQLStatement>> GqlLowerPartitionedMutation(const GqlTableGraph
 				writer.Add("DELETE FROM " + PartitionTable(*vp) + " WHERE " + GqlQuoteIdentifier(vp->key_column) +
 				           " IN (SELECT " + target_col + " FROM " + matches + ")");
 			}
+			if (graph.vertex.has_dynamic_labels) {
+				writer.Add("DELETE FROM gql_internal.graph_dynamic_labels WHERE graph_id = " +
+				           to_string(graph.graph_id) + " AND vertex_id IN (SELECT " + target_col + " FROM " + matches +
+				           ")");
+			}
 		}
 		return writer.Finish();
 	}
@@ -2732,8 +2737,18 @@ vector<unique_ptr<SQLStatement>> GqlLowerPartitionedMutation(const GqlTableGraph
 		const auto &mutation = mutations[index];
 		switch (mutation.type) {
 		case GqlMutationType::SET_LABEL:
-		case GqlMutationType::REMOVE_LABEL:
-			throw NotImplementedException("Labels of a partitioned managed graph are fixed by its per-label tables");
+		case GqlMutationType::REMOVE_LABEL: {
+			if (mutation.binding_type.id != GqlTypeId::NODE) {
+				throw NotImplementedException("Edge types of a partitioned managed graph are fixed by their tables");
+			}
+			auto target_col = GqlQuoteIdentifier(TargetColumn(index));
+			const uint8_t op = mutation.type == GqlMutationType::SET_LABEL ? 1 : 0;
+			writer.Add("INSERT OR REPLACE INTO gql_internal.graph_dynamic_labels (graph_id, vertex_id, label, op) "
+			           "SELECT DISTINCT " +
+			           to_string(graph.graph_id) + "::UBIGINT, " + target_col + ", " + GqlQuoteLiteral(mutation.name) +
+			           ", " + to_string(op) + "::UTINYINT FROM " + matches + " WHERE " + target_col + " IS NOT NULL");
+			continue;
+		}
 		case GqlMutationType::SET_PROPERTIES:
 			throw InternalException("Unexpanded GQL property-map mutation reached physical lowering");
 		case GqlMutationType::MERGE_PROPERTIES:
@@ -2780,9 +2795,7 @@ vector<unique_ptr<SQLStatement>> GqlLowerPartitionedMutation(const GqlTableGraph
 	if (!delete_program) {
 		for (idx_t index = 0; index < mutations.size(); index++) {
 			const auto &mutation = mutations[index];
-			if (mutation.type != GqlMutationType::MERGE_PROPERTIES &&
-			    mutation.type != GqlMutationType::SET_LABEL &&
-			    mutation.type != GqlMutationType::REMOVE_LABEL) {
+			if (mutation.type != GqlMutationType::MERGE_PROPERTIES) {
 				any_write = true;
 				break;
 			}

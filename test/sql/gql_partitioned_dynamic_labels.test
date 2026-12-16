@@ -1,0 +1,143 @@
+# name: test/sql/gql_partitioned_dynamic_labels.test
+# description: Dynamic label delta overlay enables SET n:Label and REMOVE n:Label on default partitioned managed graphs
+# group: [gql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH org TYPED {
+    (Person :Person {id INT64 NOT NULL, name STRING}),
+    (Company :Company {id INT64 NOT NULL, name STRING}),
+    (Person)-[:WORKS_AT]->(Company)
+}
+
+statement ok
+SESSION SET GRAPH org
+
+statement ok
+INSERT (a:Person {id: 1, name: 'Alice'})-[:WORKS_AT]->(c:Company {id: 10, name: 'Acme'}),
+       (b:Person {id: 2, name: 'Bob'})-[:WORKS_AT]->(c)
+
+# Add a dynamic label :VIP to Alice on a partitioned managed graph.
+statement ok
+MATCH (p:Person) WHERE p.id = 1 SET p:VIP
+
+query T
+MATCH (v:VIP) RETURN v.name
+----
+Alice
+
+query I
+MATCH (p:Person) WHERE p.id = 1 RETURN p:Person AND p:VIP
+----
+true
+
+# Remove static label :Person from Bob.
+statement ok
+MATCH (p:Person) WHERE p.id = 2 REMOVE p:Person
+
+query T
+MATCH (p:Person) RETURN p.name
+----
+Alice
+
+query I
+MATCH (n) WHERE n.id = 2 RETURN n:Person
+----
+false
+
+statement ok
+SET query_dialect = 'cypher'
+
+query T
+MATCH (n) WHERE n.id = 2 RETURN labels(n)
+----
+[]
+
+statement ok
+SET query_dialect = 'gql'
+
+# Re-adding :Person to Bob restores visibility.
+statement ok
+MATCH (n) WHERE n.id = 2 SET n:Person
+
+query T rowsort
+MATCH (p:Person) RETURN p.name
+----
+Alice
+Bob
+
+# Deleting a dynamically labeled node cleans up its dynamic label entries.
+statement ok
+MATCH (v:VIP) DETACH DELETE v
+
+query T
+MATCH (v:VIP) RETURN v.name
+----
+
+query T
+MATCH (p:Person) RETURN p.name
+----
+Bob
+
+# ------------------------------------------------------------------
+# CSR postings + invalidation + gql_compact_graph remap & pruning
+# ------------------------------------------------------------------
+statement ok
+INSERT (c:Person {id: 3, name: 'Carol'})
+
+statement ok
+CALL gql_build_csr('org')
+
+query I
+SELECT count(*) FROM gql_csr_vertices('org', 'VIP')
+----
+0
+
+# Adding :VIP invalidates the prior CSR; rebuilding picks up the dynamic label posting.
+statement ok
+MATCH (p:Person) WHERE p.id = 3 SET p:VIP
+
+statement ok
+CALL gql_build_csr('org')
+
+query I
+SELECT count(*) FROM gql_csr_vertices('org', 'VIP')
+----
+1
+
+# Compaction remaps vertex IDs (Bob/Carol have an ID gap from Alice's deletion) and preserves :VIP on Carol.
+statement ok
+CALL gql_compact_graph('org')
+
+query T
+MATCH (v:VIP) RETURN v.name
+----
+Carol
+
+# Removing non-static label :VIP and compacting prunes redundant no-op rows back to zero.
+statement ok
+MATCH (v:VIP) REMOVE v:VIP
+
+statement ok
+CALL gql_compact_graph('org')
+
+query I
+SELECT count(*) FROM gql_internal.graph_dynamic_labels
+----
+0
+
+query T rowsort
+MATCH (p:Person) RETURN p.name
+----
+Bob
+Carol
+
+# Dropping the graph removes all dynamic label rows.
+statement ok
+DROP GRAPH org
+
+query I
+SELECT count(*) FROM gql_internal.graph_dynamic_labels
+----
+0

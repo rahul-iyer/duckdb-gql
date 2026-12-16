@@ -899,6 +899,9 @@ static const string *FindManagedPartitionPropertyCol(const GqlManagedPartition &
 static unique_ptr<TableRef> ManagedPartitionUnionTable(const GqlElementTableBinding &table,
                                                        const vector<const GqlManagedPartition *> &partitions,
                                                        bool is_vertex, const string &alias) {
+	if (is_vertex && table.has_dynamic_labels) {
+		return SqlSubqueryTable(GqlBuildManagedPartitionUnionSql(table, partitions, is_vertex), alias);
+	}
 	vector<LogicalType> prop_types;
 	prop_types.reserve(table.logical_property_types.size());
 	for (const auto &property : table.logical_property_types) {
@@ -1034,7 +1037,7 @@ static unique_ptr<TableRef> PartitionedElementTable(const GqlElementTableBinding
 	// When exactly one partition matches and every referenced column exists natively on it
 	// (no __gql_label / __gql_type or absent graph properties needed), emit a direct BaseTableRef
 	// so DuckDB gets unobstructed ART index scans, zone-map pruning, dynamic filters, and PerfectHashJoin.
-	if (partitions.size() == 1 && !required_columns.empty()) {
+	if (partitions.size() == 1 && !required_columns.empty() && !(is_vertex && table.has_dynamic_labels)) {
 		bool all_native = true;
 		for (const auto &col : required_columns) {
 			if (!PartitionHasColumn(*partitions[0], col, is_vertex)) {
@@ -3808,7 +3811,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					vector<unique_ptr<ParsedExpression>> conditions;
 					conditions.push_back(
 					    Equal(Column(edge_alias, column), Column(check_alias, graph.vertex.key_column)));
-					if (!graph.vertex.IsPartitionedManaged()) {
+					if (!graph.vertex.IsPartitionedManaged() || graph.vertex.has_dynamic_labels) {
 						for (const auto &label : StringUtil::Split(vertex.label, ';')) {
 							if (!label.empty()) {
 								conditions.push_back(ElementHasLabel(check_alias, graph.vertex, label));
@@ -4350,7 +4353,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					    lookup_type, identities[binding_index].table_alias, path,
 					    access_input.vertex_fetch_columns[binding_index],
 					    graph.vertex.IsPartitionedManaged() ? partition_labels[binding_index] : string());
-					if (graph.vertex.IsPartitionedManaged()) {
+					if (graph.vertex.IsPartitionedManaged() && !graph.vertex.has_dynamic_labels) {
 						typed_scan[binding_index] = true;
 						partition_scanned_labels[binding_index] = partition_labels[binding_index];
 					}
@@ -4379,7 +4382,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					source = PropertyIndexTable(graph.vertex, identities[binding_index].table_alias, path, stage_index,
 					                            binding_index, partition_labels[binding_index],
 					                            binding_required_columns(binding_index, false), materialize_fence);
-					if (graph.vertex.IsPartitionedManaged()) {
+					if (graph.vertex.IsPartitionedManaged() && !graph.vertex.has_dynamic_labels) {
 						typed_scan[binding_index] = true;
 						partition_scanned_labels[binding_index] = partition_labels[binding_index];
 					}
@@ -4555,7 +4558,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				}
 				if (!source && layout && match.binding_types[binding_index] == GqlPatternElementType::VERTEX &&
 				    stage_plan.introduced[binding_index] && !stage_labels[binding_index].empty() &&
-				    path.label_postings.empty() && !needs_full_partition_schema) {
+				    path.label_postings.empty() && !needs_full_partition_schema && !graph.vertex.has_dynamic_labels) {
 					source = LabeledVertexScan(graph, *layout, identities[binding_index].table_alias,
 					                           stage_labels[binding_index], stage_sized(stage_index),
 					                           binding_required_columns(binding_index, false));
@@ -4569,8 +4572,10 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						source = PartitionedElementTable(table, partition_labels[binding_index], !is_edge,
 						                                 identities[binding_index].table_alias,
 						                                 binding_required_columns(binding_index, is_edge));
-						typed_scan[binding_index] = true;
-						partition_scanned_labels[binding_index] = partition_labels[binding_index];
+						if (is_edge || !graph.vertex.has_dynamic_labels) {
+							typed_scan[binding_index] = true;
+							partition_scanned_labels[binding_index] = partition_labels[binding_index];
+						}
 					} else {
 						source = ElementTable(table, identities[binding_index].table_alias);
 					}

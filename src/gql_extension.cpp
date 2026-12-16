@@ -40,8 +40,13 @@ namespace duckdb {
 
 static void ObserveTableWrite(ClientContext &context, TableCatalogEntry &table, bool inserts_only,
                               bool topology_update = false) {
-	GqlNotifyCsrTableWritePlanned(context, table.catalog.GetName().GetIdentifierName(),
-	                              table.schema.name.GetIdentifierName(), table.name.GetIdentifierName(), inserts_only,
+	const auto &schema = table.schema.name.GetIdentifierName();
+	const auto &name = table.name.GetIdentifierName();
+	if (StringUtil::CIEquals(schema, "gql_internal") && StringUtil::CIEquals(name, "graph_dynamic_labels")) {
+		GqlNotifyCsrPreparedWriteExecution(context);
+		return;
+	}
+	GqlNotifyCsrTableWritePlanned(context, table.catalog.GetName().GetIdentifierName(), schema, name, inserts_only,
 	                              topology_update);
 }
 

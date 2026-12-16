@@ -214,6 +214,9 @@ void GqlEnsureStorage(Connection &connection) {
 	                     "snapshot_id UBIGINT NOT NULL, array_id UINTEGER NOT NULL, page UINTEGER NOT NULL, "
 	                     // Compression covers many rows at once, and each read wants one page.
 	                     "data BLOB USING COMPRESSION UNCOMPRESSED NOT NULL)");
+	GqlQuery(connection, "CREATE TABLE IF NOT EXISTS gql_internal.graph_dynamic_labels ("
+	                     "graph_id UBIGINT NOT NULL, vertex_id UBIGINT NOT NULL, label VARCHAR NOT NULL, "
+	                     "op UTINYINT NOT NULL, PRIMARY KEY (graph_id, vertex_id, label))");
 	GqlQuery(connection, "CREATE TABLE IF NOT EXISTS gql_internal.graph_fanout_statistics ("
 	                     "graph_id UBIGINT NOT NULL, graph_version UBIGINT NOT NULL, edge_label VARCHAR NOT NULL, "
 	                     "edge_count UBIGINT NOT NULL, source_count UBIGINT NOT NULL, target_count UBIGINT NOT NULL, "
@@ -1602,6 +1605,10 @@ static void DropGraphInTransaction(Connection &connection, uint64_t graph_id) {
 	                     "gql_internal.csr_snapshots WHERE graph_id = " +
 	                         id + ")");
 	GqlQuery(connection, "DELETE FROM gql_internal.csr_snapshots WHERE graph_id = " + id);
+	try {
+		GqlQuery(connection, "DELETE FROM gql_internal.graph_dynamic_labels WHERE graph_id = " + id);
+	} catch (const std::exception &) {
+	}
 	auto managed =
 	    GqlQuery(connection, "SELECT catalog_name, schema_name, table_name FROM "
 	                         "gql_internal.graph_element_tables WHERE ownership = 'MANAGED' AND graph_id = " +
@@ -3179,6 +3186,36 @@ static void CompactGraphExecute(ClientContext &context, TableFunctionInput &data
 		GqlQuery(connection, "ALTER TABLE " + tmp + " RENAME TO " + GqlQuoteIdentifier(ep.table_name));
 		GqlCreatePartitionSequence(connection, ep.table_name, slab_start + cnt, slab_end);
 	}
+	if (binding.vertex.has_dynamic_labels) {
+		const auto gid = to_string(binding.graph_id);
+		if (need_vertex_remap) {
+			GqlQuery(connection, "CREATE TEMP TABLE gql_compact_dynlabels AS "
+			                     "SELECT dl.graph_id, m.__new_id AS vertex_id, dl.label, dl.op "
+			                     "FROM gql_internal.graph_dynamic_labels dl "
+			                     "JOIN gql_compact_vmap m ON dl.vertex_id = m.__old_id "
+			                     "WHERE dl.graph_id = " + gid);
+			GqlQuery(connection, "DELETE FROM gql_internal.graph_dynamic_labels WHERE graph_id = " + gid);
+			GqlQuery(connection, "INSERT INTO gql_internal.graph_dynamic_labels SELECT * FROM gql_compact_dynlabels");
+			GqlQuery(connection, "DROP TABLE gql_compact_dynlabels");
+		}
+		// Prune redundant no-op label deltas (adding an already-static label or removing a non-static label).
+		for (const auto &vp : binding.vertex.managed_partitions) {
+			auto qual = GqlQuoteIdentifier(vp.schema_name) + "." + GqlQuoteIdentifier(vp.table_name);
+			auto key = GqlQuoteIdentifier(vp.key_column);
+			string static_list = "[";
+			for (idx_t l = 0; l < vp.static_labels.size(); l++) {
+				if (l > 0) {
+					static_list += ", ";
+				}
+				static_list += GqlQuoteLiteral(vp.static_labels[l]);
+			}
+			static_list += "]::VARCHAR[]";
+			GqlQuery(connection,
+			         "DELETE FROM gql_internal.graph_dynamic_labels WHERE graph_id = " + gid + " AND vertex_id IN ("
+			         "SELECT " + key + " FROM " + qual + ") AND ((op = 1 AND list_contains(" + static_list +
+			         ", label)) OR (op = 0 AND NOT list_contains(" + static_list + ", label)))");
+		}
+	}
 	if (need_vertex_remap) {
 		GqlQuery(connection, "DROP TABLE IF EXISTS gql_compact_vmap");
 	}
@@ -3201,6 +3238,7 @@ static void CompactGraphExecute(ClientContext &context, TableFunctionInput &data
 	}
 	GqlQuery(connection, "UPDATE gql_internal.graphs SET graph_version = graph_version + 1 WHERE graph_id = " +
 	                         to_string(binding.graph_id));
+	GqlInvalidateTableGraphCache(context);
 
 	// Rebuild persisted CSR snapshot if one existed for this graph.
 	bool csr_rebuilt = false;
