@@ -32,11 +32,12 @@ struct GqlPlanReuseToken {
 	uint64_t write_generation = 0;
 	string selected_graph;
 	string optimizer;
+	bool graph_layout = true;
 	uint64_t csr_builds = 0;
 
 	bool operator==(const GqlPlanReuseToken &other) const {
 		return write_generation == other.write_generation && selected_graph == other.selected_graph &&
-		       optimizer == other.optimizer && csr_builds == other.csr_builds;
+		       optimizer == other.optimizer && graph_layout == other.graph_layout && csr_builds == other.csr_builds;
 	}
 };
 
@@ -69,6 +70,10 @@ static bool TryBuildToken(ClientContext &context, const StatementProperties &pro
 	Value optimizer;
 	if (context.TryGetCurrentSetting(Identifier("gql_optimizer"), optimizer)) {
 		token.optimizer = optimizer.ToString();
+	}
+	Value layout;
+	if (context.TryGetCurrentSetting(Identifier("gql_graph_layout"), layout) && !layout.IsNull()) {
+		token.graph_layout = BooleanValue::Get(layout);
 	}
 	return true;
 }
