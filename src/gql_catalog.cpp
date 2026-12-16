@@ -531,7 +531,7 @@ static void AppendSourceColumnFingerprint(Connection &connection, string &finger
 // an unmapped/private source column must not invalidate a referenced graph.
 // Persistent DuckLake table UUIDs (and native DuckDB table OIDs) distinguish a
 // compatible table from a new table recreated under the same qualified name.
-static string BuildReferencedSchemaFingerprint(Connection &connection, uint64_t graph_id, const string &source_kind) {
+string GqlBuildReferencedSchemaFingerprint(Connection &connection, uint64_t graph_id, const string &source_kind) {
 	string fingerprint = "v1|";
 	auto tables = GqlQuery(connection, "SELECT element_table_id, element_kind, catalog_name, schema_name, table_name, "
 	                                   "key_columns FROM gql_internal.graph_element_tables WHERE graph_id = " +
@@ -772,7 +772,7 @@ void GqlAttachReferencedGraphTables(Connection &connection, const string &graph_
 		                      "SNAPSHOT_VERSION");
 	}
 	auto pinned_snapshot = StringUtil::CIEquals(mapping.snapshot_policy, "PINNED") ? snapshot : "NULL";
-	auto fingerprint = BuildReferencedSchemaFingerprint(connection, graph_id, source_kind);
+	auto fingerprint = GqlBuildReferencedSchemaFingerprint(connection, graph_id, source_kind);
 	GqlQuery(connection, "INSERT INTO gql_internal.graph_sources "
 	                     "(graph_id, source_kind, source_catalog, snapshot_policy, pinned_snapshot_id, access_mode, "
 	                     "registered_snapshot_id, last_validated_snapshot_id, schema_fingerprint) VALUES (" +
@@ -1594,7 +1594,7 @@ static bool LoadTableGraph(ClientContext &context, const string &graph_name, Gql
 				}
 			}
 			auto current_fingerprint =
-			    BuildReferencedSchemaFingerprint(connection, result.graph_id, result.source_kind);
+			    GqlBuildReferencedSchemaFingerprint(connection, result.graph_id, result.source_kind);
 			if (registered_fingerprint != current_fingerprint) {
 				throw InvalidInputException("Referenced graph '%s' source schema or table identity changed; recreate "
 				                            "the graph mapping",
@@ -1650,6 +1650,16 @@ static bool LoadTableGraph(ClientContext &context, const string &graph_name, Gql
 		result.edge_source_column = "__gql_source_id";
 		result.edge_target_column = "__gql_target_id";
 	}
+	const bool is_ducklake = StringUtil::CIEquals(result.source_kind, "DUCKLAKE");
+	const bool is_managed =
+	    StringUtil::CIEquals(result.vertex.ownership, "MANAGED") && StringUtil::CIEquals(result.edge.ownership, "MANAGED");
+	result.capabilities.partitioned = result.vertex.IsPartitionedManaged() || result.vertex.referenced_sources.size() > 1;
+	result.capabilities.owns_tables = is_managed;
+	result.capabilities.dense_slab_ids = is_managed && result.vertex.IsPartitionedManaged();
+	result.capabilities.has_art_indexes = !is_ducklake;
+	result.capabilities.has_dynamic_labels = result.vertex.has_dynamic_labels;
+	result.capabilities.supports_cdf_delta = is_ducklake;
+	result.capabilities.supports_time_travel = is_ducklake;
 	return true;
 }
 

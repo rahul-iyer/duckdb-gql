@@ -668,6 +668,7 @@ static void CopyGraph(ClientContext &context, TableFunctionInput &input, DataChu
 				vector<string> labels;
 				uint64_t row_count = 0;
 				vector<GraphHeaderField> kept_props;
+				bool is_overflow = false;
 			};
 			vector<VertexPartitionPlan> vplans;
 			for (idx_t row = 0; row < label_groups->RowCount(); row++) {
@@ -687,14 +688,49 @@ static void CopyGraph(ClientContext &context, TableFunctionInput &input, DataChu
 				vplans.push_back(std::move(plan));
 			}
 
+			// Emergent-schema cap (Pham, Erling & Boncz, WWW 2015): prevent powerset table
+			// explosion on multi-label ANY graphs by keeping the top 31 most populous label-sets
+			// as dedicated partitions and folding long-tail combinations into one overflow table
+			// whose labels are recorded in gql_internal.graph_dynamic_labels.
+			static constexpr idx_t GQL_MAX_ANY_VERTEX_PARTITIONS = 32;
+			idx_t overflow_vpart_idx = DConstants::INVALID_INDEX;
+			if (vplans.size() > GQL_MAX_ANY_VERTEX_PARTITIONS) {
+				std::stable_sort(vplans.begin(), vplans.end(),
+				                 [](const VertexPartitionPlan &a, const VertexPartitionPlan &b) {
+					                 return a.row_count > b.row_count;
+				                 });
+				VertexPartitionPlan overflow;
+				overflow.is_overflow = true;
+				unordered_set<string> kept_prop_names;
+				for (idx_t i = GQL_MAX_ANY_VERTEX_PARTITIONS - 1; i < vplans.size(); i++) {
+					overflow.row_count += vplans[i].row_count;
+					for (const auto &prop : vplans[i].kept_props) {
+						if (kept_prop_names.insert(StringUtil::Lower(prop.column_name)).second) {
+							overflow.kept_props.push_back(prop);
+						}
+					}
+				}
+				vplans.resize(GQL_MAX_ANY_VERTEX_PARTITIONS - 1);
+				std::stable_sort(vplans.begin(), vplans.end(),
+				                 [](const VertexPartitionPlan &a, const VertexPartitionPlan &b) {
+					                 return a.row_count < b.row_count;
+				                 });
+				overflow_vpart_idx = vplans.size();
+				vplans.push_back(std::move(overflow));
+			}
+
 			// Map every node's external ID to (orig_row_id, vpart_idx) once, and stage edges with
 			// raw endpoints so we can compute hierarchical vertex clustering + edge triple stats in one pass.
 			string vpart_case = "CASE";
 			for (idx_t idx = 0; idx < vplans.size(); idx++) {
+				if (vplans[idx].is_overflow) {
+					continue;
+				}
 				vpart_case += " WHEN " + label_expr + " = " + format_label_list(vplans[idx].labels) + " THEN " +
 				              to_string(idx) + "::UBIGINT";
 			}
-			vpart_case += " ELSE 0::UBIGINT END";
+			vpart_case += " ELSE " + to_string(overflow_vpart_idx != DConstants::INVALID_INDEX ? overflow_vpart_idx : 0) +
+			              "::UBIGINT END";
 			GqlQuery(connection, "CREATE TEMP TABLE gql_copy_node_parts AS SELECT " + ExternalId("n", nodes.id) +
 			                         " AS __ext_id, n." + GqlQuoteIdentifier(IMPORT_ROW_ID) + " AS __orig_id, " +
 			                         vpart_case + " AS __vpart FROM gql_copy_nodes n");
@@ -775,7 +811,11 @@ static void CopyGraph(ClientContext &context, TableFunctionInput &input, DataChu
 					next_v_slab = slab_end + 1;
 					auto vtable = "graph_" + to_string(graph_id) + "_v_" + to_string(vidx);
 					auto qualified = GqlQuoteIdentifier(current_catalog) + ".gql_data." + GqlQuoteIdentifier(vtable);
-					auto label_filter = label_expr + " = " + format_label_list(vp.labels);
+					auto label_filter = vp.is_overflow
+					                        ? ("n." + GqlQuoteIdentifier(IMPORT_ROW_ID) +
+					                           " IN (SELECT __orig_id FROM gql_copy_node_parts WHERE __vpart = " +
+					                           to_string(vidx) + "::UBIGINT)")
+					                        : (label_expr + " = " + format_label_list(vp.labels));
 					auto temporal_col = pick_temporal_or_numeric_col(vp.kept_props, "n", false);
 					auto sort_fallback_col = pick_temporal_or_numeric_col(vp.kept_props, "n", true);
 
@@ -881,6 +921,15 @@ static void CopyGraph(ClientContext &context, TableFunctionInput &input, DataChu
 					                         NativePropertyProjection(vp.kept_props, "n") +
 					                         " FROM gql_copy_vpart_order o JOIN gql_copy_nodes n ON o.__orig_id = n." +
 					                         GqlQuoteIdentifier(IMPORT_ROW_ID) + " ORDER BY o.__gql_id");
+					if (vp.is_overflow) {
+						GqlQuery(connection,
+						         "INSERT OR REPLACE INTO gql_internal.graph_dynamic_labels "
+						         "(graph_id, vertex_id, label, op) "
+						         "SELECT " + to_string(graph_id) + "::UBIGINT, o.__gql_id, unnest(" + label_expr +
+						             "), 1::UTINYINT FROM gql_copy_vpart_order o JOIN gql_copy_nodes n ON "
+						             "o.__orig_id = n." + GqlQuoteIdentifier(IMPORT_ROW_ID) + " WHERE len(" +
+						             label_expr + ") > 0");
+					}
 					GqlQuery(connection, "DROP TABLE gql_copy_vpart_order");
 					GqlCreatePartitionSequence(connection, vtable, slab_start + vp.row_count, slab_end);
 					vertex_count += vp.row_count;

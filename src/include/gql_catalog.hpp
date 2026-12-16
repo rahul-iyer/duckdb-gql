@@ -95,10 +95,23 @@ struct GqlElementTableBinding {
 	vector<const GqlManagedPartition *> MatchingManagedPartitions(const string &label_spec) const;
 };
 
+//! Explicit physical storage capability contract shared across managed (wide/partitioned)
+//! and external (DuckDB/DuckLake referenced) graphs.
+struct GqlStorageCapabilities {
+	bool partitioned = false;
+	bool owns_tables = false;
+	bool dense_slab_ids = false;
+	bool has_art_indexes = false;
+	bool has_dynamic_labels = false;
+	bool supports_cdf_delta = false;
+	bool supports_time_travel = false;
+};
+
 struct GqlTableGraphBinding {
 	uint64_t graph_id = 0;
 	uint64_t graph_version = 0;
 	uint64_t source_catalog_id = 0;
+	GqlStorageCapabilities capabilities;
 	GqlElementTableBinding vertex;
 	GqlElementTableBinding edge;
 	string edge_source_column;
@@ -179,5 +192,6 @@ string GqlBuildManagedPartitionUnionSql(const GqlElementTableBinding &table,
 //! only the mappings and never drops or mutates the referenced source tables.
 void GqlAttachReferencedGraphTables(Connection &connection, const string &graph_name,
                                     const GqlReferencedTableMapping &mapping);
+string GqlBuildReferencedSchemaFingerprint(Connection &connection, uint64_t graph_id, const string &source_kind);
 
 } // namespace duckdb
