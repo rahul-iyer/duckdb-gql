@@ -4924,7 +4924,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		}
 		auto cte = make_uniq<CommonTableExpressionInfo>();
 		cte->query_node = std::move(cte_select);
-		cte->materialized = CTEMaterialize::CTE_MATERIALIZE_ALWAYS;
+		cte->materialized = CTEMaterialize::CTE_MATERIALIZE_DEFAULT;
 		top_ctes.emplace_back(cte_name, std::move(cte));
 		p.from = NamedTable(cte_name, cte_name);
 		return cte_name;

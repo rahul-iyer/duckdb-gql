@@ -1,0 +1,80 @@
+# name: test/sql/gql_optimizer_cardinality_boundary.test
+# description: Verify generic graph-operator cardinality propagation and un-fenced CTE boundaries into DuckDB's optimizer
+# group: [sql]
+
+require duckgql
+
+statement ok
+CREATE GRAPH opt_bound ANY
+
+statement ok
+SESSION SET GRAPH opt_bound
+
+statement ok
+COPY (
+    SELECT 'v' || i::VARCHAR AS ":ID",
+           CASE WHEN i <= 10 THEN 'Hub' ELSE 'Leaf' END AS ":LABEL",
+           i AS "id:int"
+    FROM range(1, 201) r(i)
+) TO '{TEST_DIR}/opt_bound_v.csv' (FORMAT CSV, HEADER)
+
+statement ok
+COPY (
+    SELECT 'v' || ((i % 10) + 1)::VARCHAR AS ":START_ID",
+           'v' || (11 + (i % 190))::VARCHAR AS ":END_ID",
+           'LINK' AS ":TYPE"
+    FROM range(0, 500) r(i)
+) TO '{TEST_DIR}/opt_bound_e.csv' (FORMAT CSV, HEADER)
+
+statement ok
+COPY GRAPH opt_bound FROM (
+    VERTICES '{TEST_DIR}/opt_bound_v.csv',
+    EDGES '{TEST_DIR}/opt_bound_e.csv'
+) FORMAT GRAPH
+
+statement ok
+CALL gql_build_csr('opt_bound')
+
+# 1. Verify gql_csr_shortest_expand reports a non-zero statistics-backed estimated cardinality
+#    to DuckDB (instead of 0) via GqlPreOptimizeMatchPlan.
+statement ok
+SET enable_profiling = 'json'
+
+statement ok
+SET profiling_output = '{TEST_DIR}/opt_bound_shortest.json'
+
+query I
+MATCH (h:Hub) WHERE h.id = 1
+MATCH sp = ANY SHORTEST (h)-[:LINK]->{1,2}(l:Leaf)
+RETURN count(*)
+----
+19
+
+statement ok
+SET enable_profiling = 'no_output'
+
+query I
+SELECT regexp_matches(content, '"Name":\s*"gql_csr_shortest_expand"[^}]*"Estimated Cardinality":\s*"[1-9][0-9]*"')
+FROM read_text('{TEST_DIR}/opt_bound_shortest.json')
+----
+true
+
+# 2. Multi-stage MATCH + OPTIONAL MATCH with un-fenced CTE_MATERIALIZE_DEFAULT returns exact results
+#    across both cost and legacy modes.
+foreach optimizer cost legacy
+
+statement ok
+SET gql_optimizer = '{optimizer}'
+
+query II
+MATCH (h:Hub) WHERE h.id = 1
+MATCH (h)-[:LINK]->(l:Leaf)
+OPTIONAL MATCH (l)-[:LINK]->(x:Leaf)
+RETURN count(DISTINCT element_id(l)), count(element_id(x))
+----
+19	0
+
+endloop
+
+statement ok
+RESET gql_optimizer

@@ -328,6 +328,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	planner_extension.post_bind_function = RegisterCsrWriteObserver;
 	callbacks.Register(std::move(planner_extension));
 	OptimizerExtension batched_in_out;
+	batched_in_out.pre_optimize_function = GqlPreOptimizeMatchPlan;
 	batched_in_out.optimize_function = GqlOptimizeMatchPlan;
 	callbacks.Register(std::move(batched_in_out));
 	OptimizerExtension plan_reuse;

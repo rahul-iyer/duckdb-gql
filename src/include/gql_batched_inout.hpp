@@ -4,6 +4,10 @@
 
 namespace duckdb {
 
+//! Pre-optimizer rule propagating generic graph-operator cardinalities (from CSR
+//! statistics and 1:1 fetch semantics) to DuckDB's join-order and CTE optimizers.
+void GqlPreOptimizeMatchPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan);
+
 //! Post-optimizer rule giving lateral CSR expansion and element fetch whole input chunks.
 void GqlBatchInOutFunctions(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan);
 

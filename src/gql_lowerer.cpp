@@ -638,7 +638,7 @@ static unique_ptr<SQLStatement> LowerForSelect(const GqlForLowering &lowering, u
 			cte_select->from_table = std::move(prev_sub);
 			next_cte = make_uniq<CommonTableExpressionInfo>();
 			next_cte->query_node = std::move(cte_select);
-			next_cte->materialized = CTEMaterialize::CTE_MATERIALIZE_ALWAYS;
+			next_cte->materialized = CTEMaterialize::CTE_MATERIALIZE_DEFAULT;
 
 			auto cte_ref = make_uniq<BaseTableRef>();
 			cte_ref->SetQualifiedName(QualifiedName(Identifier(lowering.next_cte_name)));

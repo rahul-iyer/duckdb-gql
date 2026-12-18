@@ -1,7 +1,11 @@
 #include "gql_batched_inout.hpp"
 
+#include "gql_catalog.hpp"
 #include "gql_csr.hpp"
 #include "gql_plan_reuse.hpp"
+#include "gql_storage.hpp"
+
+#include <cmath>
 
 #include "duckdb/execution/operator/projection/physical_tableinout_function.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -267,6 +271,135 @@ static void RestoreMissingJoinStats(ClientContext &context, LogicalOperator &op,
 	default:
 		break;
 	}
+}
+
+static bool TryReadStructPackConstant(const LogicalOperator &child, idx_t field_idx, Value &out) {
+	if (child.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return false;
+	}
+	const auto &proj = child.Cast<LogicalProjection>();
+	if (proj.expressions.empty() || proj.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	const auto &func = proj.expressions[0]->Cast<BoundFunctionExpression>();
+	if (field_idx >= func.GetChildren().size()) {
+		return false;
+	}
+	const auto &arg = *func.GetChildren()[field_idx];
+	if (arg.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	out = arg.Cast<BoundConstantExpression>().GetValue();
+	return true;
+}
+
+static double CsrAverageDegree(const GqlCsrSnapshot &snapshot, const string &direction, const string &edge_label) {
+	const double total_vertices = static_cast<double>(MaxValue<idx_t>(1, snapshot.vertex_ids.size()));
+	const double total_edges = static_cast<double>(snapshot.outgoing_neighbors.size());
+	if (!edge_label.empty()) {
+		auto it = snapshot.label_ids.find(StringUtil::Lower(edge_label));
+		if (it != snapshot.label_ids.end() && it->second < snapshot.edge_label_stats.size()) {
+			const auto &stats = snapshot.edge_label_stats[it->second];
+			if (stats.edge_count == 0) {
+				return 0.0;
+			}
+			const double denom =
+			    direction == "in"
+			        ? static_cast<double>(stats.incoming_vertex_count > 0 ? stats.incoming_vertex_count
+			                                                              : snapshot.vertex_ids.size())
+			        : direction == "out"
+			              ? static_cast<double>(stats.outgoing_vertex_count > 0 ? stats.outgoing_vertex_count
+			                                                                    : snapshot.vertex_ids.size())
+			              : total_vertices;
+			const double scale = direction == "any" ? 2.0 : 1.0;
+			return (scale * static_cast<double>(stats.edge_count)) / MaxValue<double>(1.0, denom);
+		}
+	}
+	const double scale = direction == "any" ? 2.0 : 1.0;
+	return (scale * total_edges) / total_vertices;
+}
+
+static void PropagateGraphOperatorCardinalities(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		PropagateGraphOperatorCardinalities(context, *child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_GET || op.children.empty()) {
+		return;
+	}
+	auto &get = op.Cast<LogicalGet>();
+	const auto &name = get.function.GetName().GetIdentifierName();
+	const bool is_fetch = name == "gql_vertex_fetch" || name == "gql_vertex_fetch_projected" ||
+	                      name == "gql_edge_fetch" || name == "gql_vertex_lookup";
+	const bool is_expand = name == "gql_csr_expand";
+	const bool is_path =
+	    name == "gql_csr_path_expand" || name == "gql_csr_shortest_expand" || name == "gql_csr_all_shortest";
+	if (!is_fetch && !is_expand && !is_path) {
+		return;
+	}
+	const idx_t input_rows = MaxValue<idx_t>(1, get.children[0]->EstimateCardinality(context));
+	if (is_fetch) {
+		get.SetEstimatedCardinality(input_rows);
+		return;
+	}
+
+	Value v_graph;
+	string graph_name = TryReadStructPackConstant(*get.children[0], 0, v_graph) && !v_graph.IsNull()
+	                        ? v_graph.GetValue<string>()
+	                        : GqlGetSelectedGraph(context);
+	auto snapshot = graph_name.empty() ? nullptr : GqlTryGetCsrSnapshot(context, graph_name);
+	if (!snapshot) {
+		get.SetEstimatedCardinality(input_rows);
+		return;
+	}
+
+	if (name == "gql_csr_all_shortest") {
+		get.SetEstimatedCardinality(input_rows);
+		return;
+	}
+
+	Value v_dir, v_label;
+	const string direction =
+	    TryReadStructPackConstant(*get.children[0], 2, v_dir) && !v_dir.IsNull() ? v_dir.GetValue<string>() : "out";
+	const string edge_label =
+	    TryReadStructPackConstant(*get.children[0], 3, v_label) && !v_label.IsNull() ? v_label.GetValue<string>() : "";
+	const double avg_deg = CsrAverageDegree(*snapshot, direction, edge_label);
+
+	if (is_expand) {
+		const double raw = static_cast<double>(input_rows) * avg_deg;
+		const idx_t cap = MaxValue<idx_t>(1, snapshot->outgoing_neighbors.size());
+		const idx_t est = raw <= 1.0 ? 1 : MinValue<idx_t>(cap, static_cast<idx_t>(std::llround(raw)));
+		get.SetEstimatedCardinality(est);
+		return;
+	}
+
+	// gql_csr_shortest_expand / gql_csr_path_expand
+	Value v_target;
+	if (name == "gql_csr_shortest_expand" && TryReadStructPackConstant(*get.children[0], 7, v_target) &&
+	    !v_target.IsNull()) {
+		// Point-to-point shortest path returns at most one path per input pair.
+		get.SetEstimatedCardinality(input_rows);
+		return;
+	}
+	idx_t max_hops = 2;
+	Value v_max, v_unbounded;
+	if (TryReadStructPackConstant(*get.children[0], 6, v_unbounded) && !v_unbounded.IsNull() &&
+	    v_unbounded.GetValue<bool>()) {
+		max_hops = 3;
+	} else if (TryReadStructPackConstant(*get.children[0], 5, v_max) && !v_max.IsNull()) {
+		max_hops = MinValue<idx_t>(3, MaxValue<idx_t>(1, v_max.GetValue<uint64_t>()));
+	}
+	const double fanout = std::pow(MaxValue<double>(1.0, avg_deg), static_cast<double>(max_hops));
+	const double raw = static_cast<double>(input_rows) * fanout;
+	const idx_t cap = MaxValue<idx_t>(1, snapshot->vertex_ids.size());
+	const idx_t est = raw <= 1.0 ? 1 : MinValue<idx_t>(cap, static_cast<idx_t>(std::llround(raw)));
+	get.SetEstimatedCardinality(est);
+}
+
+void GqlPreOptimizeMatchPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	if (!plan || !GqlPlanReuseStatementBindsMatch(input.context)) {
+		return;
+	}
+	PropagateGraphOperatorCardinalities(input.context, *plan);
 }
 
 void GqlOptimizeMatchPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
