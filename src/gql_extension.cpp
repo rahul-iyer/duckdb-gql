@@ -34,6 +34,7 @@
 #include "gql_plan_reuse.hpp"
 #include "gql_relational.hpp"
 #include "gql_referenced.hpp"
+#include "gql_topology.hpp"
 #include "gql_storage.hpp"
 
 namespace duckdb {
@@ -280,6 +281,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(GqlDropPropertyIndexFunction());
 	loader.RegisterFunction(GqlPropertyIndexesFunction());
 	RegisterAlgorithmFunctions(loader);
+	loader.RegisterFunction(GqlTopologyStatsFunction());
 	loader.RegisterFunction(GqlRelationalMatchFunction());
 	loader.RegisterFunction(GqlOptimizerPlanFunction());
 	loader.RegisterFunction(GqlTrailUniqueFunction());

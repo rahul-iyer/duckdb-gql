@@ -100,7 +100,8 @@ GqlAccessPathPlan GqlOptimizeAccessPathsLegacy(ClientContext &context, const str
 	auto snapshot = GqlTryGetCsrSnapshot(context, graph_name);
 	if (snapshot && graph.cached_reference_ids && snapshot->source_snapshot_id != graph.source_snapshot_id)
 		snapshot.reset();
-	const bool can_fetch_referenced = snapshot && graph.cached_reference_ids;
+	// Keyed IDs need no lookup: a join with the source table finds them.
+	const bool can_fetch_referenced = snapshot && graph.cached_reference_ids && !graph.keyed_ids;
 
 	GqlFanoutStatistics statistics;
 	// A valid CSR reflects table-write invalidation too, so prefer its fresh
@@ -362,8 +363,12 @@ GqlAccessPathPlan GqlOptimizeAccessPathsLegacy(ClientContext &context, const str
 				// A quantified path needs one endpoint as its correlated seed. If
 				// no selective lookup or prior MATCH binding supplies one, retain
 				// generic semantics by scanning the left endpoint first.
-				reachable[left.binding_index] = true;
-				schedule_source(left.binding_index);
+				// Without indexes or a CSR, prefer an end that a literal narrows over reading a whole side.
+				const bool from_right = graph.keyed_ids && vertex_literal_equalities[left.binding_index].empty() &&
+				                        !vertex_literal_equalities[right.binding_index].empty();
+				const auto seed_binding = from_right ? right.binding_index : left.binding_index;
+				reachable[seed_binding] = true;
+				schedule_source(seed_binding);
 			}
 		}
 		vector<bool> chain_has_frontier(stage.patterns.size(), false);
@@ -389,7 +394,7 @@ GqlAccessPathPlan GqlOptimizeAccessPathsLegacy(ClientContext &context, const str
 				    edge_path.type == GqlBindingAccessPathType::RELATIONAL_PATH_EXPANSION ||
 				    !stage_plan.introduced[edge.binding_index] ||
 				    (!edge.quantified && !edge_expandable[edge.binding_index]) ||
-				    (edge.quantified && edge.unbounded && !can_use_edge_expansion) ||
+				    (edge.quantified && edge.unbounded && !can_use_edge_expansion && !graph.keyed_ids) ||
 				    (!reachable[left.binding_index] && !reachable[right.binding_index]) || edge.label.empty() ||
 				    edge.label.find(';') != string::npos) {
 					continue;
@@ -510,12 +515,12 @@ GqlAccessPathPlan GqlOptimizeAccessPathsLegacy(ClientContext &context, const str
 				const auto &right = pattern.elements[2];
 				chain_has_frontier[expansion_chain[selected_pattern]] = true;
 				auto &edge_path = stage_plan.bindings[edge.binding_index];
-				edge_path.type = edge.quantified
-				                     ? (can_use_edge_expansion ? GqlBindingAccessPathType::CSR_PATH_EXPANSION
-				                                               : GqlBindingAccessPathType::RELATIONAL_PATH_EXPANSION)
-				                     : (edge_requires_table[edge.binding_index]
-				                            ? GqlBindingAccessPathType::CSR_EDGE_PROPERTY_EXPANSION
-				                            : GqlBindingAccessPathType::CSR_EXPANSION);
+				edge_path.type = edge.quantified ? (can_use_edge_expansion || graph.keyed_ids
+				                                        ? GqlBindingAccessPathType::CSR_PATH_EXPANSION
+				                                        : GqlBindingAccessPathType::RELATIONAL_PATH_EXPANSION)
+				                                 : (edge_requires_table[edge.binding_index]
+				                                        ? GqlBindingAccessPathType::CSR_EDGE_PROPERTY_EXPANSION
+				                                        : GqlBindingAccessPathType::CSR_EXPANSION);
 				edge_path.expansion_vertex_binding =
 				    selected_expand_from_left ? left.binding_index : right.binding_index;
 				edge_path.expansion_direction =

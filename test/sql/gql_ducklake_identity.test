@@ -155,11 +155,11 @@ CALL gql_create_property_index('social', 'name')
 ----
 <REGEX>:.*referenced graph; property indexes are not supported.*
 
-# Warm reads reuse keys without retaining property values.
+# Element IDs come from the source keys, so reads never scan a table to build a key map.
 query I
-SELECT bool_and(build_count = 1) AND count(*) = 1 FROM gql_referenced_cache_stats('social')
+SELECT count(*) FROM gql_referenced_cache_stats('social')
 ----
-true
+0
 
 statement ok
 UPDATE lake.main.person SET full_name = 'Ada new' WHERE person_id = 1
@@ -173,9 +173,9 @@ statement ok
 CALL gql_build_csr('social')
 
 query I
-SELECT min(build_count) > 1 FROM gql_referenced_cache_stats('social')
+SELECT count(*) FROM gql_referenced_cache_stats('social')
 ----
-true
+0
 
 query T
 MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id=1 RETURN b.name
@@ -185,7 +185,7 @@ Grace
 query I
 SELECT count(*) FROM gql_optimizer_plan() WHERE access_path = 'REFERENCED_ELEMENT_FETCH'
 ----
-1
+0
 
 statement ok
 SET gql_optimizer='cost'
@@ -198,7 +198,7 @@ Grace
 statement ok
 RESET gql_optimizer
 
-# Inserting an earlier key changes the snapshot-local ordinal of existing keys.
+# Inserting an earlier key leaves the element IDs of existing keys unchanged.
 statement ok
 INSERT INTO lake.main.person VALUES (0, 'Zero', 21, 'hidden')
 
@@ -209,7 +209,7 @@ query III
 MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id=1
 RETURN element_id(a), element_id(b), count(*)
 ----
-2	3	2
+1	2	2
 
 statement ok
 CALL gql_build_csr('social')
@@ -373,8 +373,9 @@ statement ok
 DROP GRAPH commerce
 
 # Source keys may overlap across node types and edge types. Their type-qualified
-# source identities remain distinct, while element_id() exposes DuckGQL's dense
-# snapshot-local graph identity.
+# source identities remain distinct: element_id() is the source key (or the row ID
+# for a table without a key) plus a base in the high bits that is unique per table.
+# Two vertex tables use one high bit; three edge tables use two.
 statement ok
 CREATE TABLE lake.main.duplicate_product (product_id BIGINT NOT NULL)
 
@@ -441,24 +442,24 @@ MATCH (customer:Customer), (item:Item)
 WHERE customer.id = 1 AND item.id = 1
 RETURN element_id(customer), element_id(item)
 ----
-1	3
+1	9223372036854775809
 
 query IIII
 MATCH (customer:Customer)-[:VIEWED]->(item:Item)
 RETURN customer.id, item.id, element_id(customer), element_id(item)
 ----
-1	1	1	3
+1	1	1	9223372036854775809
 
 query II
 MATCH ()-[relationship]->()
 RETURN relationship.id, element_id(relationship)
 ORDER BY element_id(relationship)
 ----
-1001	1
-1002	2
-1003	3
-1001	4
-1001	5
+1001	1001
+1002	1002
+1003	1003
+1001	4611686018427387904
+1001	9223372036854776809
 
 statement ok
 CALL gql_build_csr('duplicate_ids')
@@ -556,7 +557,7 @@ endloop
 query I
 SELECT build_count FROM gql_referenced_cache_stats('text_graph')
 ----
-2
+1
 
 statement ok
 CALL gql_build_csr('text_graph')
@@ -564,8 +565,8 @@ CALL gql_build_csr('text_graph')
 query IT
 MATCH (a:Node)-[:LINK]->(b:Node) WHERE a.id=1 RETURN element_id(b), b.name
 ----
-2	Last
-2	Last
+26	Last
+26	Last
 
 query TT
 MATCH (a:Node) WHERE a.id=26

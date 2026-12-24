@@ -110,6 +110,13 @@ FROM TABLES (
 OPTIONS (SNAPSHOT_POLICY 'LIVE', ACCESS_MODE 'READ_WRITE');
 ```
 
+Graphs over **DuckLake** need no preparation, so a new process can answer its first query quickly:
+
+- Fixed-length patterns push the keys they find into the Parquet scans, which skip files and row groups.
+- Path searches load only the edge type and direction they follow: the neighborhood of the start vertices while it is small, otherwise that one edge type. `gql_build_csr` is optional, and only graph algorithms require it. `gql_topology_stats()` shows what was loaded.
+
+Sort edge tables by source key, and also `SET dynamic_or_filter_threshold = 1000` if queries look up more than 50 keys at a time. Over S3 or HTTP, `SET parquet_prefetch_column_gap = 1048576` stops scans from reading across wide columns a query does not use. `element_id()` values differ inside and outside an explicit transaction; use the source key as a lasting identifier.
+
 ---
 
 ## Configuration

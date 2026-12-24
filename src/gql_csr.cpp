@@ -4,6 +4,7 @@
 #include "gql_optimizer.hpp"
 #include "gql_sql_utils.hpp"
 #include "gql_storage.hpp"
+#include "gql_topology.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -1164,7 +1165,10 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 		                            "load graph '%s' with COPY GRAPH first",
 		                            graph_name);
 	}
-	if (binding.cached_reference_ids) {
+	if (binding.keyed_ids) {
+		// As stored, so that an edge without its endpoints is reported rather than left out.
+		binding.edge.relation_sql = binding.edge.referenced_fetch_sql;
+	} else if (binding.cached_reference_ids) {
 		binding.vertex.relation_sql = binding.vertex.referenced_fetch_sql;
 	}
 	Connection connection(*context.db);
@@ -1436,7 +1440,9 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 				    snapshot->vertex_ids_match_rowids && vertex_id > 0 && row_ids[row_id_index] == vertex_id - 1;
 			}
 			if (!snapshot->vertex_ids.empty() && snapshot->vertex_ids.back() == vertex_id) {
-				throw InvalidInputException("Table-backed CSR requires unique vertex keys; duplicate key %llu",
+				throw InvalidInputException("%s; duplicate key %llu",
+				                            binding.keyed_ids ? "Referenced graph keys must be unique and non-NULL"
+				                                              : "Table-backed CSR requires unique vertex keys",
 				                            static_cast<unsigned long long>(vertex_id));
 			}
 			snapshot->vertex_ids.push_back(vertex_id);
@@ -3220,23 +3226,25 @@ static bool TryCatchUpDuckLakeCsrCdf(ClientContext &context, const string &graph
 		return false;
 	}
 	GqlTableGraphBinding binding;
-	if (!GqlTryLoadTableGraph(context, graph_name, binding) || !binding.capabilities.supports_cdf_delta ||
+	// A delta names vertices and edges by their IDs, which only survive a commit when keys make them.
+	if (!GqlTryLoadTableGraph(context, graph_name, binding) || !binding.keyed_ids ||
+	    binding.source_snapshot_id != new_snapshot_id || !binding.capabilities.supports_cdf_delta ||
 	    binding.vertex.referenced_sources.size() != 1 || binding.edge.referenced_sources.size() != 1) {
 		return false;
 	}
 	const auto &vsrc = binding.vertex.referenced_sources[0];
 	const auto &esrc = binding.edge.referenced_sources[0];
-	if (esrc.labels.size() != 1) {
+	if (esrc.labels.size() != 1 || esrc.key_column.empty()) {
 		return false;
 	}
-	auto elabel_it = snapshot.label_ids.find(esrc.labels[0]);
+	auto elabel_it = snapshot.label_ids.find(StringUtil::Lower(esrc.labels[0]));
 	if (elabel_it == snapshot.label_ids.end()) {
 		return false;
 	}
 	const uint32_t edge_label_id = elabel_it->second;
 	vector<uint32_t> vlabel_ids;
 	for (const auto &lbl : vsrc.labels) {
-		auto it = snapshot.label_ids.find(lbl);
+		auto it = snapshot.label_ids.find(StringUtil::Lower(lbl));
 		if (it == snapshot.label_ids.end()) {
 			return false;
 		}
@@ -3310,9 +3318,12 @@ static bool TryCatchUpDuckLakeCsrCdf(ClientContext &context, const string &graph
 				return false;
 			}
 			const uint64_t eid = e_ins->GetValue(0, r).GetValue<uint64_t>();
+			// An updated edge is still in the base CSR under this ID, perhaps with other endpoints.
+			if (delta->IsEdgeDeleted(eid)) {
+				return false;
+			}
 			const uint64_t src_id = e_ins->GetValue(1, r).GetValue<uint64_t>();
 			const uint64_t dst_id = e_ins->GetValue(2, r).GetValue<uint64_t>();
-			delta->deleted_edge_ids.erase(eid);
 			idx_t src_ord = 0;
 			idx_t dst_ord = 0;
 			if (!CsrTryGetOrdinal(snapshot, delta.get(), src_id, src_ord) ||
@@ -4384,6 +4395,9 @@ struct CsrExpandGlobalState : GlobalTableFunctionState {
 	// validation.
 	mutex lock;
 	unordered_map<string, GqlCsrLease> leases;
+	//! Graphs without a prepared CSR, whose path searches load what they walk.
+	unordered_map<string, shared_ptr<const GqlTableGraphBinding>> topology_sources;
+	idx_t neighborhoods = 0;
 };
 
 static unique_ptr<GlobalTableFunctionState> CsrExpandGlobalInit(ClientContext &, TableFunctionInitInput &) {
@@ -4405,6 +4419,33 @@ static GqlCsrLease AcquireCsrOperatorLease(ExecutionContext &context, CsrExpandG
 	auto lease = GqlGetCsrLease(context.client, graph_name);
 	global.leases.emplace(graph_name, lease);
 	return lease;
+}
+
+// The topology for one path search: the prepared CSR if there is one, else on demand from DuckLake.
+static GqlCsrLease AcquireCsrPathLease(ExecutionContext &context, CsrExpandGlobalState &global,
+                                       const string &graph_name, const GqlTopologyRequest &request) {
+	lock_guard<mutex> guard(global.lock);
+	auto entry = global.leases.find(graph_name);
+	if (entry != global.leases.end()) {
+		return entry->second;
+	}
+	auto source = global.topology_sources.find(graph_name);
+	if (source == global.topology_sources.end()) {
+		auto graph = GqlGetTopologySource(context.client, graph_name);
+		if (graph) {
+			auto prepared = GqlTryGetCsrSnapshot(context.client, graph_name);
+			if (prepared && prepared->source_snapshot_id == graph->source_snapshot_id) {
+				graph.reset();
+			}
+		}
+		if (!graph) {
+			auto lease = GqlGetCsrLease(context.client, graph_name);
+			global.leases.emplace(graph_name, lease);
+			return lease;
+		}
+		source = global.topology_sources.emplace(graph_name, std::move(graph)).first;
+	}
+	return {GqlLoadTopology(context.client, *source->second, request, global.neighborhoods), nullptr};
 }
 
 static bool SameString(const string_t &value, const string &other) {
@@ -5654,10 +5695,23 @@ static void SearchCsrShortest(ExecutionContext &context, DataChunk &input, CsrEx
 	}
 	state.outgoing = direction == "out";
 	state.edge_label = StringUtil::Lower(fields[3].GetValue<string>());
-	auto lease = AcquireCsrOperatorLease(context, global, fields[0].GetValue<string>());
+	state.start_id = fields[1].GetValue<uint64_t>();
+	GqlTopologyRequest request;
+	request.edge_label = state.edge_label;
+	request.outgoing = state.outgoing;
+	request.start_id = state.start_id;
+	request.has_target = !fields[7].IsNull() && fields[4].GetValue<uint64_t>() <= 1;
+	request.target_id = request.has_target ? fields[7].GetValue<uint64_t>() : 0;
+	request.maximum_depth = fields[5].GetValue<uint64_t>();
+	request.unbounded = fields[6].GetValue<bool>();
+	auto lease = AcquireCsrPathLease(context, global, fields[0].GetValue<string>(), request);
+	if (lease.snapshot != state.snapshot) {
+		// Ordinals, and so what was remembered of the last start, belong to one snapshot.
+		state.targeted_start = optional_idx();
+		state.distances_start = optional_idx();
+	}
 	state.snapshot = lease.snapshot;
 	state.delta = lease.delta;
-	state.start_id = fields[1].GetValue<uint64_t>();
 	const auto &snapshot = *state.snapshot;
 	const auto *delta = state.delta.get();
 	const auto label = snapshot.label_ids.find(state.edge_label);
@@ -6043,7 +6097,16 @@ static void SearchCsrAllShortest(ExecutionContext &context, DataChunk &input, co
 	const auto unbounded = fields[6].GetValue<bool>();
 	const auto per_step = fields[7].GetValue<bool>();
 	const auto from_left = fields[8].GetValue<bool>();
-	auto lease = AcquireCsrOperatorLease(context, global, fields[0].GetValue<string>());
+	GqlTopologyRequest request;
+	request.edge_label = state.edge_label;
+	request.outgoing = outgoing;
+	request.edge_ids = true;
+	request.start_id = fields[1].GetValue<uint64_t>();
+	request.has_target = true;
+	request.target_id = fields[2].GetValue<uint64_t>();
+	request.maximum_depth = maximum;
+	request.unbounded = unbounded;
+	auto lease = AcquireCsrPathLease(context, global, fields[0].GetValue<string>(), request);
 	state.snapshot = lease.snapshot;
 	state.delta = lease.delta;
 	const auto &snapshot = *state.snapshot;
@@ -6801,8 +6864,20 @@ static void InitializeCsrPathExpansion(ExecutionContext &context, DataChunk &inp
 		throw InvalidInputException("GQL CSR path expansion has an invalid label or repetition range");
 	}
 	state.outgoing = direction == "out";
-	if (!state.snapshot || state.graph_name != graph_name) {
-		auto lease = AcquireCsrOperatorLease(context, global, graph_name);
+	if (fields[1].IsNull()) {
+		state.initialized = true;
+		return;
+	}
+	state.start_id = fields[1].GetValue<uint64_t>();
+	if (!state.snapshot || state.snapshot->on_demand || state.graph_name != graph_name) {
+		GqlTopologyRequest request;
+		request.edge_label = edge_label;
+		request.outgoing = state.outgoing;
+		request.edge_ids = true;
+		request.start_id = state.start_id;
+		request.maximum_depth = state.maximum_repetitions;
+		request.unbounded = state.unbounded;
+		auto lease = AcquireCsrPathLease(context, global, graph_name, request);
 		state.snapshot = lease.snapshot;
 		state.delta = lease.delta;
 		state.graph_name = std::move(graph_name);
@@ -6814,14 +6889,11 @@ static void InitializeCsrPathExpansion(ExecutionContext &context, DataChunk &inp
 		state.label_exists = label != state.snapshot->label_ids.end();
 		state.label_id = state.label_exists ? label->second : 0;
 	}
-	if (fields[1].IsNull()) {
-		state.initialized = true;
-		return;
-	}
-	state.start_id = fields[1].GetValue<uint64_t>();
 	state.zero_pending = state.minimum_repetitions == 0;
 	idx_t vertex;
 	if (!CsrTryGetOrdinal(*state.snapshot, state.delta.get(), state.start_id, vertex)) {
+		// An on-demand topology leaves out vertices without edges, which still end an empty path.
+		state.active = state.snapshot->on_demand && state.zero_pending;
 		state.initialized = true;
 		return;
 	}

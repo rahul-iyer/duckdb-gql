@@ -3,6 +3,8 @@
 #include "gql_sql_utils.hpp"
 #include "gql_storage.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -13,6 +15,10 @@
 #include "duckdb/main/table_description.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/storage/object_cache.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/storage/table_storage_info.hpp"
+
+#include <algorithm>
 
 namespace duckdb {
 
@@ -850,6 +856,10 @@ struct ReferencedPhysicalBinding {
 	uint64_t target_table_id = 0;
 	string source_column;
 	string target_column;
+	//! Keyed IDs only; see GqlReferencedSource.
+	uint64_t id_base = 0;
+	LogicalType key_type;
+	optional_idx row_count;
 };
 
 static string QualifiedReferencedTable(const GqlElementTableBinding &table, bool pinned = false,
@@ -1045,6 +1055,156 @@ static GqlElementTableBinding BuildReferencedUnion(Connection &connection, uint6
 	return result;
 }
 
+static string PinnedReferencedTable(const GqlElementTableBinding &table, const string &alias, uint64_t snapshot) {
+	return QualifiedReferencedTable(table) + " AS " + GqlQuoteIdentifier(alias) + " AT (VERSION => " +
+	       to_string(snapshot) + ")";
+}
+
+// The bounds of a key column. DuckLake's own statistics answer without reading data, even when a
+// table has deletes; they may be wider than the data, which only makes the range check stricter.
+static bool ReferencedKeyRange(Connection &connection, const GqlElementTableBinding &table, uint64_t snapshot,
+                               hugeint_t &low, hugeint_t &high, bool &empty, LogicalType &type,
+                               optional_idx &row_count) {
+	empty = false;
+	auto &context = *connection.context;
+	bool found = false;
+	context.RunFunctionInTransaction([&]() {
+		auto &catalog = Catalog::GetCatalog(context, Identifier(table.catalog_name));
+		auto entry = catalog.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier(table.schema_name),
+		                              Identifier(table.table_name), OnEntryNotFound::RETURN_NULL);
+		if (!entry) {
+			return;
+		}
+		auto &source = entry->Cast<TableCatalogEntry>();
+		row_count = source.GetStorageInfo(context).cardinality;
+		if (table.key_column.empty()) {
+			found = true;
+			return;
+		}
+		if (!source.ColumnExists(Identifier(table.key_column))) {
+			return;
+		}
+		auto &column = source.GetColumn(Identifier(table.key_column));
+		type = column.Type();
+		auto stats = source.GetStatistics(context, column.Logical().index);
+		if (!stats || !column.Type().IsIntegral() || stats->GetStatsType() != StatisticsType::NUMERIC_STATS ||
+		    !NumericStats::HasMinMax(*stats)) {
+			return;
+		}
+		low = NumericStats::Min(*stats).GetValue<hugeint_t>();
+		high = NumericStats::Max(*stats).GetValue<hugeint_t>();
+		found = true;
+	});
+	if (found) {
+		return true;
+	}
+	auto key = GqlQuoteIdentifier(table.key_column);
+	auto bounds = GqlQuery(connection, "SELECT CAST(min(" + key + ") AS HUGEINT), CAST(max(" + key +
+	                                       ") AS HUGEINT) FROM " + PinnedReferencedTable(table, "gql_keys", snapshot));
+	if (!type.IsIntegral()) {
+		return false;
+	}
+	empty = bounds->GetValue(0, 0).IsNull();
+	if (!empty) {
+		low = bounds->GetValue(0, 0).GetValue<hugeint_t>();
+		high = bounds->GetValue(1, 0).GetValue<hugeint_t>();
+	}
+	return true;
+}
+
+// Splits the 64-bit ID space evenly between the tables of one element kind. Returns false when a
+// key does not fit its table's share, in which case the graph numbers its rows instead.
+static bool AssignKeyedIds(Connection &connection, vector<ReferencedPhysicalBinding> &tables, uint64_t snapshot,
+                           uint64_t &key_limit) {
+	idx_t bits = 0;
+	while ((idx_t(1) << bits) < tables.size()) {
+		bits++;
+	}
+	key_limit = NumericLimits<uint64_t>::Maximum() >> bits;
+	for (idx_t index = 0; index < tables.size(); index++) {
+		auto &entry = tables[index];
+		entry.id_base = bits ? static_cast<uint64_t>(index) << (64 - bits) : 0;
+		hugeint_t low(0), high(0);
+		bool empty;
+		if (!ReferencedKeyRange(connection, entry.table, snapshot, low, high, empty, entry.key_type, entry.row_count)) {
+			return false;
+		}
+		if (entry.table.key_column.empty()) {
+			// Row IDs, which DuckLake counts up from zero.
+			entry.key_type = LogicalType::BIGINT;
+			continue;
+		}
+		if (!empty && (low < hugeint_t(0) || high > Hugeint::Convert(key_limit))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static string KeyedId(const string &column, uint64_t base) {
+	auto id = "CAST(" + column + " AS UBIGINT)";
+	return base ? id + " + " + to_string(base) + "::UBIGINT" : id;
+}
+
+// A referenced graph's elements identified by their source keys. Unlike numbered rows this needs no
+// window or key lookup, so each table is an ordinary scan that filters and projections reach.
+static void BuildKeyedRelation(Connection &connection, uint64_t graph_id, const string &kind,
+                               const vector<ReferencedPhysicalBinding> &tables,
+                               const vector<ReferencedPhysicalBinding> &vertices, uint64_t snapshot,
+                               GqlElementTableBinding &result) {
+	auto properties = ReadLogicalProperties(connection, graph_id, kind);
+	const bool is_vertex = kind == "VERTEX";
+	result.relation_sql.clear();
+	result.referenced_fetch_sql.clear();
+	for (idx_t index = 0; index < tables.size(); index++) {
+		const auto &entry = tables[index];
+		auto &source = result.referenced_sources[index];
+		const auto alias = "gql_referenced_" + StringUtil::Lower(kind) + "_" + to_string(index);
+		auto column = [&](const string &name) {
+			return GqlQuoteIdentifier(alias) + "." + GqlQuoteIdentifier(name);
+		};
+		const auto key = column(entry.table.key_column.empty() ? string("rowid") : entry.table.key_column);
+		string columns = KeyedId(key, entry.id_base) + " AS " + GqlQuoteIdentifier(result.key_column);
+		string raw = key + " AS " + GQL_RAW_KEY;
+		string existing;
+		if (is_vertex) {
+			vector<string> labels;
+			for (const auto &label : entry.table.static_labels) {
+				labels.push_back(GqlQuoteLiteral(label));
+			}
+			columns +=
+			    ", [" + StringUtil::Join(labels, ", ") + "]::VARCHAR[] AS " + GqlQuoteIdentifier(result.label_column);
+		} else {
+			const auto &from = vertices[FindReferencedVertex(vertices, entry.source_table_id)];
+			const auto &to = vertices[FindReferencedVertex(vertices, entry.target_table_id)];
+			columns += ", " + GqlQuoteLiteral(entry.table.static_labels[0]) + " AS " +
+			           GqlQuoteIdentifier(result.label_column) + ", " +
+			           KeyedId(column(entry.source_column), from.id_base) + " AS __gql_source_id, " +
+			           KeyedId(column(entry.target_column), to.id_base) + " AS __gql_target_id";
+			raw += ", " + column(entry.source_column) + " AS " + GQL_RAW_SOURCE_KEY + ", " +
+			       column(entry.target_column) + " AS " + GQL_RAW_TARGET_KEY;
+			existing = " WHERE " + column(entry.source_column) + " IN (SELECT gql_from." +
+			           GqlQuoteIdentifier(from.table.key_column) + " FROM " +
+			           PinnedReferencedTable(from.table, "gql_from", snapshot) + ") AND " +
+			           column(entry.target_column) + " IN (SELECT gql_to." + GqlQuoteIdentifier(to.table.key_column) +
+			           " FROM " + PinnedReferencedTable(to.table, "gql_to", snapshot) + ")";
+		}
+		for (const auto &property : properties) {
+			auto property_column = FindPropertyColumn(entry.table, property.first);
+			columns += ", " + (property_column ? column(*property_column) : "CAST(NULL AS " + property.second + ")") +
+			           " AS " + GqlQuoteIdentifier(property.first);
+		}
+		const auto from = " FROM " + PinnedReferencedTable(entry.table, alias, snapshot);
+		source.id_base = entry.id_base;
+		source.key_type = entry.key_type;
+		source.row_count = entry.row_count;
+		source.scan_sql = "SELECT " + columns + ", " + raw + from;
+		const string separator = index ? " UNION ALL " : "";
+		result.relation_sql += separator + "SELECT " + columns + from + existing;
+		result.referenced_fetch_sql += separator + "SELECT " + columns + from;
+	}
+}
+
 static void LoadLabel(Connection &connection, GqlElementTableBinding &table) {
 	auto result = GqlQuery(connection, "SELECT mapping_kind, column_name, label_name FROM "
 	                                   "gql_internal.graph_label_mappings WHERE "
@@ -1102,6 +1262,8 @@ struct GqlTableGraphCache : ObjectCacheEntry {
 	mutex lock;
 	uint64_t generation = 0;
 	unordered_map<string, Entry> entries;
+	//! DuckLake graphs read outside a transaction, valid while the source stays at one snapshot.
+	unordered_map<string, Entry> snapshot_entries;
 	unordered_map<string, EdgeTypesEntry> edge_types;
 };
 
@@ -1131,6 +1293,7 @@ void GqlInvalidateTableGraphCache(ClientContext &context) {
 	lock_guard<mutex> guard(cache->lock);
 	cache->generation++;
 	cache->entries.clear();
+	cache->snapshot_entries.clear();
 	cache->edge_types.clear();
 }
 
@@ -1180,6 +1343,32 @@ bool GqlTryGetCachedGraphVersion(ClientContext &context, const string &graph_nam
 
 static bool LoadTableGraph(ClientContext &context, const string &graph_name, GqlTableGraphBinding &result);
 
+// A DuckLake snapshot never changes, nor does the schema it was validated against, so a graph's
+// binding holds until its source has another snapshot or a write expires the graph metadata.
+static bool TryLoadSnapshotGraph(ClientContext &context, GqlTableGraphCache &cache, const string &graph_name,
+                                 const shared_ptr<AttachedDatabase> &database, GqlTableGraphBinding &result) {
+	GqlTableGraphBinding candidate;
+	{
+		lock_guard<mutex> guard(cache.lock);
+		auto entry = cache.snapshot_entries.find(graph_name);
+		if (entry == cache.snapshot_entries.end() || entry->second.generation != cache.generation || !database ||
+		    entry->second.database.lock() != database) {
+			return false;
+		}
+		candidate = entry->second.binding;
+	}
+	auto source = DatabaseManager::Get(context).GetDatabase(Identifier(candidate.source_catalog));
+	if (!source || source->oid != candidate.source_catalog_id) {
+		return false;
+	}
+	Connection connection(*context.db);
+	if (ReadReferencedDuckLakeSnapshot(connection, candidate.source_catalog) != candidate.source_snapshot_id) {
+		return false;
+	}
+	result = std::move(candidate);
+	return true;
+}
+
 bool GqlTryLoadTableGraph(ClientContext &context, const string &graph_name, GqlTableGraphBinding &result) {
 	auto cache = GetTableGraphCache(context);
 	auto database = MetadataDatabase(context);
@@ -1194,8 +1383,18 @@ bool GqlTryLoadTableGraph(ClientContext &context, const string &graph_name, GqlT
 		// Captured before reading: a commit racing the load then expires this entry.
 		generation = cache->generation;
 	}
+	const bool autocommit = context.transaction.IsAutoCommit();
+	if (autocommit && TryLoadSnapshotGraph(context, *cache, graph_name, database, result)) {
+		return true;
+	}
 	if (!LoadTableGraph(context, graph_name, result)) {
 		return false;
+	}
+	if (autocommit && result.cached_reference_ids) {
+		lock_guard<mutex> guard(cache->lock);
+		if (generation == cache->generation) {
+			cache->snapshot_entries[graph_name] = {generation, database, result};
+		}
 	}
 	if (result.source_kind.empty() && StringUtil::CIEquals(result.vertex.ownership, "MANAGED") &&
 	    StringUtil::CIEquals(result.edge.ownership, "MANAGED")) {
@@ -1640,7 +1839,16 @@ static bool LoadTableGraph(ClientContext &context, const string &graph_name, Gql
 		                                     graph_name, false, result.source_snapshot_id, result.cached_reference_ids);
 		result.edge = BuildReferencedUnion(connection, result.graph_id, "EDGE", edge_tables, vertex_tables, graph_name,
 		                                   false, result.source_snapshot_id, result.cached_reference_ids);
-		if (result.cached_reference_ids) {
+		result.keyed_ids =
+		    result.cached_reference_ids &&
+		    AssignKeyedIds(connection, vertex_tables, result.source_snapshot_id, result.vertex_key_limit) &&
+		    AssignKeyedIds(connection, edge_tables, result.source_snapshot_id, result.edge_key_limit);
+		if (result.keyed_ids) {
+			BuildKeyedRelation(connection, result.graph_id, "VERTEX", vertex_tables, vertex_tables,
+			                   result.source_snapshot_id, result.vertex);
+			BuildKeyedRelation(connection, result.graph_id, "EDGE", edge_tables, vertex_tables,
+			                   result.source_snapshot_id, result.edge);
+		} else if (result.cached_reference_ids) {
 			result.vertex.referenced_fetch_sql =
 			    BuildReferencedUnion(connection, result.graph_id, "VERTEX", vertex_tables, vertex_tables, graph_name,
 			                         true, result.source_snapshot_id)
@@ -1672,6 +1880,49 @@ bool GqlReferencedKeyIsUnique(const GqlElementTableBinding &table, const string 
 			return true;
 	}
 	return false;
+}
+
+vector<idx_t> GqlMatchingReferencedSources(const GqlElementTableBinding &table, const string &label_spec) {
+	vector<idx_t> result;
+	const auto required = StringUtil::Split(label_spec, ';');
+	for (idx_t index = 0; index < table.referenced_sources.size(); index++) {
+		const auto &labels = table.referenced_sources[index].labels;
+		const bool matches = std::all_of(required.begin(), required.end(), [&](const string &label) {
+			return label.empty() || std::any_of(labels.begin(), labels.end(), [&](const string &candidate) {
+				       return StringUtil::CIEquals(candidate, label);
+			       });
+		});
+		if (matches) {
+			result.push_back(index);
+		}
+	}
+	return result;
+}
+
+idx_t GqlEstimateReferencedRows(const GqlElementTableBinding &table, const string &label_spec,
+                                const string &equal_property) {
+	//! The share of a table that one value of an ordinary property is taken to select.
+	static constexpr idx_t VALUES_PER_PROPERTY = 100;
+	idx_t result = 0;
+	for (const auto index : GqlMatchingReferencedSources(table, label_spec)) {
+		const auto &source = table.referenced_sources[index];
+		if (!source.row_count.IsValid()) {
+			return DConstants::INVALID_INDEX;
+		}
+		auto rows = source.row_count.GetIndex();
+		if (!equal_property.empty()) {
+			bool mapped = false, is_key = false;
+			for (const auto &entry : source.property_columns) {
+				if (StringUtil::CIEquals(entry.first, equal_property)) {
+					mapped = true;
+					is_key = StringUtil::CIEquals(entry.second, source.key_column);
+				}
+			}
+			rows = !mapped ? 0 : is_key ? MinValue<idx_t>(rows, 1) : MinValue(rows, rows / VALUES_PER_PROPERTY + 1);
+		}
+		result += rows;
+	}
+	return result;
 }
 
 } // namespace duckdb

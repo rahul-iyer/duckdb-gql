@@ -718,6 +718,8 @@ struct GqlCsrSnapshot {
 	shared_ptr<const GqlCsrDelta> delta;
 	//! Read from the database file rather than built in this process.
 	bool loaded_from_disk = false;
+	//! Holds one edge type in one direction, loaded for a path search rather than prepared.
+	bool on_demand = false;
 	bool has_source_snapshot = false;
 	uint64_t source_snapshot_id = 0;
 	string source_catalog;

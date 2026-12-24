@@ -34,7 +34,19 @@ struct GqlReferencedSource {
 	uint64_t target_table_id = 0;
 	//! Each row's ID as MATCH assigns it within a transaction, with its row ID and key.
 	string identity_sql;
+	//! Keyed IDs only: what this table adds to a key to make a graph-wide ID, and the key's type.
+	uint64_t id_base = 0;
+	LogicalType key_type;
+	//! Keyed IDs only: the table's size, when its catalog knows it.
+	optional_idx row_count;
+	//! Keyed IDs only: this table in the shape of the graph's relation, plus the unconverted key
+	//! columns below. DuckDB passes join filters to a DuckLake scan only through bare columns.
+	string scan_sql;
 };
+
+static constexpr const char *GQL_RAW_KEY = "__gql_raw_id";
+static constexpr const char *GQL_RAW_SOURCE_KEY = "__gql_raw_source_id";
+static constexpr const char *GQL_RAW_TARGET_KEY = "__gql_raw_target_id";
 
 struct GqlManagedPartition {
 	uint64_t element_table_id = 0;
@@ -80,7 +92,8 @@ struct GqlElementTableBinding {
 	//! Non-empty for a referenced graph or partitioned managed graph. This SELECT
 	//! is a canonical, zero-copy union over the physical element tables.
 	string relation_sql;
-	//! Cached ordinal join for selective fetch and CSR preparation only.
+	//! Cached ordinal join for selective fetch and CSR preparation only. With keyed IDs, the
+	//! edge relation as stored, including edges whose endpoints do not exist.
 	string referenced_fetch_sql;
 	vector<GqlSourceTable> source_tables;
 	vector<GqlReferencedSource> referenced_sources;
@@ -123,6 +136,11 @@ struct GqlTableGraphBinding {
 	uint64_t pinned_snapshot_id = 0;
 	string access_mode;
 	bool cached_reference_ids = false;
+	//! IDs derive from source keys, so neither a scan nor a join has to number the rows of a table.
+	bool keyed_ids = false;
+	//! Keyed IDs only: the largest key a vertex or edge table may hold.
+	uint64_t vertex_key_limit = 0;
+	uint64_t edge_key_limit = 0;
 	uint64_t source_snapshot_id = 0;
 };
 
@@ -171,6 +189,13 @@ uint64_t GqlDatabaseWriteGeneration(ClientContext &context);
 // A one-table referenced key is unique in its snapshot, unlike an arbitrary
 // property. This proves selectivity only; it does not impose a result limit.
 bool GqlReferencedKeyIsUnique(const GqlElementTableBinding &table, const string &property);
+
+//! The referenced tables whose elements have every label of a semicolon-separated list.
+vector<idx_t> GqlMatchingReferencedSources(const GqlElementTableBinding &table, const string &label_spec);
+//! Keyed IDs only: how many elements have these labels and, with a property, one value of it. Unknown
+//! sizes give INVALID_INDEX.
+idx_t GqlEstimateReferencedRows(const GqlElementTableBinding &table, const string &label_spec,
+                                const string &equal_property = string());
 
 //! Attach graph-owned wide tables to an existing empty graph. The caller owns
 //! the transaction and must create the tables before calling this function.

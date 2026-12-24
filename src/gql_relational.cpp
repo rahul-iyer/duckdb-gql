@@ -8,6 +8,7 @@
 #include "gql_optimizer.hpp"
 #include "gql_plan_reuse.hpp"
 #include "gql_storage.hpp"
+#include "gql_topology.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -320,6 +321,9 @@ struct RelationalIdentityAccess {
 	string values_column = string();
 	//! True when introduced by a LEFT_APPLY (OPTIONAL MATCH) and thus possibly NULL.
 	bool nullable = false;
+	//! Keyed IDs only: the one referenced table this alias scans, whose raw key columns are visible beside
+	//! its IDs. Any other source of the identity leaves it unset.
+	optional_idx keyed_source = optional_idx();
 };
 
 using RelationalPropertyMap = unordered_map<string, RelationalPropertyAccess>;
@@ -1012,6 +1016,77 @@ static unique_ptr<TableRef> ElementTable(const GqlElementTableBinding &table, co
 	                         Identifier(table.table_name));
 	result->alias = Identifier(alias);
 	return std::move(result);
+}
+
+// The given tables of a graph with keyed IDs, each with its raw key columns.
+static unique_ptr<TableRef> KeyedElementTable(const GqlElementTableBinding &table, const vector<idx_t> &sources,
+                                              const string &alias) {
+	if (sources.empty()) {
+		return SqlSubqueryTable("SELECT * FROM (" + table.referenced_sources[0].scan_sql + ") WHERE false", alias);
+	}
+	string sql;
+	for (const auto source : sources) {
+		sql += (sql.empty() ? "" : " UNION ALL ") + table.referenced_sources[source].scan_sql;
+	}
+	return SqlSubqueryTable(sql, alias);
+}
+
+// The source key behind an ID, in the key's own type, or NULL for an ID of another table. Comparing it
+// with a raw key column finds the same rows as comparing IDs, and lets DuckDB skip the rest of the scan.
+static unique_ptr<ParsedExpression> KeyedSourceKey(unique_ptr<ParsedExpression> id, const GqlReferencedSource &source,
+                                                   uint64_t key_limit) {
+	auto key = id->Copy();
+	if (source.id_base) {
+		vector<unique_ptr<ParsedExpression>> arguments;
+		arguments.push_back(std::move(key));
+		arguments.push_back(Constant(Value::UBIGINT(source.id_base)));
+		auto subtract = make_uniq<FunctionExpression>("-", std::move(arguments));
+		subtract->IsOperatorMutable() = true;
+		key = std::move(subtract);
+	}
+	auto result = make_uniq<CaseExpression>();
+	CaseCheck own;
+	own.when_expr = make_uniq<BetweenExpression>(std::move(id), Constant(Value::UBIGINT(source.id_base)),
+	                                             Constant(Value::UBIGINT(source.id_base + key_limit)));
+	own.then_expr = make_uniq<CastExpression>(source.key_type, std::move(key));
+	result->CaseChecksMutable().push_back(std::move(own));
+	result->ElseMutable() = Constant(Value());
+	return std::move(result);
+}
+
+static idx_t KeyedVertexSource(const GqlTableGraphBinding &graph, uint64_t table_id) {
+	for (idx_t index = 0; index < graph.vertex.referenced_sources.size(); index++) {
+		if (graph.vertex.referenced_sources[index].element_table_id == table_id) {
+			return index;
+		}
+	}
+	throw InternalException("Referenced edge endpoint names an unknown vertex mapping");
+}
+
+// Whether an edge ends in a vertex, with edge_column naming which end. Compares the source tables' own
+// key columns where one side scans a known table, and IDs otherwise.
+static unique_ptr<ParsedExpression> EdgeEndsIn(const GqlTableGraphBinding &graph, const RelationalIdentityAccess &edge,
+                                               const string &edge_column, const RelationalIdentityAccess &vertex) {
+	auto edge_id = Column(edge.table_alias, edge_column);
+	auto vertex_id = Column(vertex.table_alias, vertex.column_name);
+	const auto &vertices = graph.vertex.referenced_sources;
+	if (edge.keyed_source.IsValid()) {
+		const auto &source = graph.edge.referenced_sources[edge.keyed_source.GetIndex()];
+		const bool is_source = edge_column == graph.edge_source_column;
+		const auto end = KeyedVertexSource(graph, is_source ? source.source_table_id : source.target_table_id);
+		auto raw = Column(edge.table_alias, is_source ? GQL_RAW_SOURCE_KEY : GQL_RAW_TARGET_KEY);
+		if (!vertex.keyed_source.IsValid()) {
+			return Equal(std::move(raw), KeyedSourceKey(std::move(vertex_id), vertices[end], graph.vertex_key_limit));
+		}
+		if (vertex.keyed_source.GetIndex() == end) {
+			return Equal(std::move(raw), Column(vertex.table_alias, GQL_RAW_KEY));
+		}
+	} else if (vertex.keyed_source.IsValid()) {
+		return Equal(
+		    KeyedSourceKey(std::move(edge_id), vertices[vertex.keyed_source.GetIndex()], graph.vertex_key_limit),
+		    Column(vertex.table_alias, GQL_RAW_KEY));
+	}
+	return Equal(std::move(edge_id), std::move(vertex_id));
 }
 
 static bool PartitionHasColumn(const GqlManagedPartition &partition, const string &column, bool is_vertex) {
@@ -2017,7 +2092,8 @@ static unique_ptr<TableRef> ReferencedFetchTable(const GqlElementTableBinding &t
 static unique_ptr<TableRef> CsrEdgePropertyExpansionTable(const GqlTableGraphBinding &graph, const string &graph_name,
                                                           const string &vertex_alias, const string &vertex_key,
                                                           const GqlBindingAccessPath &path, const string &edge_alias,
-                                                          const string &neighbor_label) {
+                                                          const string &neighbor_label,
+                                                          const vector<idx_t> &keyed_sources) {
 	auto csr_alias = edge_alias + "_csr";
 	auto result = CsrExpansionTable(graph_name, vertex_alias, vertex_key, path.expansion_direction, path.edge_label,
 	                                csr_alias, neighbor_label);
@@ -2029,6 +2105,15 @@ static unique_ptr<TableRef> CsrEdgePropertyExpansionTable(const GqlTableGraphBin
 		return result;
 	}
 	vector<unique_ptr<ParsedExpression>> conditions;
+	if (graph.keyed_ids && keyed_sources.size() == 1) {
+		conditions.push_back(
+		    Equal(KeyedSourceKey(Column(csr_alias, "__gql_edge_id"), graph.edge.referenced_sources[keyed_sources[0]],
+		                         graph.edge_key_limit),
+		          Column(edge_alias, GQL_RAW_KEY)));
+		AppendJoin(result, KeyedElementTable(graph.edge, keyed_sources, edge_alias), JoinType::INNER,
+		           std::move(conditions));
+		return result;
+	}
 	conditions.push_back(Equal(Column(csr_alias, "__gql_edge_id"), Column(edge_alias, graph.edge.key_column)));
 	AppendJoin(result,
 	           graph.edge.IsPartitionedManaged()
@@ -2963,6 +3048,61 @@ static unique_ptr<TableRef> TableBackedNativeRecursiveMatch(const GqlTableGraphB
 	return FinalizeMatchSelect(std::move(select), match.projections, match.projection_names, match.modifiers, false);
 }
 
+//! A relation of vertex IDs, in its column "id", that a MATCH's vertex must be among.
+struct RelationalVertexSet {
+	idx_t binding;
+	unique_ptr<TableRef> ids;
+};
+
+static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const string &graph_name,
+                                             const GqlTableGraphBinding &graph, const RelationalMatchInput &match,
+                                             vector<RelationalVertexSet> vertex_sets = {});
+
+// An unbounded path as the one-pattern MATCH it is.
+static RelationalMatchInput ComposedRecursiveMatch(const RecursiveMatchInput &match) {
+	RelationalMatchInput result;
+	auto vertex = [](idx_t binding, const vector<string> &labels) {
+		RelationalPatternElement element;
+		element.type = GqlPatternElementType::VERTEX;
+		element.binding_index = binding;
+		element.label = StringUtil::Join(labels, ";");
+		return element;
+	};
+	RelationalPatternElement edge;
+	edge.type = GqlPatternElementType::EDGE;
+	edge.binding_index = match.edge_binding;
+	edge.label = match.edge_labels[0];
+	edge.reverse = match.reverse;
+	edge.quantified = true;
+	edge.unbounded = true;
+	edge.minimum_repetitions = match.minimum_repetitions;
+	edge.maximum_repetitions = MaxValue<idx_t>(match.minimum_repetitions, 1);
+	RelationalPattern pattern;
+	pattern.elements = {vertex(match.source_binding, match.source_labels), std::move(edge),
+	                    vertex(match.target_binding, match.target_labels)};
+	RelationalMatchStage stage;
+	stage.patterns.push_back(std::move(pattern));
+	result.match_stages.push_back(std::move(stage));
+	RelationalLogicalNode node;
+	node.type = GqlLogicalOperatorType::MATCH;
+	node.payload = 0;
+	result.nodes.push_back(node);
+	for (idx_t predicate = 0; predicate < match.predicates.size(); predicate++) {
+		node.type = GqlLogicalOperatorType::FILTER;
+		node.child = result.nodes.size() - 1;
+		node.payload = predicate;
+		result.nodes.push_back(node);
+	}
+	result.root = result.nodes.size() - 1;
+	result.binding_types.assign(match.binding_count, GqlPatternElementType::VERTEX);
+	result.binding_types[match.edge_binding] = GqlPatternElementType::EDGE;
+	result.projections = match.projections;
+	result.projection_names = match.projection_names;
+	result.predicates = match.predicates;
+	result.modifiers = match.modifiers;
+	return result;
+}
+
 static unique_ptr<TableRef> RecursiveMatchBindReplace(ClientContext &context, TableFunctionBindInput &input) {
 	auto graph_name = GqlGetSelectedGraph(context);
 	if (graph_name.empty()) {
@@ -2977,6 +3117,11 @@ static unique_ptr<TableRef> RecursiveMatchBindReplace(ClientContext &context, Ta
 	// A prepared LIVE query must capture a fresh source version on execution.
 	if (table_graph.cached_reference_ids && input.binder) {
 		input.binder->SetAlwaysRequireRebind();
+	}
+	if (table_graph.keyed_ids && match.edge_labels.size() == 1) {
+		// A search walks only the topology near its start, where recursion joins the edge table every step.
+		GqlSetTopologySource(context, graph_name, table_graph);
+		return TableBackedMatch(context, graph_name, table_graph, ComposedRecursiveMatch(match));
 	}
 	return TableBackedNativeRecursiveMatch(table_graph, match);
 }
@@ -3029,15 +3174,87 @@ static bool TryGetManagedColumnType(ClientContext &context, const GqlElementTabl
 	return true;
 }
 
-//! A relation of vertex IDs, in its column "id", that a MATCH's vertex must be among.
-struct RelationalVertexSet {
-	idx_t binding;
-	unique_ptr<TableRef> ids;
-};
-
-static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const string &graph_name,
-                                             const GqlTableGraphBinding &graph, const RelationalMatchInput &match,
-                                             vector<RelationalVertexSet> vertex_sets = {});
+// Keyed IDs only: the referenced tables each binding can come from, given its labels and what its edges
+// connect where it is introduced. Usually that is one table, which a query can then read by its keys.
+static vector<vector<idx_t>> ResolveKeyedSources(const GqlTableGraphBinding &graph, const RelationalMatchInput &match,
+                                                 const GqlAccessPathPlan &plan) {
+	vector<vector<idx_t>> result(match.binding_types.size());
+	if (!graph.keyed_ids) {
+		return result;
+	}
+	for (idx_t stage_index = 0; stage_index < match.match_stages.size(); stage_index++) {
+		const auto &stage = match.match_stages[stage_index];
+		const auto &introduced = plan.stages[stage_index].introduced;
+		vector<string> labels(match.binding_types.size());
+		for (const auto &pattern : stage.patterns) {
+			for (const auto &element : pattern.elements) {
+				labels[element.binding_index] += ";" + element.label;
+			}
+		}
+		for (idx_t binding = 0; binding < introduced.size(); binding++) {
+			if (introduced[binding]) {
+				const bool is_edge = match.binding_types[binding] == GqlPatternElementType::EDGE;
+				result[binding] = GqlMatchingReferencedSources(is_edge ? graph.edge : graph.vertex, labels[binding]);
+			}
+		}
+		auto contains = [](const vector<idx_t> &sources, idx_t source) {
+			return std::find(sources.begin(), sources.end(), source) != sources.end();
+		};
+		bool changed = true;
+		while (changed) {
+			changed = false;
+			for (const auto &pattern : stage.patterns) {
+				for (idx_t index = 1; index + 1 < pattern.elements.size(); index += 2) {
+					const auto &edge = pattern.elements[index];
+					const auto left = pattern.elements[index - 1].binding_index;
+					const auto right = pattern.elements[index + 1].binding_index;
+					const bool one_hop = !edge.quantified && !edge.shortest;
+					// An empty path says nothing of the vertex at both its ends.
+					if (!one_hop && edge.minimum_repetitions == 0) {
+						continue;
+					}
+					auto end_source = [&](idx_t source, bool is_left) {
+						const auto &table = graph.edge.referenced_sources[source];
+						return KeyedVertexSource(graph, is_left != edge.reverse ? table.source_table_id
+						                                                        : table.target_table_id);
+					};
+					// The edges of a longer path may come from several tables, each fitting one end.
+					if (one_hop && introduced[edge.binding_index]) {
+						auto &sources = result[edge.binding_index];
+						const auto before = sources.size();
+						sources.erase(std::remove_if(sources.begin(), sources.end(),
+						                             [&](idx_t source) {
+							                             return !contains(result[left], end_source(source, true)) ||
+							                                    !contains(result[right], end_source(source, false));
+						                             }),
+						              sources.end());
+						changed |= sources.size() != before;
+					}
+					for (const bool is_left : {true, false}) {
+						const auto vertex = is_left ? left : right;
+						if (!introduced[vertex]) {
+							continue;
+						}
+						auto &sources = result[vertex];
+						const auto before = sources.size();
+						sources.erase(std::remove_if(sources.begin(), sources.end(),
+						                             [&](idx_t source) {
+							                             for (const auto candidate : result[edge.binding_index]) {
+								                             if (end_source(candidate, is_left) == source) {
+									                             return false;
+								                             }
+							                             }
+							                             return true;
+						                             }),
+						              sources.end());
+						changed |= sources.size() != before;
+					}
+				}
+			}
+		}
+	}
+	return result;
+}
 
 // Answers a scanned pattern without listing the matches that differ only in a leaf.
 //
@@ -3591,6 +3808,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 			return reduced;
 		}
 	}
+	const auto keyed_sources = ResolveKeyedSources(graph, match, access_plan);
 	const bool cycle_pipeline = access_plan.cycle_pipeline;
 	// Where each label's vertices are, when their IDs tell: an edge endpoint in those ranges is
 	// an existing vertex with those labels, which a join with the vertex table would only repeat.
@@ -4184,9 +4402,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 			for (const auto &endpoint : endpoint_joins) {
 				if ((component_ids[endpoint.edge] == left && component_ids[endpoint.vertex] == right) ||
 				    (component_ids[endpoint.edge] == right && component_ids[endpoint.vertex] == left)) {
-					conditions.push_back(Equal(
-					    Column(identities[endpoint.edge].table_alias, endpoint.column),
-					    Column(identities[endpoint.vertex].table_alias, identities[endpoint.vertex].column_name)));
+					conditions.push_back(
+					    EdgeEndsIn(graph, identities[endpoint.edge], endpoint.column, identities[endpoint.vertex]));
 				}
 			}
 			if (conditions.empty()) {
@@ -4248,6 +4465,15 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				                       (other.type == GqlBindingAccessPathType::CSR_EXPANSION ||
 				                        other.type == GqlBindingAccessPathType::CSR_EDGE_PROPERTY_EXPANSION);
 			                });
+			auto feeds_expansion = [&](idx_t binding) {
+				return std::any_of(access_plan.stages.begin(), access_plan.stages.end(),
+				                   [&](const GqlStageAccessPlan &other) {
+					                   return std::any_of(other.bindings.begin(), other.bindings.end(),
+					                                      [&](const GqlBindingAccessPath &user) {
+						                                      return user.expansion_vertex_binding == binding;
+					                                      });
+				                   });
+			};
 			auto lower_checks = [&](const vector<pair<idx_t, idx_t>> &checks) {
 				vector<unique_ptr<ParsedExpression>> filters;
 				for (const auto &entry : checks) {
@@ -4408,7 +4634,10 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				source = CsrEdgePropertyExpansionTable(
 				    graph, graph_name, identities[path.expansion_vertex_binding].table_alias,
 				    identities[path.expansion_vertex_binding].column_name, path, identities[binding_index].table_alias,
-				    required_neighbor_label(binding_index, path));
+				    required_neighbor_label(binding_index, path), keyed_sources[binding_index]);
+				if (keyed_sources[binding_index].size() == 1) {
+					identities[binding_index].keyed_source = keyed_sources[binding_index][0];
+				}
 			} else if ((path.type == GqlBindingAccessPathType::CSR_PATH_EXPANSION ||
 			            path.type == GqlBindingAccessPathType::RELATIONAL_PATH_EXPANSION) &&
 			           path_search(binding_index) >= GQL_PATH_SEARCH_ALL) {
@@ -4577,6 +4806,14 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						partition_scanned_labels[binding_index] = stage_labels[binding_index];
 					}
 				}
+				if (!source && graph.keyed_ids && stage_plan.introduced[binding_index]) {
+					const auto &sources = keyed_sources[binding_index];
+					source = KeyedElementTable(table, sources, identities[binding_index].table_alias);
+					typed_scan[binding_index] = true;
+					if (sources.size() == 1) {
+						identities[binding_index].keyed_source = sources[0];
+					}
+				}
 				if (!source) {
 					if (table.IsPartitionedManaged() && (!had_typed_scan || needs_full_partition_schema)) {
 						source = PartitionedElementTable(table, partition_labels[binding_index], !is_edge,
@@ -4596,8 +4833,17 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					auto seed_alias = "__gql_ext_seed_" + to_string(binding_index);
 					auto seed_ref = make_ext_seed_table(seed_alias, "__gql_seed_val");
 					vector<unique_ptr<ParsedExpression>> seed_conds;
-					seed_conds.push_back(Equal(Column(identities[binding_index].table_alias, ext_seed_join_col),
-					                           Column(seed_alias, "__gql_seed_val")));
+					const auto &identity = identities[binding_index];
+					if (identity.keyed_source.IsValid() && ext_seed_it->second.property_name.empty()) {
+						seed_conds.push_back(
+						    Equal(Column(identity.table_alias, GQL_RAW_KEY),
+						          KeyedSourceKey(Column(seed_alias, "__gql_seed_val"),
+						                         table.referenced_sources[identity.keyed_source.GetIndex()],
+						                         graph.vertex_key_limit)));
+					} else {
+						seed_conds.push_back(Equal(Column(identity.table_alias, ext_seed_join_col),
+						                           Column(seed_alias, "__gql_seed_val")));
+					}
 					AppendJoin(source, std::move(seed_ref), JoinType::INNER, std::move(seed_conds));
 					auto sel = make_uniq<SelectNode>();
 					sel->from_table = std::move(source);
@@ -4617,6 +4863,11 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					id_range = make_uniq<BetweenExpression>(
 					    Column(identities[binding_index].table_alias, table.key_column),
 					    Constant(Value::UBIGINT(path.id_low)), Constant(Value::UBIGINT(path.id_high)));
+				}
+				// A fence hides the scan from filters that joins find while running. The filters are applied
+				// above as well, so only the seed of an expansion, which runs first anyway, needs one.
+				if (graph.keyed_ids && !feeds_expansion(binding_index)) {
+					filters.clear();
 				}
 				if (!filters.empty() || expansion_seed) {
 					if (id_range)
@@ -4756,21 +5007,20 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				const auto &left = pattern.elements[element_index - 1];
 				const auto &edge = pattern.elements[element_index];
 				const auto &right = pattern.elements[element_index + 1];
-				auto edge_alias = identities[edge.binding_index].table_alias;
 				if (edge.shortest >= GQL_PATH_SEARCH_ALL) {
 					continue;
 				}
 				if (!joined[edge.binding_index] || !joined[left.binding_index]) {
 					result.conditions.push_back(
-					    Equal(Column(edge_alias, edge.reverse ? graph.edge_target_column : graph.edge_source_column),
-					          Column(identities[left.binding_index].table_alias,
-					                 identities[left.binding_index].column_name)));
+					    EdgeEndsIn(graph, identities[edge.binding_index],
+					               edge.reverse ? graph.edge_target_column : graph.edge_source_column,
+					               identities[left.binding_index]));
 				}
 				if (!joined[edge.binding_index] || !joined[right.binding_index]) {
 					result.conditions.push_back(
-					    Equal(Column(edge_alias, edge.reverse ? graph.edge_source_column : graph.edge_target_column),
-					          Column(identities[right.binding_index].table_alias,
-					                 identities[right.binding_index].column_name)));
+					    EdgeEndsIn(graph, identities[edge.binding_index],
+					               edge.reverse ? graph.edge_source_column : graph.edge_target_column,
+					               identities[right.binding_index]));
 				}
 			}
 			// TRAIL uniqueness belongs to one path pattern. Independent
@@ -5311,6 +5561,9 @@ static unique_ptr<TableRef> RelationalMatchBindReplace(ClientContext &context, T
 	// A prepared LIVE query must capture a fresh source version on execution.
 	if (table_graph.cached_reference_ids && input.binder) {
 		input.binder->SetAlwaysRequireRebind();
+	}
+	if (table_graph.keyed_ids) {
+		GqlSetTopologySource(context, graph_name, table_graph);
 	}
 	return TableBackedMatch(context, graph_name, table_graph, match);
 }

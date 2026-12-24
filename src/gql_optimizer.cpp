@@ -827,7 +827,8 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 	auto snapshot = GqlTryGetCsrSnapshot(context, graph_name);
 	if (snapshot && graph.cached_reference_ids && snapshot->source_snapshot_id != graph.source_snapshot_id)
 		snapshot.reset();
-	const bool can_fetch_referenced = snapshot && graph.cached_reference_ids;
+	// Keyed IDs need no lookup: a join with the source table finds them.
+	const bool can_fetch_referenced = snapshot && graph.cached_reference_ids && !graph.keyed_ids;
 
 	GqlFanoutStatistics statistics;
 	// A valid CSR reflects table-write invalidation too, so prefer its fresh
@@ -1117,6 +1118,10 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 			} else {
 				path.cardinality.rows = is_vertex ? vertex_count : edge_count;
 			}
+			if (graph.keyed_ids && !snapshot) {
+				path.cardinality.rows =
+				    GqlEstimateReferencedRows(is_vertex ? graph.vertex : graph.edge, binding_label_specs[binding]);
+			}
 			path.cardinality.from_statistics = path.cardinality.rows != DConstants::INVALID_INDEX;
 			if (is_vertex && binding < input.external_seed_bindings.size() && input.external_seed_bindings[binding]) {
 				path.cardinality.rows = MinValue<idx_t>(
@@ -1129,6 +1134,11 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 					if (!TryFindCaseInsensitive(graph.vertex.property_columns, equality.property_name, column))
 						continue;
 					path.native_index_filter |= native.HasIndex(column);
+					if (graph.keyed_ids) {
+						path.cardinality.rows = MinValue<idx_t>(
+						    path.cardinality.rows, GqlEstimateReferencedRows(graph.vertex, binding_label_specs[binding],
+						                                                     equality.property_name));
+					}
 					if (can_fetch_referenced && GqlReferencedKeyIsUnique(graph.vertex, equality.property_name))
 						path.cardinality.rows = 1;
 					if (native.HasIndex(column, true))
@@ -1925,7 +1935,9 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 						schedule(candidate, edge_binding);
 						emit(std::move(candidate));
 					}
-					bool csr = can_use_edge_expansion && (edge.quantified || edge_expandable[edge_binding]);
+					// Without a prepared CSR, a path search over keyed IDs loads the edges it walks.
+					bool csr = (can_use_edge_expansion && (edge.quantified || edge_expandable[edge_binding])) ||
+					           (edge.quantified && graph.keyed_ids);
 					if (entry.expand_allowed && (csr || (edge.quantified && !edge.unbounded))) {
 						for (const bool from_left : {true, false}) {
 							auto candidate = state;
@@ -2453,6 +2465,10 @@ static void ReadIdOnlyVerticesFromPostings(ClientContext &context, const string 
 static void BuildCsrForPathSearches(ClientContext &context, const string &graph_name, const GqlTableGraphBinding &graph,
                                     const GqlAccessPathInput &input) {
 	static constexpr idx_t MAX_RELATIONAL_PATH_HOPS = 4;
+	// These path searches load the edges they walk.
+	if (graph.keyed_ids) {
+		return;
+	}
 	const bool can_build_for_paths = context.transaction.IsAutoCommit() &&
 	                                 StringUtil::CIEquals(graph.vertex.ownership, "MANAGED") &&
 	                                 StringUtil::CIEquals(graph.edge.ownership, "MANAGED");
