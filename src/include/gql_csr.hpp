@@ -31,10 +31,9 @@ enum GqlCsrCapability : GqlCsrCapabilities {
 	GQL_CSR_VERTEX_ROW_IDS = 1U << 9U,
 };
 
-static constexpr GqlCsrCapabilities GQL_CSR_FULL = GQL_CSR_OUTGOING | GQL_CSR_INCOMING | GQL_CSR_EDGE_IDS |
-                                                   GQL_CSR_EDGE_LABELS | GQL_CSR_VERTEX_LABELS |
-                                                   GQL_CSR_VERTEX_LABEL_POSTINGS | GQL_CSR_EDGE_STATS |
-                                                   GQL_CSR_VERTEX_ROW_IDS;
+static constexpr GqlCsrCapabilities GQL_CSR_FULL =
+    GQL_CSR_OUTGOING | GQL_CSR_INCOMING | GQL_CSR_EDGE_IDS | GQL_CSR_EDGE_LABELS | GQL_CSR_VERTEX_LABELS |
+    GQL_CSR_VERTEX_LABEL_POSTINGS | GQL_CSR_EDGE_STATS | GQL_CSR_VERTEX_ROW_IDS;
 
 //! Reads a saved page back. A page with a source can be dropped under memory pressure, not spilled.
 class GqlCsrPageSource {
@@ -196,7 +195,8 @@ public:
 		const auto paged = reader.Read<bool>();
 		logical_size = reader.Read<idx_t>();
 		if (paged) {
-			pages = make_uniq<GqlCsrPages>(reader.manager, logical_size * sizeof(T), reader.source, reader.next_array++);
+			pages =
+			    make_uniq<GqlCsrPages>(reader.manager, logical_size * sizeof(T), reader.source, reader.next_array++);
 			return;
 		}
 		values.resize(reader.ReadSize() / sizeof(T));
@@ -227,7 +227,8 @@ public:
 	}
 
 private:
-	static constexpr idx_t PAGE_VALUE_SHIFT = sizeof(T) == 4 ? GqlCsrPages::PAGE_SHIFT - 2 : GqlCsrPages::PAGE_SHIFT - 3;
+	static constexpr idx_t PAGE_VALUE_SHIFT =
+	    sizeof(T) == 4 ? GqlCsrPages::PAGE_SHIFT - 2 : GqlCsrPages::PAGE_SHIFT - 3;
 	static constexpr idx_t PAGE_VALUE_MASK = (idx_t(1) << PAGE_VALUE_SHIFT) - 1;
 
 	vector<T> values;
@@ -329,8 +330,8 @@ public:
 				                        static_cast<unsigned long long>(ordinal));
 			}
 			if (pages) {
-				reinterpret_cast<uint32_t *>(pages->Page(index >> (GqlCsrPages::PAGE_SHIFT - 2)))[index & COMPACT_MASK] =
-				    static_cast<uint32_t>(ordinal);
+				reinterpret_cast<uint32_t *>(pages->Page(
+				    index >> (GqlCsrPages::PAGE_SHIFT - 2)))[index & COMPACT_MASK] = static_cast<uint32_t>(ordinal);
 			} else {
 				compact_values[index] = static_cast<uint32_t>(ordinal);
 			}
@@ -344,9 +345,11 @@ public:
 	idx_t operator[](idx_t index) const {
 		if (pages) {
 			if (compact) {
-				return reinterpret_cast<const uint32_t *>(pages->Page(index >> (GqlCsrPages::PAGE_SHIFT - 2)))[index & COMPACT_MASK];
+				return reinterpret_cast<const uint32_t *>(
+				    pages->Page(index >> (GqlCsrPages::PAGE_SHIFT - 2)))[index & COMPACT_MASK];
 			}
-			return reinterpret_cast<const idx_t *>(pages->Page(index >> (GqlCsrPages::PAGE_SHIFT - 3)))[index & WIDE_MASK];
+			return reinterpret_cast<const idx_t *>(
+			    pages->Page(index >> (GqlCsrPages::PAGE_SHIFT - 3)))[index & WIDE_MASK];
 		}
 		return compact ? static_cast<idx_t>(compact_values[index]) : wide_values[index];
 	}
@@ -410,7 +413,8 @@ public:
 		compact = reader.Read<bool>();
 		logical_size = reader.Read<idx_t>();
 		if (reader.Read<bool>()) {
-			pages = make_uniq<GqlCsrPages>(reader.manager, logical_size * WidthBytes(), reader.source, reader.next_array++);
+			pages =
+			    make_uniq<GqlCsrPages>(reader.manager, logical_size * WidthBytes(), reader.source, reader.next_array++);
 		} else if (compact) {
 			compact_values.resize(reader.ReadSize() / sizeof(uint32_t));
 			reader.ReadInto(compact_values.data(), compact_values.size() * sizeof(uint32_t));
@@ -823,8 +827,9 @@ struct GqlCsrSnapshot {
 
 	//! Unpins what no query is reading, so the buffer manager can evict it.
 	void ReleasePages() const {
-		for (const auto *values : {&vertex_row_ids, &vertex_ordinal_by_row_id, &vertex_label_postings, &outgoing_degrees,
-		                           &outgoing_neighbors, &outgoing_edge_ids, &incoming_neighbors, &incoming_edge_ids}) {
+		for (const auto *values :
+		     {&vertex_row_ids, &vertex_ordinal_by_row_id, &vertex_label_postings, &outgoing_degrees,
+		      &outgoing_neighbors, &outgoing_edge_ids, &incoming_neighbors, &incoming_edge_ids}) {
 			values->ReleasePages();
 		}
 		vertex_ids.ReleasePages();

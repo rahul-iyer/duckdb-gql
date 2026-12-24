@@ -226,7 +226,8 @@ static void DropSavedCsrs(ClientContext &context, const string &table_key = stri
 	}
 	string graphs;
 	if (!table_key.empty()) {
-		graphs = " WHERE graph_id IN (SELECT graph_id FROM gql_internal.graph_element_tables WHERE lower(catalog_name || '.' "
+		graphs = " WHERE graph_id IN (SELECT graph_id FROM gql_internal.graph_element_tables WHERE lower(catalog_name "
+		         "|| '.' "
 		         "|| schema_name || '.' || table_name) = " +
 		         GqlQuoteLiteral(table_key) + ")";
 	}
@@ -339,9 +340,8 @@ void GqlNotifyCsrTableWritePlanned(ClientContext &context, const string &catalog
 	const bool is_gql_data = StringUtil::CIEquals(schema_name, "gql_data");
 	observer->NoteWriteInFlight(context);
 	AdvanceCsrTableWriteGeneration(context, key, inserts_only, topology_update);
-	auto planned =
-	    observer->planned_table_writes.emplace(key, GqlCsrWriteObserverState::PlannedTableWrite {
-	                                                    inserts_only, topology_update, is_gql_data});
+	auto planned = observer->planned_table_writes.emplace(
+	    key, GqlCsrWriteObserverState::PlannedTableWrite {inserts_only, topology_update, is_gql_data});
 	planned.first->second.inserts_only = planned.first->second.inserts_only && inserts_only;
 	planned.first->second.topology_update = planned.first->second.topology_update || topology_update;
 	planned.first->second.is_gql_data = planned.first->second.is_gql_data || is_gql_data;
@@ -381,8 +381,8 @@ GqlGraphWriteToken GqlReadGraphWriteToken(ClientContext &context, const GqlTable
 			    state->table_write_generations[CsrTableKey(ep.catalog_name, ep.schema_name, ep.table_name)];
 		}
 	} else {
-		token.edge_writes =
-		    state->table_write_generations[CsrTableKey(graph.edge.catalog_name, graph.edge.schema_name, graph.edge.table_name)];
+		token.edge_writes = state->table_write_generations[CsrTableKey(graph.edge.catalog_name, graph.edge.schema_name,
+		                                                               graph.edge.table_name)];
 	}
 	token.writes_in_flight = state->writes_in_flight;
 	return token;
@@ -461,8 +461,8 @@ static void EvictColdSnapshotsLocked(GqlDerivedGraphStorageState &storage, idx_t
 	for (const auto &entry : storage.snapshots) {
 		for (const auto &snap : entry.second) {
 			if (snap.get() != pinned && snap.use_count() == 1) {
-				candidates.push_back(
-				    {entry.first, snap.get(), snap->last_access_seq.load(std::memory_order_relaxed), snap->memory_bytes});
+				candidates.push_back({entry.first, snap.get(), snap->last_access_seq.load(std::memory_order_relaxed),
+				                      snap->memory_bytes});
 			}
 		}
 	}
@@ -611,8 +611,9 @@ bool GqlTryGetCsrOrdinal(const GqlCsrSnapshot &snapshot, uint64_t vertex_id, idx
 			} else if (vertex_id >= last) {
 				middle = high - 1;
 			} else {
-				middle = low + static_cast<idx_t>(static_cast<double>(vertex_id - first) / static_cast<double>(last - first) *
-				                                  static_cast<double>(high - low - 1));
+				middle =
+				    low + static_cast<idx_t>(static_cast<double>(vertex_id - first) /
+				                             static_cast<double>(last - first) * static_cast<double>(high - low - 1));
 			}
 		}
 		interpolate = !interpolate;
@@ -935,8 +936,9 @@ static string CsrVertexLabelProjection(const GqlElementTableBinding &vertex) {
 		return projection + "]::VARCHAR[]";
 	}
 	if (!vertex.label_column.empty()) {
-		return vertex.label_is_list ? GqlQuoteIdentifier(vertex.label_column)
-		                            : "string_split(CAST(" + GqlQuoteIdentifier(vertex.label_column) + " AS VARCHAR), ';')";
+		return vertex.label_is_list
+		           ? GqlQuoteIdentifier(vertex.label_column)
+		           : "string_split(CAST(" + GqlQuoteIdentifier(vertex.label_column) + " AS VARCHAR), ';')";
 	}
 	return "CAST(NULL AS VARCHAR[])";
 }
@@ -1197,7 +1199,8 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 			auto key = CsrTableKey(source.catalog_name, source.schema_name, source.table_name);
 			snapshot->source_write_generations.emplace(key, ReadCsrTableWriteGeneration(context, key));
 			snapshot->source_destructive_generations.emplace(key, ReadCsrTableDestructiveGeneration(context, key));
-			snapshot->source_topology_update_generations.emplace(key, ReadCsrTableTopologyUpdateGeneration(context, key));
+			snapshot->source_topology_update_generations.emplace(key,
+			                                                     ReadCsrTableTopologyUpdateGeneration(context, key));
 		}
 	}
 
@@ -1212,12 +1215,12 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	snapshot->has_source_snapshot = graph.has_source_snapshot;
 	snapshot->source_snapshot_id = graph.source_snapshot_id;
 	snapshot->source_catalog = graph.source_catalog;
-	snapshot->supports_delta =
-	    (capabilities & GQL_CSR_FULL) == GQL_CSR_FULL && weight_property.empty() && !graph.has_source_snapshot &&
-	    ((partitioned_managed && StringUtil::CIEquals(binding.vertex.ownership, "MANAGED") &&
-	      StringUtil::CIEquals(binding.edge.ownership, "MANAGED")) ||
-	     (!snapshot->vertex_table_name.empty() && !snapshot->edge_table_name.empty() &&
-	      binding.vertex.source_tables.empty() && binding.edge.source_tables.empty()));
+	snapshot->supports_delta = (capabilities & GQL_CSR_FULL) == GQL_CSR_FULL && weight_property.empty() &&
+	                           !graph.has_source_snapshot &&
+	                           ((partitioned_managed && StringUtil::CIEquals(binding.vertex.ownership, "MANAGED") &&
+	                             StringUtil::CIEquals(binding.edge.ownership, "MANAGED")) ||
+	                            (!snapshot->vertex_table_name.empty() && !snapshot->edge_table_name.empty() &&
+	                             binding.vertex.source_tables.empty() && binding.edge.source_tables.empty()));
 	if (snapshot->supports_delta) {
 		snapshot->schema_version = ReadCsrSchemaVersion(connection, graph.graph_id);
 		if (!partitioned_managed) {
@@ -1233,11 +1236,17 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 			auto qualified = GqlQuoteIdentifier(vp.catalog_name) + "." + GqlQuoteIdentifier(vp.schema_name) + "." +
 			                 GqlQuoteIdentifier(vp.table_name);
 			auto key = GqlQuoteIdentifier(vp.key_column);
-			auto meta = GqlQuery(connection, "SELECT count(*)::UBIGINT, coalesce(min(" + key + "), 0)::UBIGINT, "
-			                                 "coalesce(max(" + key + "), 0)::UBIGINT, coalesce(max(rowid) + 1, 0)::UBIGINT, "
-			                                 "coalesce(bool_and(" + key + "::UBIGINT = min_id + rowid::UBIGINT), true) "
-			                                 "FROM (SELECT " + key + ", rowid, min(" + key +
-			                                 "::UBIGINT) OVER () AS min_id FROM " + qualified + ")");
+			auto meta = GqlQuery(connection, "SELECT count(*)::UBIGINT, coalesce(min(" + key +
+			                                     "), 0)::UBIGINT, "
+			                                     "coalesce(max(" +
+			                                     key +
+			                                     "), 0)::UBIGINT, coalesce(max(rowid) + 1, 0)::UBIGINT, "
+			                                     "coalesce(bool_and(" +
+			                                     key +
+			                                     "::UBIGINT = min_id + rowid::UBIGINT), true) "
+			                                     "FROM (SELECT " +
+			                                     key + ", rowid, min(" + key + "::UBIGINT) OVER () AS min_id FROM " +
+			                                     qualified + ")");
 			GqlCsrPartitionMapping pm;
 			pm.element_table_id = vp.element_table_id;
 			pm.catalog_name = vp.catalog_name;
@@ -1245,12 +1254,13 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 			pm.table_name = vp.table_name;
 			pm.key_column = vp.key_column;
 			pm.row_count = meta->GetValue(0, 0).GetValue<uint64_t>();
-			pm.min_id = pm.row_count > 0 ? meta->GetValue(1, 0).GetValue<uint64_t>() : NumericLimits<uint64_t>::Maximum();
+			pm.min_id =
+			    pm.row_count > 0 ? meta->GetValue(1, 0).GetValue<uint64_t>() : NumericLimits<uint64_t>::Maximum();
 			pm.max_id = pm.row_count > 0 ? meta->GetValue(2, 0).GetValue<uint64_t>() : 0;
 			pm.row_watermark = meta->GetValue(3, 0).GetValue<uint64_t>();
-			pm.ids_match_rowids = pm.row_count == 0 ||
-			                      (!meta->GetValue(4, 0).IsNull() && meta->GetValue(4, 0).GetValue<bool>() &&
-			                       pm.max_id - pm.min_id + 1 == pm.row_count);
+			pm.ids_match_rowids =
+			    pm.row_count == 0 || (!meta->GetValue(4, 0).IsNull() && meta->GetValue(4, 0).GetValue<bool>() &&
+			                          pm.max_id - pm.min_id + 1 == pm.row_count);
 			pm.static_labels = vp.static_labels;
 			for (const auto &lbl : vp.static_labels) {
 				if (!lbl.empty()) {
@@ -1261,9 +1271,7 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 			snapshot->vertex_partitions.push_back(std::move(pm));
 		}
 		std::sort(snapshot->vertex_partitions.begin(), snapshot->vertex_partitions.end(),
-		          [](const GqlCsrPartitionMapping &a, const GqlCsrPartitionMapping &b) {
-			          return a.min_id < b.min_id;
-		          });
+		          [](const GqlCsrPartitionMapping &a, const GqlCsrPartitionMapping &b) { return a.min_id < b.min_id; });
 		bool v_disjoint = true;
 		for (idx_t i = 1; i < snapshot->vertex_partitions.size(); i++) {
 			if (snapshot->vertex_partitions[i].row_count > 0 && snapshot->vertex_partitions[i - 1].row_count > 0 &&
@@ -1300,11 +1308,17 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 			auto qualified = GqlQuoteIdentifier(ep.catalog_name) + "." + GqlQuoteIdentifier(ep.schema_name) + "." +
 			                 GqlQuoteIdentifier(ep.table_name);
 			auto key = GqlQuoteIdentifier(ep.key_column);
-			auto meta = GqlQuery(connection, "SELECT count(*)::UBIGINT, coalesce(min(" + key + "), 0)::UBIGINT, "
-			                                 "coalesce(max(" + key + "), 0)::UBIGINT, coalesce(max(rowid) + 1, 0)::UBIGINT, "
-			                                 "coalesce(bool_and(" + key + "::UBIGINT = min_id + rowid::UBIGINT), true) "
-			                                 "FROM (SELECT " + key + ", rowid, min(" + key +
-			                                 "::UBIGINT) OVER () AS min_id FROM " + qualified + ")");
+			auto meta = GqlQuery(connection, "SELECT count(*)::UBIGINT, coalesce(min(" + key +
+			                                     "), 0)::UBIGINT, "
+			                                     "coalesce(max(" +
+			                                     key +
+			                                     "), 0)::UBIGINT, coalesce(max(rowid) + 1, 0)::UBIGINT, "
+			                                     "coalesce(bool_and(" +
+			                                     key +
+			                                     "::UBIGINT = min_id + rowid::UBIGINT), true) "
+			                                     "FROM (SELECT " +
+			                                     key + ", rowid, min(" + key + "::UBIGINT) OVER () AS min_id FROM " +
+			                                     qualified + ")");
 			GqlCsrPartitionMapping pm;
 			pm.element_table_id = ep.element_table_id;
 			pm.catalog_name = ep.catalog_name;
@@ -1316,12 +1330,13 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 			pm.source_table_id = ep.source_table_id;
 			pm.target_table_id = ep.target_table_id;
 			pm.row_count = meta->GetValue(0, 0).GetValue<uint64_t>();
-			pm.min_id = pm.row_count > 0 ? meta->GetValue(1, 0).GetValue<uint64_t>() : NumericLimits<uint64_t>::Maximum();
+			pm.min_id =
+			    pm.row_count > 0 ? meta->GetValue(1, 0).GetValue<uint64_t>() : NumericLimits<uint64_t>::Maximum();
 			pm.max_id = pm.row_count > 0 ? meta->GetValue(2, 0).GetValue<uint64_t>() : 0;
 			pm.row_watermark = meta->GetValue(3, 0).GetValue<uint64_t>();
-			pm.ids_match_rowids = pm.row_count == 0 ||
-			                      (!meta->GetValue(4, 0).IsNull() && meta->GetValue(4, 0).GetValue<bool>() &&
-			                       pm.max_id - pm.min_id + 1 == pm.row_count);
+			pm.ids_match_rowids =
+			    pm.row_count == 0 || (!meta->GetValue(4, 0).IsNull() && meta->GetValue(4, 0).GetValue<bool>() &&
+			                          pm.max_id - pm.min_id + 1 == pm.row_count);
 			pm.static_labels = ep.static_labels;
 			for (const auto &lbl : ep.static_labels) {
 				if (!lbl.empty()) {
@@ -1332,9 +1347,7 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 			snapshot->edge_partitions.push_back(std::move(pm));
 		}
 		std::sort(snapshot->edge_partitions.begin(), snapshot->edge_partitions.end(),
-		          [](const GqlCsrPartitionMapping &a, const GqlCsrPartitionMapping &b) {
-			          return a.min_id < b.min_id;
-		          });
+		          [](const GqlCsrPartitionMapping &a, const GqlCsrPartitionMapping &b) { return a.min_id < b.min_id; });
 		bool e_disjoint = true;
 		for (idx_t i = 1; i < snapshot->edge_partitions.size(); i++) {
 			if (snapshot->edge_partitions[i].row_count > 0 && snapshot->edge_partitions[i - 1].row_count > 0 &&
@@ -1369,16 +1382,16 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	const bool managed_vertices =
 	    StringUtil::CIEquals(binding.vertex.ownership, "MANAGED") && !binding.vertex.IsPartitionedManaged();
 	const bool build_vertex_row_ids = managed_vertices && (capabilities & GQL_CSR_VERTEX_ROW_IDS);
-	auto vertex_count = GqlQuery(connection, "SELECT count(*)::UBIGINT" +
-	                                            string(build_vertex_row_ids ? ", coalesce(max(rowid), 0)::UBIGINT" : "") +
-	                                            " FROM " + QualifiedTable(binding.vertex));
+	auto vertex_count =
+	    GqlQuery(connection, "SELECT count(*)::UBIGINT" +
+	                             string(build_vertex_row_ids ? ", coalesce(max(rowid), 0)::UBIGINT" : "") + " FROM " +
+	                             QualifiedTable(binding.vertex));
 	snapshot->vertex_ids.reserve(NumericCast<idx_t>(vertex_count->GetValue(0, 0).GetValue<uint64_t>()));
 	if (build_vertex_row_ids) {
 		snapshot->has_vertex_row_ids = true;
-		snapshot->vertex_row_ids.Resize(NumericCast<idx_t>(vertex_count->GetValue(0, 0).GetValue<uint64_t>()),
-		                                vertex_count->GetValue(1, 0).GetValue<uint64_t>() <=
-		                                    std::numeric_limits<uint32_t>::max(),
-		                                &buffers);
+		snapshot->vertex_row_ids.Resize(
+		    NumericCast<idx_t>(vertex_count->GetValue(0, 0).GetValue<uint64_t>()),
+		    vertex_count->GetValue(1, 0).GetValue<uint64_t>() <= std::numeric_limits<uint32_t>::max(), &buffers);
 	}
 	auto vertex_label_projection =
 	    build_vertex_labels ? CsrVertexLabelProjection(binding.vertex) : string("CAST(NULL AS VARCHAR[])");
@@ -1798,7 +1811,8 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 		snapshot->has_label_fanout_stats = false;
 		decltype(snapshot->label_fanout_stats)().swap(snapshot->label_fanout_stats);
 	};
-	auto collect_degree_stats = [&](const GqlCsrArray<uint64_t> &offsets, const GqlCsrEdgeLabels &labels, bool outgoing) {
+	auto collect_degree_stats = [&](const GqlCsrArray<uint64_t> &offsets, const GqlCsrEdgeLabels &labels,
+	                                bool outgoing) {
 		for (idx_t vertex = 0; vertex + 1 < offsets.size(); vertex++) {
 			touched_labels.clear();
 			for (idx_t edge = offsets[vertex]; edge < offsets[vertex + 1]; edge++) {
@@ -1871,8 +1885,7 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	    snapshot->outgoing_offsets.AllocatedBytes() + snapshot->outgoing_neighbors.AllocatedBytes() +
 	    snapshot->incoming_offsets.AllocatedBytes() + snapshot->incoming_neighbors.AllocatedBytes() +
 	    snapshot->outgoing_degrees.AllocatedBytes();
-	snapshot->identity_bytes = snapshot->vertex_ids.AllocatedBytes() +
-	                           snapshot->vertex_row_ids.AllocatedBytes() +
+	snapshot->identity_bytes = snapshot->vertex_ids.AllocatedBytes() + snapshot->vertex_row_ids.AllocatedBytes() +
 	                           snapshot->outgoing_edge_ids.AllocatedBytes() +
 	                           snapshot->incoming_edge_ids.AllocatedBytes();
 	snapshot->label_bytes =
@@ -1884,9 +1897,9 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	    snapshot->weight_property.capacity() +
 	    (snapshot->outgoing_weights.capacity() + snapshot->incoming_weights.capacity()) * sizeof(double) +
 	    sizeof(GqlCsrSnapshot) + HashContainerStorageBytes(snapshot->ordinal_by_id) +
-	    snapshot->vertex_ordinal_by_row_id.AllocatedBytes() +
-	    snapshot->source_catalog.capacity() + snapshot->vertex_table_key.capacity() +
-	    snapshot->edge_table_key.capacity() + snapshot->edge_label_stats.capacity() * sizeof(GqlCsrEdgeLabelStats);
+	    snapshot->vertex_ordinal_by_row_id.AllocatedBytes() + snapshot->source_catalog.capacity() +
+	    snapshot->vertex_table_key.capacity() + snapshot->edge_table_key.capacity() +
+	    snapshot->edge_label_stats.capacity() * sizeof(GqlCsrEdgeLabelStats);
 	snapshot->auxiliary_bytes += HashContainerStorageBytes(snapshot->source_write_generations);
 	snapshot->auxiliary_bytes += HashContainerStorageBytes(snapshot->label_fanout_stats);
 	snapshot->auxiliary_bytes += snapshot->endpoint_statistics_status.capacity();
@@ -1929,8 +1942,7 @@ static bool CsrSnapshotSourcesAreCurrent(ClientContext &context, const GqlCsrSna
 
 static bool CsrSnapshotIsCurrent(ClientContext &context, const GqlCsrSnapshot &snapshot, const GraphVersion &graph) {
 	return CsrSnapshotSourcesAreCurrent(context, snapshot) && snapshot.graph_id == graph.graph_id &&
-	       snapshot.graph_version == graph.graph_version &&
-	       snapshot.has_source_snapshot == graph.has_source_snapshot &&
+	       snapshot.graph_version == graph.graph_version && snapshot.has_source_snapshot == graph.has_source_snapshot &&
 	       (!snapshot.has_source_snapshot || (snapshot.source_snapshot_id == graph.source_snapshot_id &&
 	                                          StringUtil::CIEquals(snapshot.source_catalog, graph.source_catalog)));
 }
@@ -2035,8 +2047,10 @@ static shared_ptr<GqlCsrSnapshot> PublishTableSnapshot(GqlDerivedGraphStorageSta
 	                               [&](const shared_ptr<GqlCsrSnapshot> &entry) {
 		                               // A snapshot a delta can still follow stays until a full one replaces it.
 		                               const bool can_catch_up =
-		                                   entry->supports_delta && entry->write_generation == snapshot->write_generation &&
-		                                   entry->vertex_destructive_generation == snapshot->vertex_destructive_generation &&
+		                                   entry->supports_delta &&
+		                                   entry->write_generation == snapshot->write_generation &&
+		                                   entry->vertex_destructive_generation ==
+		                                       snapshot->vertex_destructive_generation &&
 		                                   entry->edge_destructive_generation == snapshot->edge_destructive_generation;
 		                               return (!can_catch_up && !same_generations(*entry)) ||
 		                                      (entry->weight_property == snapshot->weight_property &&
@@ -2115,8 +2129,9 @@ private:
 	row_t FindRow(Connection &connection, idx_t array_id, idx_t page) {
 		lock_guard<mutex> guard(lock);
 		if (rows.empty()) {
-			auto result = GqlQuery(connection, "SELECT array_id, page, rowid FROM gql_internal.csr_pages WHERE snapshot_id = " +
-			                                       to_string(snapshot_id));
+			auto result =
+			    GqlQuery(connection, "SELECT array_id, page, rowid FROM gql_internal.csr_pages WHERE snapshot_id = " +
+			                             to_string(snapshot_id));
 			for (idx_t row = 0; row < result->RowCount(); row++) {
 				const auto array = result->GetValue(0, row).GetValue<uint32_t>();
 				const auto number = result->GetValue(1, row).GetValue<uint32_t>();
@@ -2145,20 +2160,20 @@ private:
 static void WriteCsrMetadata(GqlCsrWriter &writer, const GqlCsrSnapshot &snapshot) {
 	writer.Write<uint32_t>(GQL_CSR_FORMAT_VERSION);
 	writer.Write<uint32_t>(GQL_CSR_FULL);
-	for (const auto value : {snapshot.graph_id, snapshot.graph_version, snapshot.schema_version,
-	                         snapshot.vertex_row_watermark, snapshot.edge_row_watermark, uint64_t(snapshot.edge_count)}) {
+	for (const auto value :
+	     {snapshot.graph_id, snapshot.graph_version, snapshot.schema_version, snapshot.vertex_row_watermark,
+	      snapshot.edge_row_watermark, uint64_t(snapshot.edge_count)}) {
 		writer.Write<uint64_t>(value);
 	}
-	for (const auto flag :
-	     {snapshot.dense_vertex_ids, snapshot.vertex_ids_match_rowids, snapshot.has_vertex_row_ids,
-	      snapshot.edge_ids_match_rowids, snapshot.has_edge_row_ids, snapshot.edge_labels_single,
-	      snapshot.has_label_fanout_stats, snapshot.partitioned_managed, snapshot.vertex_partitions_disjoint,
-	      snapshot.edge_partitions_disjoint}) {
+	for (const auto flag : {snapshot.dense_vertex_ids, snapshot.vertex_ids_match_rowids, snapshot.has_vertex_row_ids,
+	                        snapshot.edge_ids_match_rowids, snapshot.has_edge_row_ids, snapshot.edge_labels_single,
+	                        snapshot.has_label_fanout_stats, snapshot.partitioned_managed,
+	                        snapshot.vertex_partitions_disjoint, snapshot.edge_partitions_disjoint}) {
 		writer.Write<bool>(flag);
 	}
-	for (const auto *text :
-	     {&snapshot.vertex_table_key, &snapshot.edge_table_key, &snapshot.vertex_catalog_name, &snapshot.vertex_schema_name,
-	      &snapshot.vertex_table_name, &snapshot.edge_catalog_name, &snapshot.edge_schema_name, &snapshot.edge_table_name}) {
+	for (const auto *text : {&snapshot.vertex_table_key, &snapshot.edge_table_key, &snapshot.vertex_catalog_name,
+	                         &snapshot.vertex_schema_name, &snapshot.vertex_table_name, &snapshot.edge_catalog_name,
+	                         &snapshot.edge_schema_name, &snapshot.edge_table_name}) {
 		writer.WriteString(*text);
 	}
 	writer.Write<idx_t>(snapshot.label_ids.size());
@@ -2166,7 +2181,8 @@ static void WriteCsrMetadata(GqlCsrWriter &writer, const GqlCsrSnapshot &snapsho
 		writer.WriteString(label.first);
 		writer.Write<uint32_t>(label.second);
 	}
-	writer.WriteBytes(snapshot.edge_label_stats.data(), snapshot.edge_label_stats.size() * sizeof(GqlCsrEdgeLabelStats));
+	writer.WriteBytes(snapshot.edge_label_stats.data(),
+	                  snapshot.edge_label_stats.size() * sizeof(GqlCsrEdgeLabelStats));
 	writer.Write<idx_t>(snapshot.label_fanout_stats.size());
 	for (const auto &entry : snapshot.label_fanout_stats) {
 		writer.Write<uint64_t>(entry.first);
@@ -2230,11 +2246,10 @@ static bool ReadCsrMetadata(GqlCsrReader &reader, GqlCsrSnapshot &snapshot) {
 		*value = reader.Read<uint64_t>();
 	}
 	snapshot.edge_count = NumericCast<idx_t>(reader.Read<uint64_t>());
-	for (auto *flag :
-	     {&snapshot.dense_vertex_ids, &snapshot.vertex_ids_match_rowids, &snapshot.has_vertex_row_ids,
-	      &snapshot.edge_ids_match_rowids, &snapshot.has_edge_row_ids, &snapshot.edge_labels_single,
-	      &snapshot.has_label_fanout_stats, &snapshot.partitioned_managed, &snapshot.vertex_partitions_disjoint,
-	      &snapshot.edge_partitions_disjoint}) {
+	for (auto *flag : {&snapshot.dense_vertex_ids, &snapshot.vertex_ids_match_rowids, &snapshot.has_vertex_row_ids,
+	                   &snapshot.edge_ids_match_rowids, &snapshot.has_edge_row_ids, &snapshot.edge_labels_single,
+	                   &snapshot.has_label_fanout_stats, &snapshot.partitioned_managed,
+	                   &snapshot.vertex_partitions_disjoint, &snapshot.edge_partitions_disjoint}) {
 		*flag = reader.Read<bool>();
 	}
 	for (auto *text : {&snapshot.vertex_table_key, &snapshot.edge_table_key, &snapshot.vertex_catalog_name,
@@ -2255,7 +2270,8 @@ static bool ReadCsrMetadata(GqlCsrReader &reader, GqlCsrSnapshot &snapshot) {
 		snapshot.label_fanout_stats.emplace(key, reader.Read<GqlCsrLabelFanoutStats>());
 	}
 	snapshot.vertex_label_posting_offsets.resize(reader.ReadSize() / sizeof(uint64_t));
-	reader.ReadInto(snapshot.vertex_label_posting_offsets.data(), snapshot.vertex_label_posting_offsets.size() * sizeof(uint64_t));
+	reader.ReadInto(snapshot.vertex_label_posting_offsets.data(),
+	                snapshot.vertex_label_posting_offsets.size() * sizeof(uint64_t));
 	for (auto *bytes : {&snapshot.topology_bytes, &snapshot.identity_bytes, &snapshot.label_bytes,
 	                    &snapshot.auxiliary_bytes, &snapshot.memory_bytes}) {
 		*bytes = reader.Read<idx_t>();
@@ -2341,7 +2357,8 @@ static void SaveCsrSnapshot(ClientContext &context, const GqlCsrSnapshot &snapsh
 	}
 	connection.BeginTransaction();
 	GqlQuery(connection, "DELETE FROM gql_internal.csr_pages WHERE snapshot_id IN (SELECT snapshot_id FROM "
-	                     "gql_internal.csr_snapshots WHERE graph_id = " + graph + ")");
+	                     "gql_internal.csr_snapshots WHERE graph_id = " +
+	                         graph + ")");
 	GqlQuery(connection, "DELETE FROM gql_internal.csr_snapshots WHERE graph_id = " + graph);
 	{
 		Appender pages(connection, "gql_internal", "csr_pages");
@@ -2385,14 +2402,16 @@ static shared_ptr<GqlCsrSnapshot> TryLoadSavedSnapshot(ClientContext &context, u
 	auto snapshot = make_shared_ptr<GqlCsrSnapshot>();
 	try {
 		Connection connection(*context.db);
-		auto saved = GqlQuery(connection, "SELECT snapshot_id, metadata FROM gql_internal.csr_snapshots WHERE graph_id = " +
-		                                      to_string(graph_id));
+		auto saved =
+		    GqlQuery(connection, "SELECT snapshot_id, metadata FROM gql_internal.csr_snapshots WHERE graph_id = " +
+		                             to_string(graph_id));
 		bool loaded = false;
 		if (saved->RowCount() == 1) {
 			auto metadata = saved->GetValue(1, 0);
 			const auto &data = StringValue::Get(metadata);
-			GqlCsrReader reader(data, BufferManager::GetBufferManager(context),
-			                    make_shared_ptr<TableCsrPageSource>(*context.db, saved->GetValue(0, 0).GetValue<uint64_t>()));
+			GqlCsrReader reader(
+			    data, BufferManager::GetBufferManager(context),
+			    make_shared_ptr<TableCsrPageSource>(*context.db, saved->GetValue(0, 0).GetValue<uint64_t>()));
 			loaded = ReadCsrMetadata(reader, *snapshot) && snapshot->graph_id == graph_id &&
 			         snapshot->schema_version == ReadCsrSchemaVersion(connection, graph_id);
 			if (loaded) {
@@ -2419,20 +2438,23 @@ static shared_ptr<GqlCsrSnapshot> TryLoadSavedSnapshot(ClientContext &context, u
 			auto key = CsrTableKey(vp.catalog_name, vp.schema_name, vp.table_name);
 			snapshot->source_write_generations.emplace(key, ReadCsrTableWriteGeneration(context, key));
 			snapshot->source_destructive_generations.emplace(key, ReadCsrTableDestructiveGeneration(context, key));
-			snapshot->source_topology_update_generations.emplace(key, ReadCsrTableTopologyUpdateGeneration(context, key));
+			snapshot->source_topology_update_generations.emplace(key,
+			                                                     ReadCsrTableTopologyUpdateGeneration(context, key));
 		}
 		for (auto &ep : snapshot->edge_partitions) {
 			ep.catalog_name = catalog_name;
 			auto key = CsrTableKey(ep.catalog_name, ep.schema_name, ep.table_name);
 			snapshot->source_write_generations.emplace(key, ReadCsrTableWriteGeneration(context, key));
 			snapshot->source_destructive_generations.emplace(key, ReadCsrTableDestructiveGeneration(context, key));
-			snapshot->source_topology_update_generations.emplace(key, ReadCsrTableTopologyUpdateGeneration(context, key));
+			snapshot->source_topology_update_generations.emplace(key,
+			                                                     ReadCsrTableTopologyUpdateGeneration(context, key));
 		}
 		BuildTypedCsrSlices(*snapshot);
 	} else {
 		snapshot->vertex_catalog_name = catalog_name;
 		snapshot->edge_catalog_name = catalog_name;
-		snapshot->vertex_table_key = CsrTableKey(catalog_name, snapshot->vertex_schema_name, snapshot->vertex_table_name);
+		snapshot->vertex_table_key =
+		    CsrTableKey(catalog_name, snapshot->vertex_schema_name, snapshot->vertex_table_name);
 		snapshot->edge_table_key = CsrTableKey(catalog_name, snapshot->edge_schema_name, snapshot->edge_table_name);
 	}
 	snapshot->supports_delta = true;
@@ -2488,15 +2510,14 @@ struct GqlCsrQueryLeases : ClientContextState {
 // Builds and publishes one snapshot, unless another build of this graph is running, in
 // which case it waits for that one. Returns whether it built. Callers look the result up,
 // so that a write that raced construction invalidates it before anyone can lease it.
-static bool BuildAndPublishTableSnapshot(ClientContext &context, GqlDerivedGraphStorageState &storage, uint64_t graph_id,
-                                         const string &graph_name, GqlCsrCapabilities capabilities,
+static bool BuildAndPublishTableSnapshot(ClientContext &context, GqlDerivedGraphStorageState &storage,
+                                         uint64_t graph_id, const string &graph_name, GqlCsrCapabilities capabilities,
                                          const string &weight_property = string()) {
 	{
 		unique_lock<mutex> guard(storage.lock);
 		if (storage.builds_in_progress.find(graph_id) != storage.builds_in_progress.end()) {
-			storage.build_finished.wait(guard, [&] {
-				return storage.builds_in_progress.find(graph_id) == storage.builds_in_progress.end();
-			});
+			storage.build_finished.wait(
+			    guard, [&] { return storage.builds_in_progress.find(graph_id) == storage.builds_in_progress.end(); });
 			return false;
 		}
 		storage.builds_in_progress.insert(graph_id);
@@ -2729,7 +2750,8 @@ static bool ScanCsrDelta(ClientContext &context, const string &graph_name, const
 				delta->partition_destructive_generations[vp.element_table_id] = entry.cur_dgen;
 				continue;
 			}
-			// Fast path for indexed-column UPDATE (delete+insert preserving vertex ID): total unchanged, watermark advanced.
+			// Fast path for indexed-column UPDATE (delete+insert preserving vertex ID): total unchanged, watermark
+			// advanced.
 			bool handled_moved_only = false;
 			if (entry.total == known && entry.max_wm > wm) {
 				auto moved = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(vp.key_column) +
@@ -2879,12 +2901,11 @@ static bool ScanCsrDelta(ClientContext &context, const string &graph_name, const
 					return false;
 				}
 				if (entry.total > known) {
-					auto rows = GqlQuery(connection,
-					                     "SELECT CAST(" + GqlQuoteIdentifier(ep.key_column) + " AS UBIGINT), CAST(" +
-					                         GqlQuoteIdentifier(ep.source_column) + " AS UBIGINT), CAST(" +
-					                         GqlQuoteIdentifier(ep.target_column) +
-					                         " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified +
-					                         " WHERE rowid >= " + to_string(wm) + " ORDER BY rowid");
+					auto rows = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(ep.key_column) +
+					                                     " AS UBIGINT), CAST(" + GqlQuoteIdentifier(ep.source_column) +
+					                                     " AS UBIGINT), CAST(" + GqlQuoteIdentifier(ep.target_column) +
+					                                     " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified +
+					                                     " WHERE rowid >= " + to_string(wm) + " ORDER BY rowid");
 					if (known + rows->RowCount() != entry.total) {
 						connection.Rollback();
 						return false;
@@ -2940,7 +2961,8 @@ static bool ScanCsrDelta(ClientContext &context, const string &graph_name, const
 					}
 					const auto eid = moved->GetValue(0, r).GetValue<uint64_t>();
 					if (delta->IsEdgeDeleted(eid) ||
-					    (!is_base_edge_of_part(eid) && delta->edge_partition_row_ids.find(eid) == delta->edge_partition_row_ids.end())) {
+					    (!is_base_edge_of_part(eid) &&
+					     delta->edge_partition_row_ids.find(eid) == delta->edge_partition_row_ids.end())) {
 						all_existing = false;
 					}
 				}
@@ -2967,11 +2989,10 @@ static bool ScanCsrDelta(ClientContext &context, const string &graph_name, const
 			if (ep.ids_match_rowids) {
 				seen_contig.assign(NumericCast<idx_t>(ep.row_count), 0);
 			}
-			auto stream = make_uniq<QueryResultStream<>>(
-			    connection.Submit("SELECT CAST(" + GqlQuoteIdentifier(ep.key_column) + " AS UBIGINT), CAST(" +
-			                      GqlQuoteIdentifier(ep.source_column) + " AS UBIGINT), CAST(" +
-			                      GqlQuoteIdentifier(ep.target_column) +
-			                      " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified));
+			auto stream = make_uniq<QueryResultStream<>>(connection.Submit(
+			    "SELECT CAST(" + GqlQuoteIdentifier(ep.key_column) + " AS UBIGINT), CAST(" +
+			    GqlQuoteIdentifier(ep.source_column) + " AS UBIGINT), CAST(" + GqlQuoteIdentifier(ep.target_column) +
+			    " AS UBIGINT), CAST(rowid AS UBIGINT) FROM " + qualified));
 			while (auto chunk = FetchCsrRows(*stream)) {
 				UnifiedVectorFormat eid_fmt, src_fmt, dst_fmt, rid_fmt;
 				chunk->data[0].ToUnifiedFormat(chunk->size(), eid_fmt);
@@ -3076,9 +3097,8 @@ static bool ScanCsrDelta(ClientContext &context, const string &graph_name, const
 		connection.Rollback();
 		return false;
 	}
-	const auto vertex_total = GqlQuery(connection, "SELECT count(*)::UBIGINT FROM " + vertex_table)
-	                              ->GetValue(0, 0)
-	                              .GetValue<uint64_t>();
+	const auto vertex_total =
+	    GqlQuery(connection, "SELECT count(*)::UBIGINT FROM " + vertex_table)->GetValue(0, 0).GetValue<uint64_t>();
 	const auto edge_total =
 	    GqlQuery(connection, "SELECT count(*)::UBIGINT FROM " + edge_table)->GetValue(0, 0).GetValue<uint64_t>();
 	const auto known_vertices = base_vertices + previous_vertices;
@@ -3097,12 +3117,12 @@ static bool ScanCsrDelta(ClientContext &context, const string &graph_name, const
 		                                        " WHERE rowid >= " + to_string(vertex_watermark) + " ORDER BY rowid");
 	}
 	if (edge_total > known_edges) {
-		new_edges = GqlQuery(connection,
-		                     "SELECT CAST(" + GqlQuoteIdentifier(binding.edge.key_column) + " AS UBIGINT), CAST(" +
-		                         GqlQuoteIdentifier(binding.edge_source_column) + " AS UBIGINT), CAST(" +
-		                         GqlQuoteIdentifier(binding.edge_target_column) + " AS UBIGINT), " +
-		                         CsrEdgeLabelProjection(binding.edge) + ", CAST(rowid AS UBIGINT) FROM " + edge_table +
-		                         " WHERE rowid >= " + to_string(edge_watermark) + " ORDER BY rowid");
+		new_edges =
+		    GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(binding.edge.key_column) + " AS UBIGINT), CAST(" +
+		                             GqlQuoteIdentifier(binding.edge_source_column) + " AS UBIGINT), CAST(" +
+		                             GqlQuoteIdentifier(binding.edge_target_column) + " AS UBIGINT), " +
+		                             CsrEdgeLabelProjection(binding.edge) + ", CAST(rowid AS UBIGINT) FROM " +
+		                             edge_table + " WHERE rowid >= " + to_string(edge_watermark) + " ORDER BY rowid");
 	}
 	connection.Commit();
 	const auto new_vertex_count = new_vertices ? new_vertices->RowCount() : 0;
@@ -3231,31 +3251,27 @@ static bool TryCatchUpDuckLakeCsrCdf(ClientContext &context, const string &graph
 
 	try {
 		Connection connection(*context.db);
-		auto v_dels = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(vsrc.key_column) +
-		                                       " AS UBIGINT) FROM ducklake_table_deletions(" +
-		                                       GqlQuoteLiteral(vsrc.catalog_name) + ", " +
-		                                       GqlQuoteLiteral(vsrc.schema_name) + ", " +
-		                                       GqlQuoteLiteral(vsrc.table_name) + ", " + old_snap + ", " + new_snap +
-		                                       ")");
-		auto v_ins = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(vsrc.key_column) +
-		                                      " AS UBIGINT) FROM ducklake_table_insertions(" +
-		                                      GqlQuoteLiteral(vsrc.catalog_name) + ", " +
-		                                      GqlQuoteLiteral(vsrc.schema_name) + ", " +
-		                                      GqlQuoteLiteral(vsrc.table_name) + ", " + old_snap + ", " + new_snap +
-		                                      ")");
-		auto e_dels = GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(esrc.key_column) +
-		                                       " AS UBIGINT) FROM ducklake_table_deletions(" +
-		                                       GqlQuoteLiteral(esrc.catalog_name) + ", " +
-		                                       GqlQuoteLiteral(esrc.schema_name) + ", " +
-		                                       GqlQuoteLiteral(esrc.table_name) + ", " + old_snap + ", " + new_snap +
-		                                       ")");
-		auto e_ins = GqlQuery(connection,
-		                      "SELECT CAST(" + GqlQuoteIdentifier(esrc.key_column) + " AS UBIGINT), CAST(" +
-		                          GqlQuoteIdentifier(esrc.source_column) + " AS UBIGINT), CAST(" +
-		                          GqlQuoteIdentifier(esrc.target_column) +
-		                          " AS UBIGINT) FROM ducklake_table_insertions(" + GqlQuoteLiteral(esrc.catalog_name) +
-		                          ", " + GqlQuoteLiteral(esrc.schema_name) + ", " + GqlQuoteLiteral(esrc.table_name) +
-		                          ", " + old_snap + ", " + new_snap + ")");
+		auto v_dels =
+		    GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(vsrc.key_column) +
+		                             " AS UBIGINT) FROM ducklake_table_deletions(" +
+		                             GqlQuoteLiteral(vsrc.catalog_name) + ", " + GqlQuoteLiteral(vsrc.schema_name) +
+		                             ", " + GqlQuoteLiteral(vsrc.table_name) + ", " + old_snap + ", " + new_snap + ")");
+		auto v_ins =
+		    GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(vsrc.key_column) +
+		                             " AS UBIGINT) FROM ducklake_table_insertions(" +
+		                             GqlQuoteLiteral(vsrc.catalog_name) + ", " + GqlQuoteLiteral(vsrc.schema_name) +
+		                             ", " + GqlQuoteLiteral(vsrc.table_name) + ", " + old_snap + ", " + new_snap + ")");
+		auto e_dels =
+		    GqlQuery(connection, "SELECT CAST(" + GqlQuoteIdentifier(esrc.key_column) +
+		                             " AS UBIGINT) FROM ducklake_table_deletions(" +
+		                             GqlQuoteLiteral(esrc.catalog_name) + ", " + GqlQuoteLiteral(esrc.schema_name) +
+		                             ", " + GqlQuoteLiteral(esrc.table_name) + ", " + old_snap + ", " + new_snap + ")");
+		auto e_ins = GqlQuery(
+		    connection, "SELECT CAST(" + GqlQuoteIdentifier(esrc.key_column) + " AS UBIGINT), CAST(" +
+		                    GqlQuoteIdentifier(esrc.source_column) + " AS UBIGINT), CAST(" +
+		                    GqlQuoteIdentifier(esrc.target_column) + " AS UBIGINT) FROM ducklake_table_insertions(" +
+		                    GqlQuoteLiteral(esrc.catalog_name) + ", " + GqlQuoteLiteral(esrc.schema_name) + ", " +
+		                    GqlQuoteLiteral(esrc.table_name) + ", " + old_snap + ", " + new_snap + ")");
 
 		const idx_t total_changes = v_dels->RowCount() + v_ins->RowCount() + e_dels->RowCount() + e_ins->RowCount();
 		if (total_changes > delta_limit) {
@@ -3273,7 +3289,8 @@ static bool TryCatchUpDuckLakeCsrCdf(ClientContext &context, const string &graph
 			const uint64_t vid = v_ins->GetValue(0, r).GetValue<uint64_t>();
 			delta->deleted_vertex_ids.erase(vid);
 			idx_t existing = 0;
-			if (!GqlTryGetCsrOrdinal(snapshot, vid, existing) && delta->ordinal_by_id.find(vid) == delta->ordinal_by_id.end()) {
+			if (!GqlTryGetCsrOrdinal(snapshot, vid, existing) &&
+			    delta->ordinal_by_id.find(vid) == delta->ordinal_by_id.end()) {
 				const idx_t new_ord = base_vertices + delta->vertex_ids.size();
 				delta->ordinal_by_id.emplace(vid, new_ord);
 				delta->vertex_ids.push_back(vid);
@@ -3407,8 +3424,8 @@ static GqlCsrLease ResolveFullLease(ClientContext &context, const string &graph_
 		}
 		// Without progress after one rebuild, other writers are outrunning it.
 		if (rebuilt) {
-			throw InvalidInputException("Graph '%s' changed while its CSR snapshot was being built; retry the operation",
-			                            graph_name);
+			throw InvalidInputException(
+			    "Graph '%s' changed while its CSR snapshot was being built; retry the operation", graph_name);
 		}
 		BuildAndPublishTableSnapshot(context, storage, graph.graph_id, graph_name, snapshot->capabilities);
 		rebuilt = true;
@@ -3421,8 +3438,7 @@ static GqlCsrLease AcquireFullLease(ClientContext &context, const string &graph_
 	lock_guard<mutex> guard(leases->lock);
 	auto entry = leases->leases.find(graph_name);
 	// Inserts committed during a statement don't end its lease, so it reads one version.
-	if (entry != leases->leases.end() &&
-	    entry->second.snapshot->write_generation == ReadCsrWriteGeneration(context) &&
+	if (entry != leases->leases.end() && entry->second.snapshot->write_generation == ReadCsrWriteGeneration(context) &&
 	    entry->second.snapshot->vertex_destructive_generation ==
 	        ReadCsrTableDestructiveGeneration(context, entry->second.snapshot->vertex_table_key) &&
 	    entry->second.snapshot->edge_destructive_generation ==
@@ -3550,8 +3566,8 @@ static GqlCsrLease TryBuildTransactionCsrLease(ClientContext &context, const str
 					synced_wgen = sit->second;
 				}
 			}
-			const bool has_local = LocalStorage::Get(context, duck_table->catalog).GetStorage(duck_table->GetStorage()) !=
-			                       nullptr;
+			const bool has_local =
+			    LocalStorage::Get(context, duck_table->catalog).GetStorage(duck_table->GetStorage()) != nullptr;
 			const bool planned_here = observer && observer->planned_table_writes.count(key) > 0;
 			const bool committed_dirty = ReadCsrTableWriteGeneration(context, key) != synced_wgen;
 			if (global_prepared_dirty || has_local || planned_here || committed_dirty) {
@@ -3583,8 +3599,8 @@ static GqlCsrLease TryBuildTransactionCsrLease(ClientContext &context, const str
 					synced_wgen = sit->second;
 				}
 			}
-			const bool has_local = LocalStorage::Get(context, duck_table->catalog).GetStorage(duck_table->GetStorage()) !=
-			                       nullptr;
+			const bool has_local =
+			    LocalStorage::Get(context, duck_table->catalog).GetStorage(duck_table->GetStorage()) != nullptr;
 			const bool planned_here = observer && observer->planned_table_writes.count(key) > 0;
 			const bool committed_dirty = ReadCsrTableWriteGeneration(context, key) != synced_wgen;
 			if (global_prepared_dirty || has_local || planned_here || committed_dirty) {
@@ -3827,16 +3843,16 @@ static GqlCsrLease TryBuildTransactionCsrLease(ClientContext &context, const str
 	if (!v_table || !e_table) {
 		return {nullptr, nullptr};
 	}
-	const bool v_dirty = global_prepared_dirty ||
-	                     LocalStorage::Get(context, v_table->catalog).GetStorage(v_table->GetStorage()) != nullptr ||
-	                     (observer && observer->planned_table_writes.count(snapshot->vertex_table_key) > 0) ||
-	                     ReadCsrTableWriteGeneration(context, snapshot->vertex_table_key) !=
-	                         snapshot->vertex_write_generation;
-	const bool e_dirty = global_prepared_dirty ||
-	                     LocalStorage::Get(context, e_table->catalog).GetStorage(e_table->GetStorage()) != nullptr ||
-	                     (observer && observer->planned_table_writes.count(snapshot->edge_table_key) > 0) ||
-	                     ReadCsrTableWriteGeneration(context, snapshot->edge_table_key) !=
-	                         snapshot->edge_write_generation;
+	const bool v_dirty =
+	    global_prepared_dirty ||
+	    LocalStorage::Get(context, v_table->catalog).GetStorage(v_table->GetStorage()) != nullptr ||
+	    (observer && observer->planned_table_writes.count(snapshot->vertex_table_key) > 0) ||
+	    ReadCsrTableWriteGeneration(context, snapshot->vertex_table_key) != snapshot->vertex_write_generation;
+	const bool e_dirty =
+	    global_prepared_dirty ||
+	    LocalStorage::Get(context, e_table->catalog).GetStorage(e_table->GetStorage()) != nullptr ||
+	    (observer && observer->planned_table_writes.count(snapshot->edge_table_key) > 0) ||
+	    ReadCsrTableWriteGeneration(context, snapshot->edge_table_key) != snapshot->edge_write_generation;
 	if (!v_dirty && !e_dirty) {
 		return {snapshot, base_delta};
 	}
@@ -4821,14 +4837,13 @@ static OperatorResultType CsrExpandFunction(ExecutionContext &context, TableFunc
 				count++;
 			}
 		}
-		const bool base_done =
-		    state.using_typed_slices ? (state.active_slice_pos >= state.active_slices.size()) : (state.cursor >= state.end);
+		const bool base_done = state.using_typed_slices ? (state.active_slice_pos >= state.active_slices.size())
+		                                                : (state.cursor >= state.end);
 		if (state.delta_edges && base_done) {
 			const auto *delta = state.delta.get();
 			while (state.delta_cursor < state.delta_edges->size() && count < STANDARD_VECTOR_SIZE) {
 				const auto &edge = (*state.delta_edges)[state.delta_cursor++];
-				if (edge.label_id != state.label_id ||
-				    (has_deletions && delta->IsEdgeDeleted(edge.edge_id)) ||
+				if (edge.label_id != state.label_id || (has_deletions && delta->IsEdgeDeleted(edge.edge_id)) ||
 				    (state.filter_neighbors &&
 				     !CsrVertexHasLabels(snapshot, delta, edge.neighbor, state.neighbor_label_ids))) {
 					continue;
@@ -5065,7 +5080,8 @@ struct ElementFetchGlobalState : GlobalTableFunctionState {
 	shared_ptr<const GqlCsrDelta> delta;
 };
 
-static unique_ptr<GlobalTableFunctionState> ElementFetchGlobalInit(ClientContext &context, TableFunctionInitInput &input) {
+static unique_ptr<GlobalTableFunctionState> ElementFetchGlobalInit(ClientContext &context,
+                                                                   TableFunctionInitInput &input) {
 	auto &data = input.bind_data->Cast<ElementFetchBindData>();
 	auto result = make_uniq<ElementFetchGlobalState>(data.table);
 	// Validate once per execution, then pin the immutable identity mapping for
@@ -5333,7 +5349,8 @@ static OperatorResultType ElementFetchFunction(ExecutionContext &context, TableF
 					auto &single = *local.part_single_chunks[p];
 					for (idx_t i = 0; i < group_count; i++) {
 						single.Reset();
-						Vector single_rid(LogicalType::ROW_TYPE, data_ptr_cast(&local.part_requests[pos + i].row_id), 1);
+						Vector single_rid(LogicalType::ROW_TYPE, data_ptr_cast(&local.part_requests[pos + i].row_id),
+						                  1);
 						storage.Fetch(transaction, single, p_storage_ids, single_rid, 1, part_fetch_state);
 						if (single.size() == 0) {
 							continue;
@@ -6029,7 +6046,8 @@ static void SearchCsrAllShortest(ExecutionContext &context, DataChunk &input, co
 	const auto *delta = state.delta.get();
 	const auto label = snapshot.label_ids.find(state.edge_label);
 	idx_t start, target;
-	if (label == snapshot.label_ids.end() || !CsrTryGetOrdinal(snapshot, delta, fields[1].GetValue<uint64_t>(), start) ||
+	if (label == snapshot.label_ids.end() ||
+	    !CsrTryGetOrdinal(snapshot, delta, fields[1].GetValue<uint64_t>(), start) ||
 	    !CsrTryGetOrdinal(snapshot, delta, fields[2].GetValue<uint64_t>(), target)) {
 		return;
 	}
@@ -6321,8 +6339,8 @@ static void SearchCsrAllShortest(ExecutionContext &context, DataChunk &input, co
 	}
 }
 
-static OperatorResultType CsrAllShortestFunction(ExecutionContext &context, TableFunctionInput &data_p, DataChunk &input,
-                                                 DataChunk &output) {
+static OperatorResultType CsrAllShortestFunction(ExecutionContext &context, TableFunctionInput &data_p,
+                                                 DataChunk &input, DataChunk &output) {
 	auto &state = data_p.local_state->Cast<CsrAllShortestLocalState>();
 	auto &bind = data_p.bind_data->Cast<CsrAllShortestBindData>();
 	if (!state.searched) {
@@ -6568,7 +6586,8 @@ static OperatorResultType VertexLookupFunction(ExecutionContext &context, TableF
 					if (!GqlProbePropertyIndex(context.client, tbl, bind.index_column, value,
 					                           NumericLimits<idx_t>::Maximum(), matches)) {
 						throw InvalidInputException(
-						    "GQL property index on '%s' is unavailable; prepare the statement again", bind.index_column);
+						    "GQL property index on '%s' is unavailable; prepare the statement again",
+						    bind.index_column);
 					}
 					for (const auto match : matches) {
 						local.part_row_ids.emplace_back(NumericCast<uint32_t>(p), NumericCast<row_t>(match));
@@ -6646,8 +6665,8 @@ static OperatorResultType VertexLookupFunction(ExecutionContext &context, TableF
 				continue;
 			}
 			matches.clear();
-			if (!GqlProbePropertyIndex(context.client, table, bind.index_column, value,
-			                           NumericLimits<idx_t>::Maximum(), matches)) {
+			if (!GqlProbePropertyIndex(context.client, table, bind.index_column, value, NumericLimits<idx_t>::Maximum(),
+			                           matches)) {
 				throw InvalidInputException("GQL property index on '%s' is unavailable; prepare the statement again",
 				                            bind.index_column);
 			}
@@ -6949,15 +6968,15 @@ static unique_ptr<FunctionData> CsrStatsBind(ClientContext &, TableFunctionBindI
 	         "delta_vertex_count",
 	         "delta_edge_count",
 	         "loaded_from_disk"};
-	return_types = {
-	    LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT,
-	    LogicalType::UBIGINT, LogicalType::BOOLEAN, LogicalType::UBIGINT, LogicalType::BOOLEAN, LogicalType::BOOLEAN,
-	    LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT,
-	    LogicalType::UBIGINT, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN,
-	    LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::UBIGINT,
-	    LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::BOOLEAN, LogicalType::UBIGINT, LogicalType::VARCHAR,
-	    LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT,
-	    LogicalType::BOOLEAN};
+	return_types = {LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT,
+	                LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::BOOLEAN, LogicalType::UBIGINT,
+	                LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::UBIGINT, LogicalType::UBIGINT,
+	                LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT,
+	                LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN,
+	                LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN,
+	                LogicalType::UBIGINT, LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::BOOLEAN,
+	                LogicalType::UBIGINT, LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::UBIGINT,
+	                LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::BOOLEAN};
 	return std::move(result);
 }
 
@@ -7342,11 +7361,10 @@ TableFunction GqlBuildCsrFunction() {
 		return std::move(result);
 	};
 	function.init_global = SingleRowInit;
-	function.GetSignature().WithTypedKwargs(
-	    "options", [](TypedKwargs &options) { 
-		    options.Add("endpoint_statistics", LogicalType::BOOLEAN);
-		    options.Add("persist", LogicalType::BOOLEAN);
-	    });
+	function.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
+		options.Add("endpoint_statistics", LogicalType::BOOLEAN);
+		options.Add("persist", LogicalType::BOOLEAN);
+	});
 	return function;
 }
 
@@ -7827,12 +7845,10 @@ static unique_ptr<GlobalTableFunctionState> ExportCsrParquetInit(ClientContext &
 		const string offsets_path =
 		    data.output_prefix + "_csr_offsets_" + safe_label + "_p" + to_string(slice.edge_partition_idx) + ".parquet";
 
-		GqlQuery(connection,
-		         "CREATE TEMP TABLE __gql_export_edges (node_group_id UINTEGER, src_local_id UINTEGER, "
-		         "dst_local_id UINTEGER, edge_id UBIGINT)");
-		GqlQuery(connection,
-		         "CREATE TEMP TABLE __gql_export_offsets (node_group_id UINTEGER, src_local_id UINTEGER, "
-		         "out_offset UINTEGER, out_degree UINTEGER)");
+		GqlQuery(connection, "CREATE TEMP TABLE __gql_export_edges (node_group_id UINTEGER, src_local_id UINTEGER, "
+		                     "dst_local_id UINTEGER, edge_id UBIGINT)");
+		GqlQuery(connection, "CREATE TEMP TABLE __gql_export_offsets (node_group_id UINTEGER, src_local_id UINTEGER, "
+		                     "out_offset UINTEGER, out_degree UINTEGER)");
 		{
 			Appender eapp(connection, "temp", "main", "__gql_export_edges");
 			Appender oapp(connection, "temp", "main", "__gql_export_offsets");
@@ -7859,10 +7875,13 @@ static unique_ptr<GlobalTableFunctionState> ExportCsrParquetInit(ClientContext &
 			eapp.Close();
 			oapp.Close();
 		}
-		GqlQuery(connection, "COPY (SELECT * FROM __gql_export_edges ORDER BY node_group_id, src_local_id, dst_local_id) "
-		                     "TO " + GqlQuoteLiteral(edges_path) + " (FORMAT PARQUET, COMPRESSION ZSTD)");
+		GqlQuery(connection,
+		         "COPY (SELECT * FROM __gql_export_edges ORDER BY node_group_id, src_local_id, dst_local_id) "
+		         "TO " +
+		             GqlQuoteLiteral(edges_path) + " (FORMAT PARQUET, COMPRESSION ZSTD)");
 		GqlQuery(connection, "COPY (SELECT * FROM __gql_export_offsets ORDER BY node_group_id, src_local_id) "
-		                     "TO " + GqlQuoteLiteral(offsets_path) + " (FORMAT PARQUET, COMPRESSION ZSTD)");
+		                     "TO " +
+		                         GqlQuoteLiteral(offsets_path) + " (FORMAT PARQUET, COMPRESSION ZSTD)");
 		GqlQuery(connection, "DROP TABLE __gql_export_edges");
 		GqlQuery(connection, "DROP TABLE __gql_export_offsets");
 

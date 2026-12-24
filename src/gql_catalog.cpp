@@ -305,25 +305,24 @@ void GqlAttachPartitionedManagedGraphTables(Connection &connection, const string
 				InsertStaticLabelMapping(connection, id, label);
 			}
 		}
-		InsertProperties(connection, id, *table,
-		                 {key.Name().GetIdentifierName(), source.Name().GetIdentifierName(),
-		                  target.Name().GetIdentifierName()});
-		GqlQuery(connection, "INSERT INTO gql_internal.graph_edge_endpoints "
-		                     "(edge_table_id, source_vertex_table_id, target_vertex_table_id, source_columns, "
-		                     "target_columns, source_key_columns, target_key_columns) VALUES (" +
-		                         to_string(id) + ", " + to_string(vertex_ids[src_idx]) + ", " +
-		                         to_string(vertex_ids[dst_idx]) + ", [" +
-		                         GqlQuoteLiteral(source.Name().GetIdentifierName()) + "], [" +
-		                         GqlQuoteLiteral(target.Name().GetIdentifierName()) + "], [" +
-		                         GqlQuoteLiteral(vertex_keys[src_idx]) + "], [" +
-		                         GqlQuoteLiteral(vertex_keys[dst_idx]) + "])");
+		InsertProperties(
+		    connection, id, *table,
+		    {key.Name().GetIdentifierName(), source.Name().GetIdentifierName(), target.Name().GetIdentifierName()});
+		GqlQuery(connection,
+		         "INSERT INTO gql_internal.graph_edge_endpoints "
+		         "(edge_table_id, source_vertex_table_id, target_vertex_table_id, source_columns, "
+		         "target_columns, source_key_columns, target_key_columns) VALUES (" +
+		             to_string(id) + ", " + to_string(vertex_ids[src_idx]) + ", " + to_string(vertex_ids[dst_idx]) +
+		             ", [" + GqlQuoteLiteral(source.Name().GetIdentifierName()) + "], [" +
+		             GqlQuoteLiteral(target.Name().GetIdentifierName()) + "], [" +
+		             GqlQuoteLiteral(vertex_keys[src_idx]) + "], [" + GqlQuoteLiteral(vertex_keys[dst_idx]) + "])");
 	}
 
-	GqlQuery(connection, "UPDATE gql_internal.graph_storage SET storage_mode = 'TABLE_BACKED', default_catalog = " +
-	                         GqlQuoteLiteral(default_catalog) + ", default_schema = " +
-	                         GqlQuoteLiteral(default_schema) +
-	                         ", schema_version = schema_version + 1, csr_policy = 'MANUAL' WHERE graph_id = " +
-	                         to_string(graph_id));
+	GqlQuery(
+	    connection,
+	    "UPDATE gql_internal.graph_storage SET storage_mode = 'TABLE_BACKED', default_catalog = " +
+	        GqlQuoteLiteral(default_catalog) + ", default_schema = " + GqlQuoteLiteral(default_schema) +
+	        ", schema_version = schema_version + 1, csr_policy = 'MANUAL' WHERE graph_id = " + to_string(graph_id));
 	GqlQuery(connection, "UPDATE gql_internal.graphs SET graph_version = graph_version + 1 WHERE graph_id = " +
 	                         to_string(graph_id));
 }
@@ -720,9 +719,9 @@ void GqlAttachReferencedGraphTables(Connection &connection, const string &graph_
 	for (auto &entry : resolved) {
 		entry.table_id = InsertElementTable(connection, graph_id, entry.mapping->kind.c_str(), *entry.table,
 		                                    entry.key ? entry.key->Name().GetIdentifierName() : string(), "REFERENCED");
-		GqlQuery(connection, "UPDATE gql_internal.graph_element_tables SET access_mode = " +
-		                         GqlQuoteLiteral(mapping.access_mode) + " WHERE element_table_id = " +
-		                         to_string(entry.table_id));
+		GqlQuery(connection,
+		         "UPDATE gql_internal.graph_element_tables SET access_mode = " + GqlQuoteLiteral(mapping.access_mode) +
+		             " WHERE element_table_id = " + to_string(entry.table_id));
 		InsertStaticLabels(connection, entry.table_id, entry.schema_id, entry.mapping->schema_type);
 		InsertReferencedProperties(connection, entry.table_id, entry.schema_id, *entry.table, entry.mapping->properties,
 		                           mapping.validate);
@@ -761,7 +760,8 @@ void GqlAttachReferencedGraphTables(Connection &connection, const string &graph_
 	} else {
 		throw NotImplementedException("Referenced graphs do not yet support catalog type '%s'", database_type);
 	}
-	if (StringUtil::CIEquals(mapping.snapshot_policy, "PINNED") && StringUtil::CIEquals(mapping.access_mode, "READ_WRITE")) {
+	if (StringUtil::CIEquals(mapping.snapshot_policy, "PINNED") &&
+	    StringUtil::CIEquals(mapping.access_mode, "READ_WRITE")) {
 		throw BinderException("ACCESS_MODE 'READ_WRITE' requires SNAPSHOT_POLICY 'LIVE'");
 	}
 	string snapshot = "NULL";
@@ -916,9 +916,8 @@ static GqlElementTableBinding BuildReferencedUnion(Connection &connection, uint6
 	}
 	for (idx_t index = 0; index < tables.size(); index++) {
 		const auto &entry = tables[index];
-		GqlReferencedSource source {entry.table.element_table_id, entry.table.catalog_name,
-		                            entry.table.schema_name,       entry.table.table_name,
-		                            entry.table.key_column,        entry.table.static_labels,
+		GqlReferencedSource source {entry.table.element_table_id, entry.table.catalog_name, entry.table.schema_name,
+		                            entry.table.table_name,       entry.table.key_column,   entry.table.static_labels,
 		                            entry.table.property_columns};
 		source.source_column = entry.source_column;
 		source.target_column = entry.target_column;
@@ -1159,7 +1158,6 @@ GqlCachedEdgeTypeDirections(ClientContext &context, const string &graph_name,
 	return result;
 }
 
-
 uint64_t GqlDatabaseWriteGeneration(ClientContext &context) {
 	auto cache = GetTableGraphCache(context);
 	lock_guard<mutex> guard(cache->lock);
@@ -1290,17 +1288,18 @@ string GqlBuildManagedPartitionUnionSql(const GqlElementTableBinding &table,
 			}
 			static_list += "]::VARCHAR[]";
 			if (table.has_dynamic_labels) {
-				sql += ", list_distinct(list_concat(list_filter(" + static_list +
-				       ", lambda __gql_l: NOT list_contains(COALESCE(__gql_dl.__gql_removed, []::VARCHAR[]), __gql_l)), "
-				       "COALESCE(__gql_dl.__gql_added, []::VARCHAR[]))) AS " +
-				       GqlQuoteIdentifier(table.label_column);
+				sql +=
+				    ", list_distinct(list_concat(list_filter(" + static_list +
+				    ", lambda __gql_l: NOT list_contains(COALESCE(__gql_dl.__gql_removed, []::VARCHAR[]), __gql_l)), "
+				    "COALESCE(__gql_dl.__gql_added, []::VARCHAR[]))) AS " +
+				    GqlQuoteIdentifier(table.label_column);
 			} else {
 				sql += ", " + static_list + " AS " + GqlQuoteIdentifier(table.label_column);
 			}
 		} else {
 			auto edge_type = partition.static_labels.empty() ? string() : partition.static_labels[0];
-			sql += ", " + GqlQuoteLiteral(edge_type) + "::VARCHAR AS " + GqlQuoteIdentifier(table.label_column) +
-			       ", " + GqlQuoteIdentifier(alias) + "." + GqlQuoteIdentifier(partition.source_column) +
+			sql += ", " + GqlQuoteLiteral(edge_type) + "::VARCHAR AS " + GqlQuoteIdentifier(table.label_column) + ", " +
+			       GqlQuoteIdentifier(alias) + "." + GqlQuoteIdentifier(partition.source_column) +
 			       " AS \"__gql_source_id\", " + GqlQuoteIdentifier(alias) + "." +
 			       GqlQuoteIdentifier(partition.target_column) + " AS \"__gql_target_id\"";
 		}
@@ -1311,15 +1310,15 @@ string GqlBuildManagedPartitionUnionSql(const GqlElementTableBinding &table,
 			            : "CAST(NULL AS " + property.second + ")") +
 			       " AS " + GqlQuoteIdentifier(property.first);
 		}
-		sql += " FROM " + GqlQuoteIdentifier(partition.catalog_name) + "." +
-		       GqlQuoteIdentifier(partition.schema_name) + "." + GqlQuoteIdentifier(partition.table_name) + " AS " +
-		       GqlQuoteIdentifier(alias);
+		sql += " FROM " + GqlQuoteIdentifier(partition.catalog_name) + "." + GqlQuoteIdentifier(partition.schema_name) +
+		       "." + GqlQuoteIdentifier(partition.table_name) + " AS " + GqlQuoteIdentifier(alias);
 		if (is_vertex && table.has_dynamic_labels) {
 			sql += " LEFT JOIN (SELECT vertex_id AS __gql_dl_vid, list(label) FILTER (WHERE op = 1) AS __gql_added, "
 			       "list(label) FILTER (WHERE op = 0) AS __gql_removed FROM gql_internal.graph_dynamic_labels WHERE "
 			       "graph_id = " +
-			       to_string(table.graph_id) + " GROUP BY vertex_id) AS __gql_dl ON __gql_dl.__gql_dl_vid = " +
-			       GqlQuoteIdentifier(alias) + "." + GqlQuoteIdentifier(partition.key_column);
+			       to_string(table.graph_id) +
+			       " GROUP BY vertex_id) AS __gql_dl ON __gql_dl.__gql_dl_vid = " + GqlQuoteIdentifier(alias) + "." +
+			       GqlQuoteIdentifier(partition.key_column);
 		}
 	}
 	return sql;
@@ -1651,9 +1650,10 @@ static bool LoadTableGraph(ClientContext &context, const string &graph_name, Gql
 		result.edge_target_column = "__gql_target_id";
 	}
 	const bool is_ducklake = StringUtil::CIEquals(result.source_kind, "DUCKLAKE");
-	const bool is_managed =
-	    StringUtil::CIEquals(result.vertex.ownership, "MANAGED") && StringUtil::CIEquals(result.edge.ownership, "MANAGED");
-	result.capabilities.partitioned = result.vertex.IsPartitionedManaged() || result.vertex.referenced_sources.size() > 1;
+	const bool is_managed = StringUtil::CIEquals(result.vertex.ownership, "MANAGED") &&
+	                        StringUtil::CIEquals(result.edge.ownership, "MANAGED");
+	result.capabilities.partitioned =
+	    result.vertex.IsPartitionedManaged() || result.vertex.referenced_sources.size() > 1;
 	result.capabilities.owns_tables = is_managed;
 	result.capabilities.dense_slab_ids = is_managed && result.vertex.IsPartitionedManaged();
 	result.capabilities.has_art_indexes = !is_ducklake;

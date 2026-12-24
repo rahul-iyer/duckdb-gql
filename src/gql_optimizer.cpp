@@ -784,9 +784,8 @@ static void PublishAccessPlan(ClientContext &context, const string &graph_name, 
 static bool VertexLabelIdRange(ClientContext &context, const shared_ptr<const GqlCsrSnapshot> &snapshot,
                                const GqlTableGraphBinding &graph, const GqlAccessMatchStage &stage, idx_t binding,
                                uint64_t &low, uint64_t &high) {
-	if (!snapshot || !StringUtil::CIEquals(graph.vertex.ownership, "MANAGED") ||
-	    graph.vertex.IsPartitionedManaged() || graph.vertex.key_column != "__gql_id" ||
-	    !GqlCsrHasVertexLabels(*snapshot)) {
+	if (!snapshot || !StringUtil::CIEquals(graph.vertex.ownership, "MANAGED") || graph.vertex.IsPartitionedManaged() ||
+	    graph.vertex.key_column != "__gql_id" || !GqlCsrHasVertexLabels(*snapshot)) {
 		return false;
 	}
 	bool constrained = false;
@@ -985,11 +984,10 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 		}
 		return total;
 	};
-	const auto vertex_count =
-	    snapshot ? snapshot->vertex_ids.size()
-	             : (partitioned_vertex_known ? partitioned_vertex_total : vertex_statistics.rows);
-	const auto edge_count = snapshot ? snapshot->edge_count
-	                                 : (partitioned_edge_known ? partitioned_edge_total : edge_statistics.rows);
+	const auto vertex_count = snapshot ? snapshot->vertex_ids.size()
+	                                   : (partitioned_vertex_known ? partitioned_vertex_total : vertex_statistics.rows);
+	const auto edge_count =
+	    snapshot ? snapshot->edge_count : (partitioned_edge_known ? partitioned_edge_total : edge_statistics.rows);
 	// Rows a scan filtered on one edge type reads: only the row groups holding that type.
 	auto edge_scan_rows = [&](const string &label) {
 		if (graph.edge.IsPartitionedManaged()) {
@@ -1121,8 +1119,8 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 			}
 			path.cardinality.from_statistics = path.cardinality.rows != DConstants::INVALID_INDEX;
 			if (is_vertex && binding < input.external_seed_bindings.size() && input.external_seed_bindings[binding]) {
-				path.cardinality.rows =
-				    MinValue<idx_t>(path.cardinality.rows == DConstants::INVALID_INDEX ? 32 : path.cardinality.rows, 32);
+				path.cardinality.rows = MinValue<idx_t>(
+				    path.cardinality.rows == DConstants::INVALID_INDEX ? 32 : path.cardinality.rows, 32);
 				path.cardinality.from_statistics = true;
 			}
 			if (is_vertex) {
@@ -1173,14 +1171,14 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 				continue;
 			}
 			const auto *single_part = single_vertex_partition(binding_index);
-			const auto matched_parts =
-			    graph.vertex.IsPartitionedManaged()
-			        ? graph.vertex.MatchingManagedPartitions(binding_label_specs[binding_index])
-			        : vector<const GqlManagedPartition *>();
+			const auto matched_parts = graph.vertex.IsPartitionedManaged()
+			                               ? graph.vertex.MatchingManagedPartitions(binding_label_specs[binding_index])
+			                               : vector<const GqlManagedPartition *>();
 			const auto &prop_indexes = single_part ? single_part->property_indexes : graph.vertex.property_indexes;
 			const auto &prop_columns = single_part ? single_part->property_columns : graph.vertex.property_columns;
 			auto &native = stats_for_binding(binding_index);
-			const auto table_rows = single_part && native.rows != DConstants::INVALID_INDEX ? native.rows : vertex_count;
+			const auto table_rows =
+			    single_part && native.rows != DConstants::INVALID_INDEX ? native.rows : vertex_count;
 			for (const auto &equality : vertex_literal_equalities[binding_index]) {
 				string index_name;
 				string property_column;
@@ -1743,11 +1741,13 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 						// a vertex over an edge says nothing of its degree in other edge types.
 						bool reached_over_label = false;
 						for (idx_t other = 0; other < edges.size(); other++) {
-							reached_over_label |= state.completed[other] && StringUtil::CIEquals(edges[other].edge.label, label) &&
+							reached_over_label |= state.completed[other] &&
+							                      StringUtil::CIEquals(edges[other].edge.label, label) &&
 							                      (edges[other].left.binding_index == binding ||
 							                       edges[other].right.binding_index == binding);
 						}
-						const auto squares = direction == "out" ? stats->outgoing_degree_squares : stats->incoming_degree_squares;
+						const auto squares =
+						    direction == "out" ? stats->outgoing_degree_squares : stats->incoming_degree_squares;
 						if (!has_endpoint_summary && reached_over_label && stats->edge_count > 0 && squares > 0) {
 							return ClampCardinality(static_cast<long double>(rows) * squares / stats->edge_count);
 						}
@@ -2474,8 +2474,7 @@ static void BuildCsrForPathSearches(ClientContext &context, const string &graph_
 static bool NarrowsOneBinding(const GqlExpressionProgram &program, idx_t node) {
 	if (static_cast<GqlExpressionType>(program.node_types[node]) == GqlExpressionType::BINARY &&
 	    static_cast<GqlBinaryOperator>(program.operators[node]) == GqlBinaryOperator::AND) {
-		return NarrowsOneBinding(program, node + 1) ||
-		       NarrowsOneBinding(program, GqlExpressionEnd(program, node + 1));
+		return NarrowsOneBinding(program, node + 1) || NarrowsOneBinding(program, GqlExpressionEnd(program, node + 1));
 	}
 	idx_t first = DConstants::INVALID_INDEX;
 	for (auto index = node; index < GqlExpressionEnd(program, node); index++) {
@@ -2550,8 +2549,8 @@ static shared_ptr<const GqlGraphLayout> UnanchoredScanLayout(ClientContext &cont
 				const auto &edge = pattern.elements[index];
 				const auto &left = labels[pattern.elements[index - 1].binding_index];
 				const auto &right = labels[pattern.elements[index + 1].binding_index];
-				const auto estimate = layout->EdgeEstimate(edge.label, edge.reverse ? right : left,
-				                                           edge.reverse ? left : right);
+				const auto estimate =
+				    layout->EdgeEstimate(edge.label, edge.reverse ? right : left, edge.reverse ? left : right);
 				scan_rows += estimate.scan_rows;
 				matching_edges += estimate.edges;
 			}

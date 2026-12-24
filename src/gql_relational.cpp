@@ -1018,8 +1018,8 @@ static bool PartitionHasColumn(const GqlManagedPartition &partition, const strin
 	if (StringUtil::CIEquals(column, partition.key_column)) {
 		return true;
 	}
-	if (!is_vertex &&
-	    (StringUtil::CIEquals(column, partition.source_column) || StringUtil::CIEquals(column, partition.target_column))) {
+	if (!is_vertex && (StringUtil::CIEquals(column, partition.source_column) ||
+	                   StringUtil::CIEquals(column, partition.target_column))) {
 		return true;
 	}
 	for (const auto &entry : partition.property_columns) {
@@ -1124,18 +1124,20 @@ static unique_ptr<TableRef> TypedEdgeScan(const GqlTableGraphBinding &graph, con
 					arguments.push_back(Constant(Value(ep.schema_name)));
 					arguments.push_back(Constant(Value(ep.table_name)));
 					arguments.push_back(Constant(Value::DOUBLE(estimate.edges)));
-					arguments.push_back(Constant(Value::LIST(
-					    LogicalType::VARCHAR, {Value(ep.source_column), Value(ep.target_column), Value(ep.key_column)})));
-					arguments.push_back(Constant(Value::LIST(
-					    LogicalType::DOUBLE,
-					    {Value::DOUBLE(estimate.sources), Value::DOUBLE(estimate.targets), Value::DOUBLE(estimate.edges)})));
+					arguments.push_back(
+					    Constant(Value::LIST(LogicalType::VARCHAR, {Value(ep.source_column), Value(ep.target_column),
+					                                                Value(ep.key_column)})));
+					arguments.push_back(Constant(Value::LIST(LogicalType::DOUBLE, {Value::DOUBLE(estimate.sources),
+					                                                               Value::DOUBLE(estimate.targets),
+					                                                               Value::DOUBLE(estimate.edges)})));
 					auto function = make_uniq<TableFunctionRef>();
 					function->function = make_uniq<FunctionExpression>("gql_element_scan", std::move(arguments));
 					function->alias = Identifier(alias);
 					return std::move(function);
 				}
 				auto result = make_uniq<BaseTableRef>();
-				result->SetQualifiedName(Identifier(ep.catalog_name), Identifier(ep.schema_name), Identifier(ep.table_name));
+				result->SetQualifiedName(Identifier(ep.catalog_name), Identifier(ep.schema_name),
+				                         Identifier(ep.table_name));
 				result->alias = Identifier(alias);
 				return std::move(result);
 			}
@@ -1149,12 +1151,12 @@ static unique_ptr<TableRef> TypedEdgeScan(const GqlTableGraphBinding &graph, con
 	// DuckDB scales a scan by its default selectivity when its filters reduce nothing it can
 	// estimate. One distinct type keeps the type filter from being estimated a second time.
 	arguments.push_back(Constant(Value::DOUBLE(estimate.edges / RelationStatisticsHelper::DEFAULT_SELECTIVITY)));
-	arguments.push_back(Constant(Value::LIST(LogicalType::VARCHAR,
-	                                         {Value(graph.edge_source_column), Value(graph.edge_target_column),
-	                                          Value(graph.edge.key_column), Value(graph.edge.label_column)})));
-	arguments.push_back(Constant(
-	    Value::LIST(LogicalType::DOUBLE, {Value::DOUBLE(estimate.sources), Value::DOUBLE(estimate.targets),
-	                                      Value::DOUBLE(estimate.edges), Value::DOUBLE(1)})));
+	arguments.push_back(
+	    Constant(Value::LIST(LogicalType::VARCHAR, {Value(graph.edge_source_column), Value(graph.edge_target_column),
+	                                                Value(graph.edge.key_column), Value(graph.edge.label_column)})));
+	arguments.push_back(
+	    Constant(Value::LIST(LogicalType::DOUBLE, {Value::DOUBLE(estimate.sources), Value::DOUBLE(estimate.targets),
+	                                               Value::DOUBLE(estimate.edges), Value::DOUBLE(1)})));
 	unique_ptr<TableRef> scan;
 	if (sized) {
 		auto function = make_uniq<TableFunctionRef>();
@@ -1325,9 +1327,9 @@ static void CollectProperties(const GqlExpressionProgram &program, RelationalPro
 		if (type != GqlExpressionType::PROPERTY_REFERENCE && type != GqlExpressionType::LABELED && !is_label_fn) {
 			continue;
 		}
-		auto key = PropertyKey(program.binding_indices[node],
-		                       (type == GqlExpressionType::LABELED || is_label_fn) ? GQL_LABEL_ACCESS
-		                                                                           : program.properties[node]);
+		auto key = PropertyKey(program.binding_indices[node], (type == GqlExpressionType::LABELED || is_label_fn)
+		                                                          ? GQL_LABEL_ACCESS
+		                                                          : program.properties[node]);
 		if (aliases.find(key) == aliases.end()) {
 			auto alias = "gql_op_" + to_string(aliases.size());
 			aliases.emplace(std::move(key), RelationalPropertyAccess {std::move(alias), "value", false, {}});
@@ -1481,8 +1483,8 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 	case GqlExpressionType::FUNCTION: {
 		auto name = program.values[node];
 		if (name == "__gql_keys" || name == "__gql_properties") {
-			auto elem_id =
-			    LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph, binding_types);
+			auto elem_id = LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph,
+			                               binding_types);
 			const auto binding_index = program.binding_indices[node];
 			if (!graph || !binding_types || binding_index >= binding_types->size() ||
 			    binding_index >= identities.size()) {
@@ -1511,8 +1513,8 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 						items.push_back(std::move(c));
 					}
 					auto raw_list = Function("list_value", std::move(items));
-					auto not_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL,
-					                                              make_uniq<ColumnRefExpression>(Identifier("__gql_k")));
+					auto not_null = make_uniq<OperatorExpression>(
+					    ExpressionType::OPERATOR_IS_NOT_NULL, make_uniq<ColumnRefExpression>(Identifier("__gql_k")));
 					auto lambda = make_uniq<LambdaExpression>(vector<string> {"__gql_k"}, std::move(not_null));
 					vector<unique_ptr<ParsedExpression>> fargs;
 					fargs.push_back(std::move(raw_list));
@@ -1550,14 +1552,14 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 			if (program.child_counts[node] != 3) {
 				throw InternalException("Invalid GQL list lambda call");
 			}
-			auto list_expr =
-			    LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph, binding_types);
+			auto list_expr = LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph,
+			                                 binding_types);
 			if (cursor >= program.node_types.size()) {
 				throw InternalException("Truncated GQL list lambda variable");
 			}
 			auto var_name = program.values[cursor++];
-			auto body_expr =
-			    LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph, binding_types);
+			auto body_expr = LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph,
+			                                 binding_types);
 			auto lambda = make_uniq<LambdaExpression>(vector<string> {var_name}, std::move(body_expr));
 			vector<unique_ptr<ParsedExpression>> args;
 			args.push_back(std::move(list_expr));
@@ -1619,7 +1621,8 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 			return std::move(c);
 		}
 		if (name == "__gql_path_values") {
-			if (program.child_counts[node] != 2 || static_cast<GqlExpressionType>(program.node_types[cursor]) != GqlExpressionType::FUNCTION ||
+			if (program.child_counts[node] != 2 ||
+			    static_cast<GqlExpressionType>(program.node_types[cursor]) != GqlExpressionType::FUNCTION ||
 			    program.values[cursor] != "__gql_path") {
 				throw InternalException("GQL path node values require a bound path");
 			}
@@ -1660,9 +1663,9 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 				}
 				auto element_type = static_cast<GqlTypeId>(program.result_types[path_cursor]);
 				if (element_type == GqlTypeId::EDGE && !identities[binding_index].length_column.empty()) {
-					searched_length = make_uniq<CastExpression>(
-					    LogicalType::BIGINT,
-					    Column(identities[binding_index].table_alias, identities[binding_index].length_column));
+					searched_length =
+					    make_uniq<CastExpression>(LogicalType::BIGINT, Column(identities[binding_index].table_alias,
+					                                                          identities[binding_index].length_column));
 				} else if (element_type == GqlTypeId::EDGE) {
 					edge_count++;
 				} else if (element_type != GqlTypeId::NODE) {
@@ -1688,8 +1691,8 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 			missing_path.when_expr = std::move(missing);
 			missing_path.then_expr = Constant(Value());
 			result->CaseChecksMutable().push_back(std::move(missing_path));
-			result->ElseMutable() =
-			    searched_length ? std::move(searched_length) : Constant(Value::BIGINT(NumericCast<int64_t>(edge_count)));
+			result->ElseMutable() = searched_length ? std::move(searched_length)
+			                                        : Constant(Value::BIGINT(NumericCast<int64_t>(edge_count)));
 			return std::move(result);
 		}
 		auto lowered_name = name == "count" && program.child_counts[node] == 0 ? "count_star" : name;
@@ -1706,7 +1709,8 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 			           name == "string_split") {
 				desired = GqlTypeId::STRING;
 			}
-			arguments.push_back(LowerExpression(program, cursor, property_aliases, identities, desired, graph, binding_types));
+			arguments.push_back(
+			    LowerExpression(program, cursor, property_aliases, identities, desired, graph, binding_types));
 		}
 		if (name == "coalesce") {
 			return make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(arguments));
@@ -1773,7 +1777,8 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 		return std::move(result);
 	}
 	case GqlExpressionType::UNARY: {
-		auto input = LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph, binding_types);
+		auto input =
+		    LowerExpression(program, cursor, property_aliases, identities, GqlTypeId::UNKNOWN, graph, binding_types);
 		auto unary = static_cast<GqlUnaryOperator>(operation);
 		if (unary == GqlUnaryOperator::NOT) {
 			return make_uniq<OperatorExpression>(ExpressionType::OPERATOR_NOT, std::move(input));
@@ -1799,9 +1804,9 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 					if (binding < identities.size()) {
 						const auto &col = !identities[binding].length_column.empty() ? identities[binding].length_column
 						                                                             : identities[binding].column_name;
-						checks.push_back(make_uniq<OperatorExpression>(
-						    operation ? ExpressionType::OPERATOR_IS_NOT_NULL : ExpressionType::OPERATOR_IS_NULL,
-						    Column(identities[binding].table_alias, col)));
+						checks.push_back(make_uniq<OperatorExpression>(operation ? ExpressionType::OPERATOR_IS_NOT_NULL
+						                                                         : ExpressionType::OPERATOR_IS_NULL,
+						                                               Column(identities[binding].table_alias, col)));
 					}
 				}
 				path_cursor = GqlExpressionEnd(program, path_cursor);
@@ -1845,7 +1850,8 @@ static unique_ptr<ParsedExpression> LowerExpression(const GqlExpressionProgram &
 		auto left_desired = left_type == GqlTypeId::PROPERTY_VALUE ? right_type : GqlTypeId::UNKNOWN;
 		auto right_desired = right_type == GqlTypeId::PROPERTY_VALUE ? left_type : GqlTypeId::UNKNOWN;
 		auto left = LowerExpression(program, cursor, property_aliases, identities, left_desired, graph, binding_types);
-		auto right = LowerExpression(program, cursor, property_aliases, identities, right_desired, graph, binding_types);
+		auto right =
+		    LowerExpression(program, cursor, property_aliases, identities, right_desired, graph, binding_types);
 		auto binary = static_cast<GqlBinaryOperator>(operation);
 		if (binary == GqlBinaryOperator::AND || binary == GqlBinaryOperator::OR) {
 			return make_uniq<ConjunctionExpression>(binary == GqlBinaryOperator::AND ? ExpressionType::CONJUNCTION_AND
@@ -1923,7 +1929,8 @@ static bool AllowsDuplicateElimination(const GqlExpressionProgram &program) {
 	for (idx_t node = 0; node < program.node_types.size(); node++) {
 		if (program.aggregate[node]) {
 			const auto &name = program.values[node];
-			if (name != "min" && name != "max" && !((name == "count" || name == "collect_list") && program.distinct[node])) {
+			if (name != "min" && name != "max" &&
+			    !((name == "count" || name == "collect_list") && program.distinct[node])) {
 				return false;
 			}
 			continue;
@@ -2100,8 +2107,8 @@ static unique_ptr<TableRef> CsrShortestExpansionTable(const string &graph_name, 
 
 static unique_ptr<TableRef> CsrAllShortestTable(const string &graph_name, unique_ptr<ParsedExpression> start,
                                                 unique_ptr<ParsedExpression> end, bool from_left,
-                                                const GqlBindingAccessPath &path, bool per_step, const string &values_column,
-                                                const string &edge_alias) {
+                                                const GqlBindingAccessPath &path, bool per_step,
+                                                const string &values_column, const string &edge_alias) {
 	vector<unique_ptr<ParsedExpression>> fields;
 	AppendStructField(fields, Constant(Value(graph_name)), "graph_name");
 	AppendStructField(fields, std::move(start), "vertex_id");
@@ -2196,10 +2203,10 @@ static unique_ptr<TableRef> RelationalPathExpansionTable(const GqlTableGraphBind
 
 // Lowers a multi-hop bounded relational path expansion using top-level MATERIALIZED hop CTEs
 // anchored on a materialized seed CTE, avoiding LATERAL (UNION ALL) decorrelation blowups.
-static unique_ptr<TableRef> RelationalPathExpansionFromSeedCte(
-    const GqlTableGraphBinding &graph, const string &seed_cte, const string &seed_col,
-    const GqlBindingAccessPath &path, const string &edge_alias, idx_t cte_tag,
-    vector<pair<string, unique_ptr<CommonTableExpressionInfo>>> &top_ctes) {
+static unique_ptr<TableRef>
+RelationalPathExpansionFromSeedCte(const GqlTableGraphBinding &graph, const string &seed_cte, const string &seed_col,
+                                   const GqlBindingAccessPath &path, const string &edge_alias, idx_t cte_tag,
+                                   vector<pair<string, unique_ptr<CommonTableExpressionInfo>>> &top_ctes) {
 	if (path.unbounded || path.minimum_repetitions == 0 || path.minimum_repetitions > path.maximum_repetitions) {
 		throw InternalException("Invalid bounded relational path expansion");
 	}
@@ -2239,8 +2246,8 @@ static unique_ptr<TableRef> RelationalPathExpansionFromSeedCte(
 			from = NamedTable(hop_cte_names.back(), "__gql_prev");
 			join_conditions.push_back(Equal(Column("__gql_e", start_column), Column("__gql_prev", "__gql_end")));
 			for (idx_t prior = 0; prior + 1 < hop; prior++) {
-				join_conditions.push_back(
-				    NotEqual(Column("__gql_e", graph.edge.key_column), Column("__gql_prev", "__gql_e" + to_string(prior))));
+				join_conditions.push_back(NotEqual(Column("__gql_e", graph.edge.key_column),
+				                                   Column("__gql_prev", "__gql_e" + to_string(prior))));
 			}
 		}
 		AppendJoin(from, std::move(edge_ref), JoinType::INNER, std::move(join_conditions));
@@ -2384,8 +2391,8 @@ static unique_ptr<TableRef> ParameterIndexLookupTable(const LogicalType &value_t
 }
 
 static unique_ptr<TableRef> PropertyIndexTable(const GqlElementTableBinding &table, const string &alias,
-                                               const GqlBindingAccessPath &path, idx_t stage_index,
-                                               idx_t binding_index, const string &label_spec = string(),
+                                               const GqlBindingAccessPath &path, idx_t stage_index, idx_t binding_index,
+                                               const string &label_spec = string(),
                                                const vector<string> &required_columns = {},
                                                bool materialize_fence = true) {
 	auto base_alias = "gql_property_index_base_" + to_string(stage_index) + "_" + to_string(binding_index);
@@ -2582,7 +2589,8 @@ static void AppendProjections(SelectNode &select, const vector<GqlExpressionProg
 		} else if (projection_type == GqlTypeId::PATH) {
 			expression = GraphPathValue(projections[index], graph, binding_types, identities);
 		} else {
-			expression = LowerExpression(projections[index], property_aliases, identities, desired_type, &graph, &binding_types);
+			expression =
+			    LowerExpression(projections[index], property_aliases, identities, desired_type, &graph, &binding_types);
 		}
 		if (has_aggregate && !ContainsAggregate(projections[index])) {
 			grouping_set.insert(ProjectionIndex(select.groups.group_expressions.size()));
@@ -2838,12 +2846,13 @@ static unique_ptr<TableRef> TableBackedNativeRecursiveMatch(const GqlTableGraphB
 	edge_conditions.push_back(
 	    Equal(Column(edge_alias, match.reverse ? graph.edge_target_column : graph.edge_source_column),
 	          Column("gql_path_previous", "end_id")));
-	AppendJoin(step_from,
-	           graph.edge.IsPartitionedManaged()
-	               ? PartitionedElementTable(graph.edge, edge_label_spec, false, edge_alias,
-	                                         {graph.edge.key_column, graph.edge_source_column, graph.edge_target_column})
-	               : ElementTable(graph.edge, edge_alias),
-	           JoinType::INNER, std::move(edge_conditions));
+	AppendJoin(
+	    step_from,
+	    graph.edge.IsPartitionedManaged()
+	        ? PartitionedElementTable(graph.edge, edge_label_spec, false, edge_alias,
+	                                  {graph.edge.key_column, graph.edge_source_column, graph.edge_target_column})
+	        : ElementTable(graph.edge, edge_alias),
+	    JoinType::INNER, std::move(edge_conditions));
 
 	unique_ptr<ParsedExpression> edge_identity;
 	if (managed_edge_identity) {
@@ -3280,7 +3289,9 @@ static unique_ptr<TableRef> ReduceLeaves(ClientContext &context, const string &g
 		}
 	}
 	const string rows_alias = "gql_counted_rows";
-	auto leaf_alias = [](idx_t leaf) { return "gql_counted_" + to_string(leaf); };
+	auto leaf_alias = [](idx_t leaf) {
+		return "gql_counted_" + to_string(leaf);
+	};
 
 	// How many ways each vertex continues through a leaf's edge and the leaves counted beyond it.
 	auto count_leaf = [&](auto &self, idx_t index) -> unique_ptr<TableRef> {
@@ -3394,11 +3405,10 @@ static unique_ptr<TableRef> ReduceLeaves(ClientContext &context, const string &g
 	vector<unique_ptr<ParsedExpression>> total;
 	total.push_back(Function("sum", std::move(arguments)));
 	total.push_back(Constant(Value::HUGEINT(0)));
-	select->select_list.push_back(
-	    Aliased(make_uniq<CastExpression>(LogicalType::BIGINT,
-	                                      make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE,
-	                                                                    std::move(total))),
-	            "matches"));
+	select->select_list.push_back(Aliased(
+	    make_uniq<CastExpression>(LogicalType::BIGINT,
+	                              make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(total))),
+	    "matches"));
 	const string count_alias = "gql_counted";
 	auto statement = make_uniq<SelectStatement>();
 	statement->node = std::move(select);
@@ -3561,7 +3571,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 			const auto property = program.values[GqlExpressionEnd(program, path_root)];
 			for (idx_t child = path_root + 1; child < GqlExpressionEnd(program, path_root); child++) {
 				const auto binding = NumericCast<idx_t>(program.binding_indices[child]);
-				if (binding >= match.binding_types.size() || match.binding_types[binding] != GqlPatternElementType::EDGE) {
+				if (binding >= match.binding_types.size() ||
+				    match.binding_types[binding] != GqlPatternElementType::EDGE) {
 					continue;
 				}
 				string column;
@@ -3601,7 +3612,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		return false;
 	};
 	auto layout = access_plan.scan_layout ? access_plan.scan_layout
-	                                      : scans_typed_edges() ? GqlTryGetGraphLayout(context, graph) : nullptr;
+	              : scans_typed_edges()   ? GqlTryGetGraphLayout(context, graph)
+	                                      : nullptr;
 	// Vertices with no source of their own; an edge's endpoint column is their identity.
 	vector<bool> id_only_vertex(match.binding_types.size(), false);
 	// Labels already enforced by a partitioned scan of a binding across earlier stages.
@@ -3875,13 +3887,12 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				auto source_column = edge.reverse ? graph.edge_target_column : graph.edge_source_column;
 				auto target_column = edge.reverse ? graph.edge_source_column : graph.edge_target_column;
 				bool left_tested = typed_edge(edge), right_tested = typed_edge(edge);
-				auto source = typed_edge(edge)
-				                  ? typed_edge_scan(alias, edge, left.label, right.label, left_tested, right_tested,
-				                                    stage_sized(stage_index))
-				                  : graph.edge.IsPartitionedManaged()
-				                        ? PartitionedElementTable(graph.edge, edge.label, false, alias,
-				                                                  {graph.edge.key_column, source_column, target_column})
-				                        : ElementTable(graph.edge, alias);
+				auto source = typed_edge(edge) ? typed_edge_scan(alias, edge, left.label, right.label, left_tested,
+				                                                 right_tested, stage_sized(stage_index))
+				              : graph.edge.IsPartitionedManaged()
+				                  ? PartitionedElementTable(graph.edge, edge.label, false, alias,
+				                                            {graph.edge.key_column, source_column, target_column})
+				                  : ElementTable(graph.edge, alias);
 				bool joined_checks = false;
 				auto check_vertex = [&](const RelationalPatternElement &vertex, const string &column, bool tested) {
 					identities[vertex.binding_index] = {alias, column};
@@ -4011,9 +4022,9 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					}
 					endpoint_edge[binding] = edge.binding_index;
 					endpoint_labels[binding] = StringUtil::Join(labels, ";");
-					identities[binding] = {identities[edge.binding_index].table_alias,
-					                       (from_left != edge.reverse) ? graph.edge_target_column
-					                                                   : graph.edge_source_column};
+					identities[binding] = {identities[edge.binding_index].table_alias, (from_left != edge.reverse)
+					                                                                       ? graph.edge_target_column
+					                                                                       : graph.edge_source_column};
 				}
 			}
 		}
@@ -4109,8 +4120,10 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		}
 		// An edge bound by an earlier stage already names this vertex's ID, so a scan of
 		// every vertex would only find rows that a fetch can read directly.
-		vector<pair<idx_t, string>> bound_edge_endpoint(match.binding_types.size(), {DConstants::INVALID_INDEX, string()});
-		if (csr_snapshot && csr_snapshot->HasVertexRowIds() && StringUtil::CIEquals(graph.vertex.ownership, "MANAGED")) {
+		vector<pair<idx_t, string>> bound_edge_endpoint(match.binding_types.size(),
+		                                                {DConstants::INVALID_INDEX, string()});
+		if (csr_snapshot && csr_snapshot->HasVertexRowIds() &&
+		    StringUtil::CIEquals(graph.vertex.ownership, "MANAGED")) {
 			for (const auto &pattern : stage.patterns) {
 				for (idx_t index = 1; index + 1 < pattern.elements.size(); index += 2) {
 					const auto &edge = pattern.elements[index];
@@ -4171,9 +4184,9 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 			for (const auto &endpoint : endpoint_joins) {
 				if ((component_ids[endpoint.edge] == left && component_ids[endpoint.vertex] == right) ||
 				    (component_ids[endpoint.edge] == right && component_ids[endpoint.vertex] == left)) {
-					conditions.push_back(
-					    Equal(Column(identities[endpoint.edge].table_alias, endpoint.column),
-					          Column(identities[endpoint.vertex].table_alias, identities[endpoint.vertex].column_name)));
+					conditions.push_back(Equal(
+					    Column(identities[endpoint.edge].table_alias, endpoint.column),
+					    Column(identities[endpoint.vertex].table_alias, identities[endpoint.vertex].column_name)));
 				}
 			}
 			if (conditions.empty()) {
@@ -4259,10 +4272,9 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						if (element.binding_index != binding_index)
 							continue;
 						for (const auto &label : StringUtil::Split(element.label, ';')) {
-							auto posting_selected =
-							    std::any_of(path.label_postings.begin(), path.label_postings.end(), [&](const string &posting) {
-								    return StringUtil::CIEquals(posting, label);
-							    });
+							auto posting_selected = std::any_of(
+							    path.label_postings.begin(), path.label_postings.end(),
+							    [&](const string &posting) { return StringUtil::CIEquals(posting, label); });
 							if (!label.empty() && !posting_selected && !typed_scan[binding_index])
 								filters.push_back(ElementHasLabel(identities[binding_index].table_alias, table, label));
 						}
@@ -4388,11 +4400,10 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					}
 				}
 			} else if (path.type == GqlBindingAccessPathType::CSR_EXPANSION) {
-				source = CsrExpansionTable(graph_name, identities[path.expansion_vertex_binding].table_alias,
-				                           identities[path.expansion_vertex_binding].column_name,
-				                           path.expansion_direction, path.edge_label,
-				                           identities[binding_index].table_alias,
-				                           required_neighbor_label(binding_index, path));
+				source = CsrExpansionTable(
+				    graph_name, identities[path.expansion_vertex_binding].table_alias,
+				    identities[path.expansion_vertex_binding].column_name, path.expansion_direction, path.edge_label,
+				    identities[binding_index].table_alias, required_neighbor_label(binding_index, path));
 			} else if (path.type == GqlBindingAccessPathType::CSR_EDGE_PROPERTY_EXPANSION) {
 				source = CsrEdgePropertyExpansionTable(
 				    graph, graph_name, identities[path.expansion_vertex_binding].table_alias,
@@ -4415,15 +4426,16 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						}
 					}
 				}
-				if (other == DConstants::INVALID_INDEX || !available[other] || !available[path.expansion_vertex_binding]) {
+				if (other == DConstants::INVALID_INDEX || !available[other] ||
+				    !available[path.expansion_vertex_binding]) {
 					throw NotImplementedException("ALL SHORTEST requires both endpoints bound by an earlier MATCH");
 				}
 				source = CsrAllShortestTable(graph_name,
 				                             Column(identities[path.expansion_vertex_binding].table_alias,
 				                                    identities[path.expansion_vertex_binding].column_name),
-				                             Column(identities[other].table_alias, identities[other].column_name), from_left,
-				                             path, search == GQL_PATH_SEARCH_ALL_STEPS, path_value_columns[binding_index],
-				                             identities[binding_index].table_alias);
+				                             Column(identities[other].table_alias, identities[other].column_name),
+				                             from_left, path, search == GQL_PATH_SEARCH_ALL_STEPS,
+				                             path_value_columns[binding_index], identities[binding_index].table_alias);
 				identities[binding_index].length_column = "__gql_length";
 				if (!path_value_columns[binding_index].empty()) {
 					identities[binding_index].values_column = "__gql_node_values";
@@ -4442,8 +4454,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						const auto right = pattern.elements[index + 1].binding_index;
 						const auto far = left == path.expansion_vertex_binding ? right : left;
 						if (far != path.expansion_vertex_binding && (available[far] || joined[far])) {
-							target = make_uniq<CastExpression>(LogicalType::UBIGINT,
-							                                   Column(identities[far].table_alias, identities[far].column_name));
+							target = make_uniq<CastExpression>(
+							    LogicalType::UBIGINT, Column(identities[far].table_alias, identities[far].column_name));
 						}
 					}
 				}
@@ -4491,10 +4503,9 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 			           bound_edge_endpoint[binding_index].first != DConstants::INVALID_INDEX &&
 			           !access_input.vertex_fetch_columns[binding_index].empty()) {
 				const auto &endpoint = bound_edge_endpoint[binding_index];
-				source = ElementFetchTable(graph_name, "vertex",
-				                           Column(identities[endpoint.first].table_alias, endpoint.second),
-				                           identities[binding_index].table_alias,
-				                           access_input.vertex_fetch_columns[binding_index]);
+				source = ElementFetchTable(
+				    graph_name, "vertex", Column(identities[endpoint.first].table_alias, endpoint.second),
+				    identities[binding_index].table_alias, access_input.vertex_fetch_columns[binding_index]);
 			} else {
 				const bool is_edge = match.binding_types[binding_index] == GqlPatternElementType::EDGE;
 				const auto &table = is_edge ? graph.edge : graph.vertex;
@@ -4526,8 +4537,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 					auto sel = make_uniq<SelectNode>();
 					sel->from_table = NamedTable(ext_seed_it->second.cte_name, "__gql_es");
 					sel->select_list.push_back(Aliased(seed_val(), out_col));
-					sel->where_clause =
-					    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, seed_val());
+					sel->where_clause = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, seed_val());
 					sel->modifiers.push_back(make_uniq<DistinctModifier>());
 					auto stmt = make_uniq<SelectStatement>();
 					stmt->node = std::move(sel);
@@ -4688,9 +4698,9 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 			for (const auto &label : stage_plan.bindings[binding_index].label_postings) {
 				auto alias = "gql_vertex_label_" + to_string(stage_index) + "_" + to_string(posting_index++);
 				vector<unique_ptr<ParsedExpression>> posting_conditions;
-				posting_conditions.push_back(Equal(
-				    Column(identities[binding_index].table_alias, identities[binding_index].column_name),
-				    Column(alias, "__gql_id")));
+				posting_conditions.push_back(
+				    Equal(Column(identities[binding_index].table_alias, identities[binding_index].column_name),
+				          Column(alias, "__gql_id")));
 				AppendJoin(result.source, CsrVerticesTable(graph_name, label, alias), JoinType::INNER,
 				           std::move(posting_conditions));
 			}
@@ -4753,12 +4763,14 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				if (!joined[edge.binding_index] || !joined[left.binding_index]) {
 					result.conditions.push_back(
 					    Equal(Column(edge_alias, edge.reverse ? graph.edge_target_column : graph.edge_source_column),
-					          Column(identities[left.binding_index].table_alias, identities[left.binding_index].column_name)));
+					          Column(identities[left.binding_index].table_alias,
+					                 identities[left.binding_index].column_name)));
 				}
 				if (!joined[edge.binding_index] || !joined[right.binding_index]) {
 					result.conditions.push_back(
 					    Equal(Column(edge_alias, edge.reverse ? graph.edge_source_column : graph.edge_target_column),
-					          Column(identities[right.binding_index].table_alias, identities[right.binding_index].column_name)));
+					          Column(identities[right.binding_index].table_alias,
+					                 identities[right.binding_index].column_name)));
 				}
 			}
 			// TRAIL uniqueness belongs to one path pattern. Independent
@@ -4793,8 +4805,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 				}
 				return string();
 			};
-			const bool typed = !graph.edge.label_is_list && graph.edge.static_labels.empty() &&
-			                   !graph.edge.label_column.empty();
+			const bool typed =
+			    !graph.edge.label_is_list && graph.edge.static_labels.empty() && !graph.edge.label_column.empty();
 			for (idx_t edge_index = 0; edge_index < path_edges.size(); edge_index++) {
 				for (idx_t prior = 0; prior < edge_index; prior++) {
 					const auto type = edge_type(path_edges[edge_index]), prior_type = edge_type(path_edges[prior]);
@@ -4834,9 +4846,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 			throw BinderException("GQL APPLY right side is not one MATCH stage");
 		}
 		auto result = self(self, node.child, available);
-		result.conditions.push_back(
-		    LowerExpression(match.predicates[node.payload], property_aliases, identities, GqlTypeId::BOOLEAN, &graph,
-		                    &match.binding_types));
+		result.conditions.push_back(LowerExpression(match.predicates[node.payload], property_aliases, identities,
+		                                            GqlTypeId::BOOLEAN, &graph, &match.binding_types));
 		return result;
 	};
 	auto stage_index_of_right = [&](auto &self, idx_t node_index) -> idx_t {
@@ -4952,9 +4963,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		}
 		case GqlLogicalOperatorType::FILTER: {
 			auto result = self(self, node.child);
-			result.filters.push_back(
-			    LowerExpression(match.predicates[node.payload], property_aliases, identities, GqlTypeId::BOOLEAN, &graph,
-		                    &match.binding_types));
+			result.filters.push_back(LowerExpression(match.predicates[node.payload], property_aliases, identities,
+			                                         GqlTypeId::BOOLEAN, &graph, &match.binding_types));
 			return result;
 		}
 		case GqlLogicalOperatorType::INNER_APPLY:
@@ -4992,8 +5002,7 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						continue;
 					}
 					for (idx_t b = 0; b < access_plan.stages[s].bindings.size(); b++) {
-						if (b < result.available.size() && result.available[b] &&
-						    access_plan.stages[s].introduced[b] &&
+						if (b < result.available.size() && result.available[b] && access_plan.stages[s].introduced[b] &&
 						    access_plan.stages[s].bindings[b].cardinality.rows != DConstants::INVALID_INDEX &&
 						    access_plan.stages[s].bindings[b].cardinality.rows <= 4096) {
 							has_selective_outer_anchor = true;
@@ -5068,9 +5077,8 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 						auto anchor_select = make_uniq<SelectNode>();
 						anchor_select->from_table = NamedTable(left_cte_name, "__gql_la");
 						anchor_select->select_list.push_back(Aliased(Column("__gql_la", lcol), "__gql_a"));
-						anchor_select->where_clause =
-						    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL,
-						                                  Column("__gql_la", lcol));
+						anchor_select->where_clause = make_uniq<OperatorExpression>(
+						    ExpressionType::OPERATOR_IS_NOT_NULL, Column("__gql_la", lcol));
 						anchor_select->modifiers.push_back(make_uniq<DistinctModifier>());
 						auto anchor_stmt = make_uniq<SelectStatement>();
 						anchor_stmt->node = std::move(anchor_select);
@@ -5160,15 +5168,17 @@ static unique_ptr<TableRef> TableBackedMatch(ClientContext &context, const strin
 		for (const auto &program : match.projections) {
 			for (idx_t node = 0; node < program.node_types.size(); node++) {
 				const auto type = static_cast<GqlExpressionType>(program.node_types[node]);
-				const bool is_label_fn = type == GqlExpressionType::FUNCTION &&
-				                         (program.values[node] == "__gql_labels" || program.values[node] == "__gql_type");
-				if (type != GqlExpressionType::PROPERTY_REFERENCE && type != GqlExpressionType::LABELED && !is_label_fn) {
+				const bool is_label_fn =
+				    type == GqlExpressionType::FUNCTION &&
+				    (program.values[node] == "__gql_labels" || program.values[node] == "__gql_type");
+				if (type != GqlExpressionType::PROPERTY_REFERENCE && type != GqlExpressionType::LABELED &&
+				    !is_label_fn) {
 					continue;
 				}
 				const auto binding = NumericCast<idx_t>(program.binding_indices[node]);
-				auto &access = property_aliases[PropertyKey(
-				    binding, (type == GqlExpressionType::LABELED || is_label_fn) ? GQL_LABEL_ACCESS
-				                                                                  : program.properties[node])];
+				auto &access = property_aliases[PropertyKey(binding, (type == GqlExpressionType::LABELED || is_label_fn)
+				                                                         ? GQL_LABEL_ACCESS
+				                                                         : program.properties[node])];
 				if (access.table_alias == union_alias || access.column_name.empty()) {
 					continue;
 				}
