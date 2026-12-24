@@ -5144,7 +5144,8 @@ struct ElementFetchLocalState : LocalTableFunctionState {
 	};
 
 	ColumnFetchState fetch_state;
-	vector<ColumnFetchState> part_fetch_states;
+	//! Held by pointer: a ColumnFetchState cannot be copied, and MSVC copies when a vector grows.
+	vector<unique_ptr<ColumnFetchState>> part_fetch_states;
 	vector<unique_ptr<DataChunk>> part_fetched_chunks;
 	vector<unique_ptr<DataChunk>> part_single_chunks;
 	vector<pair<row_t, sel_t>> requests;
@@ -5309,7 +5310,10 @@ static OperatorResultType ElementFetchFunction(ExecutionContext &context, TableF
 				auto &fetched = *local.part_fetched_chunks[p];
 				Vector rids(LogicalType::ROW_TYPE, data_ptr_cast(local.unique_row_ids.data()),
 				            local.unique_row_ids.size());
-				auto &part_fetch_state = local.part_fetch_states[p];
+				if (!local.part_fetch_states[p]) {
+					local.part_fetch_states[p] = make_uniq<ColumnFetchState>();
+				}
+				auto &part_fetch_state = *local.part_fetch_states[p];
 				storage.Fetch(transaction, fetched, p_storage_ids, rids, local.unique_row_ids.size(), part_fetch_state);
 				if (fetched.size() == local.unique_row_ids.size()) {
 					SelectionVector scatter_sel(group_count);
