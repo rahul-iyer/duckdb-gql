@@ -105,6 +105,10 @@ MATCH (a:E) WHERE a.id = 2000000 RETURN a.id
 ----
 2000000
 
+# A checkpoint rewrites the saved pages a few at a time.
+statement ok
+CHECKPOINT
+
 statement ok
 RESET memory_limit
 

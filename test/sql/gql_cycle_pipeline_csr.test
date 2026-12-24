@@ -4,6 +4,10 @@
 
 require duckgql
 
+# These are the plans of a pattern matched as a whole.
+statement ok
+SET gql_early_aggregation='never'
+
 statement ok
 SET threads=1
 

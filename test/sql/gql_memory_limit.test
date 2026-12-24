@@ -1,0 +1,98 @@
+# name: test/sql/gql_memory_limit.test
+# description: Graph structures count towards memory_limit, and queries without room for them run relationally
+# group: [gql]
+
+require duckgql
+
+load {TEST_DIR}/gql_memory_limit.db
+
+statement ok
+SET threads = 2
+
+statement ok
+SET temp_directory = '{TEST_DIR}/gql_memory_limit_temp'
+
+statement ok
+COPY (
+    SELECT i AS ":ID", 'P' AS ":LABEL" FROM range(1, 150001) t(i)
+) TO '{TEST_DIR}/gql_memory_vertices.csv' (FORMAT CSV, HEADER)
+
+statement ok
+COPY (
+    SELECT 1 + hash(i) % 150000 AS ":START_ID", 1 + hash(i, 2) % 150000 AS ":END_ID", 'K' AS ":TYPE"
+    FROM range(1500000) t(i)
+) TO '{TEST_DIR}/gql_memory_edges.csv' (FORMAT CSV, HEADER)
+
+statement ok
+CREATE GRAPH g ANY
+
+statement ok
+COPY GRAPH g FROM (
+    VERTICES '{TEST_DIR}/gql_memory_vertices.csv', EDGES '{TEST_DIR}/gql_memory_edges.csv'
+) FORMAT GRAPH
+
+statement ok
+CALL gql_build_csr('g')
+
+statement ok
+CHECKPOINT
+
+# The CSR takes 67 MB. Each limit gives the same answers: with typed slices, without room for them, and without
+# room for the CSR.
+foreach limit 8GB 100MB 60MB 40MB
+
+restart
+
+statement ok
+SET threads = 2
+
+statement ok
+SET temp_directory = '{TEST_DIR}/gql_memory_limit_temp'
+
+statement ok
+SET memory_limit = '{limit}'
+
+statement ok
+SESSION SET GRAPH g
+
+query I
+MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P) RETURN count(*) AS n
+----
+14999089
+
+query I
+MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P) WHERE element_id(a) = 5 RETURN count(DISTINCT element_id(c)) AS n
+----
+83
+
+query I
+MATCH (a:P)-[:K]->(b:P) WHERE NOT EXISTS { MATCH (b)-[:K]->(a) } RETURN count(*) AS n
+----
+1499897
+
+query II
+SELECT count(*), sum(component_size) FROM system.algo.wcc('g')
+----
+150000	22500000000
+
+endloop
+
+# What has no relational form fails with the memory it needed, and the connection stays usable.
+statement error
+SELECT count(*) FROM system.algo.k_core('g')
+----
+<REGEX>:.*Out of Memory Error: Projecting the graph for a GQL algorithm needs .* Raise memory_limit.*
+
+query I
+MATCH (a:P)-[:K]->(b:P) RETURN count(*) AS n
+----
+1500000
+
+# Nothing stays reserved once the limit is raised and the query is done.
+statement ok
+SET memory_limit = '8GB'
+
+query II
+SELECT count(*), max(core_number) FROM system.algo.k_core('g')
+----
+150000	14

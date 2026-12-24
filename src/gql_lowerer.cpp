@@ -6,8 +6,10 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/positional_reference_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
@@ -340,18 +342,29 @@ ParserExtensionPlanResult GqlLower(const GqlLogicalPlan &plan) {
 	vector<Value> ext_seed_ctes;
 	vector<Value> ext_seed_columns;
 	vector<Value> ext_seed_props;
+	vector<Value> ext_seed_sources;
 	for (const auto &seed : plan.external_seeds) {
 		if (!seed.cte_name.empty() && !seed.cte_column.empty()) {
 			ext_seed_bindings.emplace_back(Value::UBIGINT(seed.binding_index));
 			ext_seed_ctes.emplace_back(seed.cte_name);
 			ext_seed_columns.emplace_back(seed.cte_column);
 			ext_seed_props.emplace_back(seed.property_name);
+			// The row limit, then match and projection of each term.
+			vector<Value> source;
+			source.emplace_back(Value::UBIGINT(seed.source.limit));
+			for (const auto &term : seed.source.terms) {
+				source.emplace_back(Value::UBIGINT(term.match_id));
+				source.emplace_back(Value::UBIGINT(term.projection));
+			}
+			ext_seed_sources.emplace_back(Value::LIST(LogicalType::UBIGINT, std::move(source)));
 		}
 	}
 	result.parameters.emplace_back(Value::LIST(LogicalType::UBIGINT, std::move(ext_seed_bindings)));
 	result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(ext_seed_ctes)));
 	result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(ext_seed_columns)));
 	result.parameters.emplace_back(Value::LIST(LogicalType::VARCHAR, std::move(ext_seed_props)));
+	result.parameters.emplace_back(Value::LIST(LogicalType::LIST(LogicalType::UBIGINT), std::move(ext_seed_sources)));
+	result.parameters.emplace_back(Value::UBIGINT(plan.match_id));
 	return result;
 }
 
@@ -492,7 +505,10 @@ static shared_ptr<GqlBoundExpression> ExtractAggregateInputs(const shared_ptr<Gq
 	bool graph_input = type == GqlExpressionType::VARIABLE_REFERENCE || type == GqlExpressionType::PROPERTY_REFERENCE ||
 	                   type == GqlExpressionType::ELEMENT_ID || type == GqlExpressionType::LABELED ||
 	                   expression->result_type.id == GqlTypeId::PATH ||
-	                   (type == GqlExpressionType::FUNCTION && expression->function_name == "path_length");
+	                   (type == GqlExpressionType::FUNCTION &&
+	                    (expression->function_name == "path_length" || expression->function_name == "__gql_labels" ||
+	                     expression->function_name == "__gql_type" || expression->function_name == "__gql_keys" ||
+	                     expression->function_name == "__gql_properties"));
 	if (graph_input) {
 		auto program = GqlSerializeExpression(*expression);
 		idx_t index = 0;
@@ -617,9 +633,34 @@ static void AppendResultModifiers(QueryNode &root, bool distinct, const vector<G
 	}
 }
 
+static string ElementIdentity(GqlTypeId type) {
+	return type == GqlTypeId::NODE ? "vertex_id" : "edge_id";
+}
+
+//! The fields read of a node or edge column, its identity first, or none if more than those is read.
+static vector<string> ElementFields(const GqlBoundExpression &column, const vector<GqlColumnNeeds> &needs) {
+	if (column.expression_type != GqlExpressionType::VARIABLE_REFERENCE || column.binding_index >= needs.size() ||
+	    (column.result_type.id != GqlTypeId::NODE && column.result_type.id != GqlTypeId::EDGE)) {
+		return {};
+	}
+	const auto &read = needs[column.binding_index];
+	if (read.whole) {
+		return {};
+	}
+	const auto identity = ElementIdentity(column.result_type.id);
+	vector<string> result(read.fields.begin(), read.fields.end());
+	result.erase(std::remove_if(result.begin(), result.end(),
+	                            [&](const string &field) { return StringUtil::CIEquals(field, identity); }),
+	             result.end());
+	std::sort(result.begin(), result.end());
+	result.insert(result.begin(), identity);
+	return result;
+}
+
 //! Unnests each FOR list over the rows of the inner query, then filters, groups, orders,
 //! and projects the unnested rows.
-static unique_ptr<SQLStatement> LowerForSelect(const GqlForLowering &lowering, unique_ptr<SQLStatement> inner) {
+static unique_ptr<SQLStatement> LowerForSelect(const GqlForLowering &lowering, unique_ptr<SQLStatement> inner,
+                                               const vector<GqlColumnNeeds> &input_needs) {
 	auto rows = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(inner));
 	string alias = "__gql_for_rows_0";
 	if (lowering.previous) {
@@ -662,7 +703,7 @@ static unique_ptr<SQLStatement> LowerForSelect(const GqlForLowering &lowering, u
 			for (const auto &filter : lowering.optional_join_filters) {
 				auto part = GqlLowerProjectedExpression(*filter, lowering.input_names, "");
 				condition = condition ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-				                                                       std::move(condition), std::move(part))
+				                                                         std::move(condition), std::move(part))
 				                      : std::move(part);
 			}
 			join->condition = condition ? std::move(condition) : ConstantExpression::FromValue(Value(true));
@@ -720,8 +761,35 @@ static unique_ptr<SQLStatement> LowerForSelect(const GqlForLowering &lowering, u
 	for (const auto &projection : lowering.projections) {
 		auto expression = GqlLowerProjectedExpression(*projection.expression, lowering.input_names, alias);
 		if (has_aggregate && !ContainsAggregate(*projection.expression)) {
-			grouping_set.insert(ProjectionIndex(result->groups.group_expressions.size()));
-			result->groups.group_expressions.push_back(expression->Copy());
+			auto add_key = [&](unique_ptr<ParsedExpression> key) {
+				grouping_set.insert(ProjectionIndex(result->groups.group_expressions.size()));
+				result->groups.group_expressions.push_back(std::move(key));
+			};
+			auto fields = ElementFields(*projection.expression, input_needs);
+			if (fields.empty()) {
+				add_key(expression->Copy());
+			} else {
+				// Grouping by the fields and packing each group is cheaper than hashing packed values.
+				vector<unique_ptr<ParsedExpression>> packed;
+				for (const auto &field : fields) {
+					vector<unique_ptr<ParsedExpression>> arguments;
+					arguments.push_back(expression->Copy());
+					arguments.push_back(ConstantExpression::FromValue(Value(field)));
+					packed.push_back(make_uniq<FunctionExpression>("struct_extract", std::move(arguments)));
+					add_key(packed.back()->Copy());
+					packed.back()->SetAlias(Identifier(field));
+				}
+				auto element = make_uniq<CaseExpression>();
+				CaseCheck missing;
+				auto identity = packed[0]->Copy();
+				identity->ClearAlias();
+				missing.when_expr =
+				    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, std::move(identity));
+				missing.then_expr = ConstantExpression::FromValue(Value());
+				element->CaseChecksMutable().push_back(std::move(missing));
+				element->ElseMutable() = make_uniq<FunctionExpression>("struct_pack", std::move(packed));
+				expression = std::move(element);
+			}
 		}
 		expression->SetAlias(Identifier(projection.name));
 		result->select_list.push_back(std::move(expression));
@@ -755,19 +823,202 @@ static unique_ptr<SQLStatement> LowerForSelect(const GqlForLowering &lowering, u
 	return std::move(statement);
 }
 
-unique_ptr<SQLStatement> GqlLowerSelect(vector<GqlLogicalPlan> plans) {
+//! The one column a scalar expression over a query's columns reads, or an invalid index. A function of
+//! one column has no more distinct values than the column.
+static idx_t SingleColumn(const GqlBoundExpression &expression) {
+	idx_t result = expression.expression_type == GqlExpressionType::VARIABLE_REFERENCE ? expression.binding_index
+	                                                                                   : DConstants::INVALID_INDEX;
+	vector<shared_ptr<GqlBoundExpression>> children {expression.left, expression.right};
+	children.insert(children.end(), expression.arguments.begin(), expression.arguments.end());
+	for (const auto &child : children) {
+		if (!child || child->expression_type == GqlExpressionType::LITERAL) {
+			continue;
+		}
+		auto column = SingleColumn(*child);
+		if (column == DConstants::INVALID_INDEX || (result != DConstants::INVALID_INDEX && result != column)) {
+			return DConstants::INVALID_INDEX;
+		}
+		result = column;
+	}
+	return result;
+}
+
+static GqlColumnSource LimitedSource(GqlColumnSource source, bool has_limit, idx_t limit) {
+	if (has_limit) {
+		source.limit = MinValue<idx_t>(source.limit, limit);
+	}
+	return source;
+}
+
+//! Adds what an expression over a query's columns reads of each.
+static void AddNeeds(const GqlBoundExpression &expression, vector<GqlColumnNeeds> &needs) {
+	if (expression.expression_type == GqlExpressionType::VARIABLE_REFERENCE) {
+		if (expression.binding_index < needs.size()) {
+			needs[expression.binding_index].whole = true;
+		}
+		return;
+	}
+	if (expression.expression_type == GqlExpressionType::FUNCTION && expression.function_name == "struct_extract" &&
+	    expression.arguments.size() == 2 &&
+	    expression.arguments[0]->expression_type == GqlExpressionType::VARIABLE_REFERENCE &&
+	    expression.arguments[1]->expression_type == GqlExpressionType::LITERAL) {
+		const auto column = expression.arguments[0]->binding_index;
+		if (column < needs.size()) {
+			needs[column].fields.insert(expression.arguments[1]->literal.value);
+		}
+		return;
+	}
+	for (const auto &child : {expression.left, expression.right}) {
+		if (child) {
+			AddNeeds(*child, needs);
+		}
+	}
+	for (const auto &argument : expression.arguments) {
+		AddNeeds(*argument, needs);
+	}
+}
+
+//! What the lowering reads of each of its inputs, given what is read of its results.
+static vector<GqlColumnNeeds> InputNeeds(const GqlForLowering &lowering, const vector<GqlColumnNeeds> *needs) {
+	vector<GqlColumnNeeds> result(lowering.input_names.size());
+	for (const auto &item : lowering.items) {
+		AddNeeds(*item.list, result);
+	}
+	for (const auto &filters : {&lowering.filters, &lowering.optional_join_filters}) {
+		for (const auto &filter : *filters) {
+			AddNeeds(*filter, result);
+		}
+	}
+	for (idx_t index = 0; index < lowering.projections.size(); index++) {
+		const auto &expression = *lowering.projections[index].expression;
+		if (needs && index < needs->size() && expression.expression_type == GqlExpressionType::VARIABLE_REFERENCE &&
+		    expression.binding_index < result.size()) {
+			// The column passes through, so its reader's needs are the ones that count.
+			auto &input = result[expression.binding_index];
+			input.whole |= (*needs)[index].whole;
+			input.fields.insert((*needs)[index].fields.begin(), (*needs)[index].fields.end());
+			continue;
+		}
+		AddNeeds(expression, result);
+	}
+	return result;
+}
+
+//! The node or edge value of a variable with only its identity and the given properties, or null when
+//! the needs include more. Rows group, deduplicate, and order by it as they do by the whole value, since
+//! the identity comes first and determines the rest.
+static shared_ptr<GqlBoundExpression> NarrowElement(const GqlBoundExpression &element, const GqlColumnNeeds &needs) {
+	if (element.expression_type != GqlExpressionType::VARIABLE_REFERENCE ||
+	    element.binding_source != GqlBinding::Source::GRAPH ||
+	    (element.result_type.id != GqlTypeId::NODE && element.result_type.id != GqlTypeId::EDGE) || needs.whole) {
+		return nullptr;
+	}
+	const auto identity = ElementIdentity(element.result_type.id);
+	auto result = make_shared_ptr<GqlBoundExpression>();
+	result->expression_type = GqlExpressionType::FUNCTION;
+	result->function_name = "__gql_element";
+	result->result_type = {GqlTypeId::ELEMENT_ID, true};
+	result->source = element.source;
+	auto add_field = [&](const string &name, GqlExpressionType type, GqlTypeId type_id) {
+		auto label = make_shared_ptr<GqlBoundExpression>();
+		label->literal = {GqlLiteralType::STRING, name};
+		label->result_type = {GqlTypeId::STRING, false};
+		auto value = make_shared_ptr<GqlBoundExpression>();
+		value->expression_type = type;
+		value->binding_index = element.binding_index;
+		value->result_type = {type_id, true};
+		value->left = make_shared_ptr<GqlBoundExpression>(element);
+		if (type == GqlExpressionType::PROPERTY_REFERENCE) {
+			value->property = name;
+		}
+		result->arguments.push_back(std::move(label));
+		result->arguments.push_back(std::move(value));
+	};
+	add_field(identity, GqlExpressionType::ELEMENT_ID, GqlTypeId::ELEMENT_ID);
+	vector<string> fields(needs.fields.begin(), needs.fields.end());
+	std::sort(fields.begin(), fields.end());
+	for (const auto &field : fields) {
+		if (StringUtil::CIEquals(field, identity)) {
+			continue;
+		}
+		if (StringUtil::StartsWith(StringUtil::Lower(field), "__gql_") || result->arguments.size() > 200) {
+			return nullptr;
+		}
+		add_field(field, GqlExpressionType::PROPERTY_REFERENCE, GqlTypeId::PROPERTY_VALUE);
+	}
+	return result;
+}
+
+static void NarrowElements(GqlLogicalPlan &plan, const vector<GqlColumnNeeds> &needs) {
+	if (!plan.root || plan.root->type != GqlLogicalOperatorType::PROJECT) {
+		return;
+	}
+	auto project = make_shared_ptr<GqlLogicalProject>(plan.root->Cast<GqlLogicalProject>());
+	if (project->child && project->child->type == GqlLogicalOperatorType::CALL) {
+		return;
+	}
+	for (idx_t index = 0; index < MinValue<idx_t>(needs.size(), project->projections.size()); index++) {
+		if (auto narrow = NarrowElement(*project->projections[index].expression, needs[index])) {
+			project->projections[index].expression = std::move(narrow);
+		}
+	}
+	plan.root = std::move(project);
+}
+
+unique_ptr<SQLStatement> GqlLowerSelect(vector<GqlLogicalPlan> plans, vector<GqlColumnSource> *sources,
+                                        const vector<GqlColumnNeeds> *needs) {
 	if (plans.empty()) {
 		throw InternalException("GQL MATCH produced no native alternatives");
 	}
+	static atomic<uint64_t> next_match_id(1);
+	for (auto &plan : plans) {
+		if (plan.match_id == 0) {
+			plan.match_id = next_match_id.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	if (plans[0].for_lowering) {
-		auto lowering = plans[0].for_lowering;
+		auto lowering = make_shared_ptr<GqlForLowering>(*plans[0].for_lowering);
+		const auto input_needs = InputNeeds(*lowering, needs);
+		if (lowering->previous_plans) {
+			const auto first =
+			    lowering->input_names.size() - lowering->next_input_names.size() - 2 * lowering->items.size();
+			const vector<GqlColumnNeeds> previous_needs(
+			    input_needs.begin() + NumericCast<int64_t>(first),
+			    input_needs.begin() + NumericCast<int64_t>(first + lowering->next_input_names.size()));
+			lowering->next_sources.clear();
+			lowering->previous = GqlLowerSelect(*lowering->previous_plans, &lowering->next_sources, &previous_needs);
+			lowering->previous_plans.reset();
+		}
 		for (auto &plan : plans) {
 			if (!plan.for_lowering || plan.for_lowering->input_names != lowering->input_names) {
 				throw InternalException("GQL alternatives have inconsistent FOR inputs");
 			}
 			plan.for_lowering.reset();
 		}
+		vector<GqlColumnSource> inner_sources;
+		auto trace_sources = [&]() {
+			if (!sources) {
+				return;
+			}
+			// input_names holds the per-match inputs, the previous result's columns, and two names per item.
+			const auto inputs =
+			    lowering->input_names.size() - lowering->next_input_names.size() - 2 * lowering->items.size();
+			for (idx_t index = 0; index < lowering->visible_projection_count; index++) {
+				const auto &expression = *lowering->projections[index].expression;
+				GqlColumnSource source;
+				auto column = ContainsAggregate(expression) ? DConstants::INVALID_INDEX : SingleColumn(expression);
+				if (column != DConstants::INVALID_INDEX) {
+					if (column < inputs) {
+						source = column < inner_sources.size() ? inner_sources[column] : source;
+					} else if (column - inputs < lowering->next_sources.size()) {
+						source = lowering->next_sources[column - inputs];
+					}
+				}
+				sources->push_back(LimitedSource(std::move(source), lowering->has_limit, lowering->limit));
+			}
+		};
 		if (lowering->matchless) {
+			trace_sources();
 			auto row = make_uniq<SelectNode>();
 			auto marker = ConstantExpression::FromValue(Value::INTEGER(1));
 			marker->SetAlias(Identifier("__gql_for_row"));
@@ -775,7 +1026,7 @@ unique_ptr<SQLStatement> GqlLowerSelect(vector<GqlLogicalPlan> plans) {
 			row->from_table = make_uniq<EmptyTableRef>();
 			auto statement = make_uniq<SelectStatement>();
 			statement->node = std::move(row);
-			return LowerForSelect(*lowering, std::move(statement));
+			return LowerForSelect(*lowering, std::move(statement), input_needs);
 		}
 		if (lowering->previous && !lowering->matchless) {
 			bool any_external_seeds = false;
@@ -787,22 +1038,41 @@ unique_ptr<SQLStatement> GqlLowerSelect(vector<GqlLogicalPlan> plans) {
 			}
 			if (any_external_seeds) {
 				static atomic<uint64_t> next_cte_counter(0);
-				string cte_name = "__gql_next_cte_" + to_string(next_cte_counter.fetch_add(1, std::memory_order_relaxed));
+				string cte_name =
+				    "__gql_next_cte_" + to_string(next_cte_counter.fetch_add(1, std::memory_order_relaxed));
 				lowering->next_cte_name = cte_name;
 				for (auto &plan : plans) {
 					for (auto &seed : plan.external_seeds) {
 						if (seed.next_column_index < lowering->next_input_names.size()) {
 							seed.cte_name = cte_name;
 							seed.cte_column = lowering->next_input_names[seed.next_column_index];
+							if (seed.next_column_index < lowering->next_sources.size()) {
+								seed.source = lowering->next_sources[seed.next_column_index];
+							}
 						}
 					}
 				}
 			}
 		}
-		return LowerForSelect(*lowering, GqlLowerSelect(std::move(plans)));
+		auto rows = GqlLowerSelect(std::move(plans), &inner_sources, &input_needs);
+		trace_sources();
+		return LowerForSelect(*lowering, std::move(rows), input_needs);
+	}
+	for (auto &plan : plans) {
+		if (needs) {
+			NarrowElements(plan, *needs);
+		}
 	}
 	auto statement = make_uniq<SelectStatement>();
 	if (plans.size() == 1) {
+		const auto &project = plans[0].root->Cast<GqlLogicalProject>();
+		for (idx_t index = 0;
+		     sources && index < MinValue<idx_t>(project.visible_projection_count, project.projections.size());
+		     index++) {
+			GqlColumnSource source;
+			source.terms.push_back({plans[0].match_id, index});
+			sources->push_back(LimitedSource(std::move(source), project.has_limit, project.limit));
+		}
 		statement->node = LowerSelectNode(plans[0]);
 		return std::move(statement);
 	}
@@ -898,6 +1168,19 @@ unique_ptr<SQLStatement> GqlLowerSelect(vector<GqlLogicalPlan> plans) {
 			project.visible_projection_count = project.projections.size();
 			GqlOptimize(plan);
 		}
+	}
+
+	for (idx_t index = 0; sources && index < visible_count; index++) {
+		auto column = index;
+		if (has_aggregate) {
+			const auto &expression = *aggregate_expressions[index];
+			column = ContainsAggregate(expression) ? DConstants::INVALID_INDEX : SingleColumn(expression);
+		}
+		GqlColumnSource source;
+		for (idx_t plan = 0; column != DConstants::INVALID_INDEX && plan < plans.size(); plan++) {
+			source.terms.push_back({plans[plan].match_id, column});
+		}
+		sources->push_back(LimitedSource(std::move(source), has_limit, limit));
 	}
 
 	auto set_operation = make_uniq<SetOperationNode>();

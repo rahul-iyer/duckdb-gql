@@ -273,11 +273,26 @@ public:
 	vector<GqlType> output_types;
 };
 
+//! Where the values of a query's result column come from, so the statement reading them can ask how
+//! many distinct ones the planner expects. Each term is one projection of one MATCH alternative.
+struct GqlColumnSource {
+	struct Term {
+		uint64_t match_id;
+		idx_t projection;
+	};
+	//! Empty when the source is unknown.
+	vector<Term> terms;
+	//! The most rows the query returns, when it says so.
+	idx_t limit = DConstants::INVALID_INDEX;
+};
+
 //! The rows of a query with FOR or NEXT: the plan computes `input_names` per match, joined
 //! with the previous query's rows under NEXT, then each FOR
 //! level unnests its list over them, and the result is computed over the unnested rows.
 //! Variable references in these expressions index `input_names`, which ends with each
 //! level's value and 1-based ordinal columns.
+struct GqlLogicalPlan;
+
 struct GqlForLowering {
 	struct Item {
 		shared_ptr<GqlBoundExpression> list;
@@ -288,10 +303,14 @@ struct GqlForLowering {
 	//! NEXT: the previous query and the names its result columns take, which follow the
 	//! per-match inputs in input_names.
 	shared_ptr<SQLStatement> previous;
+	//! NEXT: the previous query's plans, lowered into `previous` once what this one reads of it is known.
+	shared_ptr<vector<GqlLogicalPlan>> previous_plans;
 	vector<string> next_input_names;
 	//! When non-empty, LowerForSelect materializes `previous` into a CTE with this name
 	//! so inner MATCH / OPTIONAL MATCH stages can semijoin/seed directly from it.
 	string next_cte_name;
+	//! What each column of `previous` comes from.
+	vector<GqlColumnSource> next_sources;
 	//! No MATCH: the rows start from one row, and the plan is never lowered.
 	bool matchless = false;
 	//! Single OPTIONAL MATCH after NEXT/WITH: previous LEFT JOIN inner ON optional_join_filters.
@@ -316,9 +335,12 @@ struct GqlExternalSeed {
 	string cte_column;
 	//! Empty means node-struct vertex_id join; non-empty means vertex property equality join.
 	string property_name;
+	GqlColumnSource source;
 };
 
 struct GqlLogicalPlan {
+	//! Names this MATCH's planner estimates for the statements that read its result.
+	uint64_t match_id = 0;
 	vector<GqlBinding> bindings;
 	vector<GqlExternalSeed> external_seeds;
 	shared_ptr<GqlLogicalOperator> root;

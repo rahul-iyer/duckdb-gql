@@ -1,7 +1,10 @@
 #include "gql_algorithms.hpp"
 
+#include "gql_analytics.hpp"
 #include "gql_catalog.hpp"
 #include "gql_csr.hpp"
+#include "gql_parallel.hpp"
+#include "gql_projection.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -12,7 +15,6 @@
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
-#include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
@@ -105,6 +107,16 @@ static const vector<GqlProcedureDefinition> &AlgorithmProcedures() {
 	      {"iterations", {GqlTypeId::INTEGER, false}},
 	      {"converged", {GqlTypeId::BOOLEAN, false}}}},
 	    {"algo",
+	     "personalized_pagerank",
+	     GqlProcedureInputMode::BATCH,
+	     {{"graph", {GqlTypeId::STRING, false}, GqlProcedureArgumentMode::CONFIGURATION},
+	      {"source", {GqlTypeId::ELEMENT_ID, false}, GqlProcedureArgumentMode::INPUT},
+	      {"vertex_label", {GqlTypeId::STRING, false}, GqlProcedureArgumentMode::CONFIGURATION, true}},
+	     {{"vertex_id", {GqlTypeId::ELEMENT_ID, false}},
+	      {"rank", {GqlTypeId::DOUBLE, false}},
+	      {"iterations", {GqlTypeId::INTEGER, false}},
+	      {"converged", {GqlTypeId::BOOLEAN, false}}}},
+	    {"algo",
 	     "wcc",
 	     GqlProcedureInputMode::NONE,
 	     {{"graph", {GqlTypeId::STRING, false}, GqlProcedureArgumentMode::CONFIGURATION},
@@ -120,37 +132,6 @@ static const vector<GqlProcedureDefinition> &AlgorithmProcedures() {
 	     {{"vertex_id", {GqlTypeId::ELEMENT_ID, false}},
 	      {"component_id", {GqlTypeId::ELEMENT_ID, false}},
 	      {"component_size", {GqlTypeId::INTEGER, false}}}},
-	    {"algo",
-	     "triangle_count",
-	     GqlProcedureInputMode::NONE,
-	     {{"graph", {GqlTypeId::STRING, false}, GqlProcedureArgumentMode::CONFIGURATION},
-	      {"vertex_label", {GqlTypeId::STRING, false}, GqlProcedureArgumentMode::CONFIGURATION, true}},
-	     {{"vertex_id", {GqlTypeId::ELEMENT_ID, false}},
-	      {"triangle_count", {GqlTypeId::INTEGER, false}},
-	      {"degree", {GqlTypeId::INTEGER, false}},
-	      {"local_clustering_coefficient", {GqlTypeId::DOUBLE, false}},
-	      {"global_triangle_count", {GqlTypeId::INTEGER, false}}}},
-	    {"algo",
-	     "lcc",
-	     GqlProcedureInputMode::NONE,
-	     {{"graph", {GqlTypeId::STRING, false}, GqlProcedureArgumentMode::CONFIGURATION},
-	      {"vertex_label", {GqlTypeId::STRING, false}, GqlProcedureArgumentMode::CONFIGURATION, true}},
-	     {{"vertex_id", {GqlTypeId::ELEMENT_ID, false}},
-	      {"degree", {GqlTypeId::INTEGER, false}},
-	      {"directed_neighbor_edge_count", {GqlTypeId::INTEGER, false}},
-	      {"local_clustering_coefficient", {GqlTypeId::DOUBLE, false}}}},
-	    {"algo",
-	     "louvain",
-	     GqlProcedureInputMode::NONE,
-	     {{"graph", {GqlTypeId::STRING, false}, GqlProcedureArgumentMode::CONFIGURATION},
-	      {"vertex_label", {GqlTypeId::STRING, false}, GqlProcedureArgumentMode::CONFIGURATION, true}},
-	     {{"vertex_id", {GqlTypeId::ELEMENT_ID, false}},
-	      {"community_id", {GqlTypeId::ELEMENT_ID, false}},
-	      {"community_size", {GqlTypeId::INTEGER, false}},
-	      {"modularity", {GqlTypeId::DOUBLE, false}},
-	      {"levels", {GqlTypeId::INTEGER, false}},
-	      {"iterations", {GqlTypeId::INTEGER, false}},
-	      {"converged", {GqlTypeId::BOOLEAN, false}}}},
 	    {"algo",
 	     "degree",
 	     GqlProcedureInputMode::NONE,
@@ -173,10 +154,12 @@ static const vector<GqlProcedureDefinition> &AlgorithmProcedures() {
 }
 
 const GqlProcedureDefinition *GqlFindProcedure(const string &procedure_namespace, const string &name) {
-	for (const auto &procedure : AlgorithmProcedures()) {
-		if (StringUtil::CIEquals(procedure.procedure_namespace, procedure_namespace) &&
-		    StringUtil::CIEquals(procedure.name, name)) {
-			return &procedure;
+	for (const auto *procedures : {&AlgorithmProcedures(), &GqlAnalyticsProcedures()}) {
+		for (const auto &procedure : *procedures) {
+			if (StringUtil::CIEquals(procedure.procedure_namespace, procedure_namespace) &&
+			    StringUtil::CIEquals(procedure.name, name)) {
+				return &procedure;
+			}
 		}
 	}
 	return nullptr;
@@ -344,7 +327,7 @@ static unique_ptr<FunctionData> SsspBind(ClientContext &context, TableFunctionBi
 	return result;
 }
 
-static uint32_t ResolveLabel(const GqlCsrSnapshot &snapshot, const string &label_name, bool &filter_label) {
+uint32_t GqlResolveCsrLabel(const GqlCsrSnapshot &snapshot, const string &label_name, bool &filter_label) {
 	filter_label = !label_name.empty();
 	if (!filter_label) {
 		return 0;
@@ -353,10 +336,9 @@ static uint32_t ResolveLabel(const GqlCsrSnapshot &snapshot, const string &label
 	return label == snapshot.label_ids.end() ? std::numeric_limits<uint32_t>::max() : label->second;
 }
 
-static vector<uint8_t> BuildVertexMask(const GqlCsrSnapshot &snapshot, const string &vertex_label,
-                                       idx_t &projected_count) {
+vector<uint8_t> GqlBuildVertexMask(const GqlCsrSnapshot &snapshot, const string &vertex_label, idx_t &projected_count) {
 	bool filter_label;
-	auto required_label = ResolveLabel(snapshot, vertex_label, filter_label);
+	auto required_label = GqlResolveCsrLabel(snapshot, vertex_label, filter_label);
 	if (!filter_label) {
 		projected_count = snapshot.vertex_ids.size();
 		return {};
@@ -524,6 +506,7 @@ struct WeightedSsspState : GlobalTableFunctionState {
 	// graphs with many parallel edges or repeated distance improvements.
 	vector<idx_t> heap;
 	vector<idx_t> positions;
+	GqlMemoryReservation memory;
 	idx_t start = 0;
 	idx_t target = 0;
 	idx_t settled_order = 0;
@@ -579,8 +562,8 @@ template <class VISITOR>
 static void VisitWeightedNeighbors(const WeightedSsspBindData &data, const WeightedSsspState &state, idx_t vertex,
                                    VISITOR &&visitor) {
 	auto &snapshot = *state.snapshot;
-	auto visit = [&](const GqlCsrArray<uint64_t> &offsets, const GqlCsrOrdinals &neighbors, const GqlCsrOrdinals &edge_ids,
-	                 const GqlCsrEdgeLabels &labels, const vector<double> &weights) {
+	auto visit = [&](const GqlCsrArray<uint64_t> &offsets, const GqlCsrOrdinals &neighbors,
+	                 const GqlCsrOrdinals &edge_ids, const GqlCsrEdgeLabels &labels, const vector<double> &weights) {
 		for (idx_t edge = offsets[vertex]; edge < offsets[vertex + 1]; edge++) {
 			auto neighbor = neighbors[edge];
 			if (!InVertexProjection(state.vertex_mask, neighbor) ||
@@ -605,12 +588,12 @@ static void InitializeWeightedSssp(ClientContext &context, const WeightedSsspBin
 	    context, data.graph_name, AlgorithmCsrCapabilities(data.direction, data.edge_label, data.vertex_label, true),
 	    nullptr, data.weight_property);
 	idx_t projected_count;
-	state.vertex_mask = BuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
+	state.vertex_mask = GqlBuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
 	state.start = RequireProjectedVertex(*state.snapshot, state.vertex_mask, data.start_vertex_id, "start");
 	if (data.has_target) {
 		state.target = RequireProjectedVertex(*state.snapshot, state.vertex_mask, data.target_vertex_id, "target");
 	}
-	state.required_label = ResolveLabel(*state.snapshot, data.edge_label, state.filter_label);
+	state.required_label = GqlResolveCsrLabel(*state.snapshot, data.edge_label, state.filter_label);
 	auto count = state.snapshot->vertex_ids.size();
 	// Validate the entire selected projection before emitting any row, including
 	// unreachable edges and calls that stop immediately at their target.
@@ -628,6 +611,7 @@ static void InitializeWeightedSssp(ClientContext &context, const WeightedSsspBin
 			});
 		}
 	}
+	state.memory.Grow(context, count * (5 * sizeof(uint64_t) + 1), "A weighted shortest path search");
 	state.distances.assign(count, std::numeric_limits<double>::infinity());
 	state.parents.assign(count, DConstants::INVALID_INDEX);
 	state.parent_edges.resize(count);
@@ -693,6 +677,12 @@ struct BfsState : GlobalTableFunctionState {
 	vector<uint8_t> visited;
 	vector<TraversalRow> queue;
 	idx_t head = 0;
+	//! The end of the level that `head` is in, and of the vertices whose neighbors are in the queue already.
+	idx_t level_end = 0;
+	idx_t expanded_end = 0;
+	//! While a level is expanded in parallel, the first of its vertices to reach each vertex.
+	vector<atomic<uint32_t>> claims;
+	GqlMemoryReservation memory;
 	idx_t visit_order = 0;
 	bool filter_label = false;
 	uint32_t required_label = 0;
@@ -708,17 +698,107 @@ static void InitializeBfs(ClientContext &context, const TraversalBindData &data,
 	state.snapshot = GqlGetOrBuildCsrSnapshot(
 	    context, data.graph_name, AlgorithmCsrCapabilities(data.direction, data.edge_label, data.vertex_label, true));
 	idx_t projected_count;
-	state.vertex_mask = BuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
+	state.vertex_mask = GqlBuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
 	auto start = RequireProjectedVertex(*state.snapshot, state.vertex_mask, data.start_vertex_id, "start");
 	state.has_target = data.has_target;
 	if (data.has_target) {
 		state.target = RequireProjectedVertex(*state.snapshot, state.vertex_mask, data.target_vertex_id, "target");
 	}
-	state.required_label = ResolveLabel(*state.snapshot, data.edge_label, state.filter_label);
+	state.required_label = GqlResolveCsrLabel(*state.snapshot, data.edge_label, state.filter_label);
 	state.visited.resize(state.snapshot->vertex_ids.size(), false);
 	state.visited[start] = true;
 	state.queue.push_back({start, 0, 0, 0, false});
 	state.initialized = true;
+}
+
+//! Counts what a search has allocated so far. It grows with what the search reaches, not with the graph.
+static void ReserveBfsMemory(ClientContext &context, BfsState &state) {
+	const auto bytes = state.visited.capacity() + state.queue.capacity() * sizeof(TraversalRow) +
+	                   state.claims.capacity() * sizeof(uint32_t);
+	if (bytes > state.memory.Bytes()) {
+		state.memory.Grow(context, bytes - state.memory.Bytes(), "A breadth-first search");
+	}
+}
+
+//! Puts the neighbors of a whole level in the queue, in parallel, if it has enough edges to be worth it. They
+//! end up in the same order, and with the same parents, as when its vertices are visited one after another.
+static void ExpandBfsLevel(ClientContext &context, const TraversalBindData &data, BfsState &state) {
+	static constexpr idx_t GRAIN = 256;
+	static constexpr uint64_t MINIMUM_EDGES = uint64_t(1) << 17;
+	static constexpr uint32_t UNCLAIMED = std::numeric_limits<uint32_t>::max();
+	const auto level_begin = state.head;
+	const auto level_size = state.queue.size() - level_begin;
+	auto &snapshot = *state.snapshot;
+	if (level_size < 2 * GRAIN || level_size >= UNCLAIMED || GqlParallelWorkers(context, level_size, GRAIN) == 1 ||
+	    state.queue[level_begin].depth >= data.max_depth) {
+		return;
+	}
+	uint64_t edges = 0;
+	for (idx_t index = level_begin; index < state.queue.size() && edges < MINIMUM_EDGES; index++) {
+		const auto vertex = state.queue[index].vertex;
+		if (data.direction != CsrDirection::IN) {
+			edges += snapshot.outgoing_offsets[vertex + 1] - snapshot.outgoing_offsets[vertex];
+		}
+		if (data.direction != CsrDirection::OUT) {
+			edges += snapshot.incoming_offsets[vertex + 1] - snapshot.incoming_offsets[vertex];
+		}
+	}
+	if (edges < MINIMUM_EDGES) {
+		return;
+	}
+	if (state.claims.empty()) {
+		vector<atomic<uint32_t>> claims(state.visited.size());
+		for (auto &claim : claims) {
+			claim.store(UNCLAIMED, std::memory_order_relaxed);
+		}
+		state.claims.swap(claims);
+		ReserveBfsMemory(context, state);
+	}
+	auto is_new = [&](idx_t vertex) {
+		return !state.visited[vertex] && InVertexProjection(state.vertex_mask, vertex);
+	};
+	GqlParallelFor(context, level_size, GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+		for (idx_t index = begin; index < end; index++) {
+			const auto claimant = static_cast<uint32_t>(index);
+			VisitNeighbors(snapshot, state.queue[level_begin + index].vertex, data.direction, state.filter_label,
+			               state.required_label, [&](idx_t neighbor, uint64_t) {
+				               if (is_new(neighbor)) {
+					               auto &claim = state.claims[neighbor];
+					               auto holder = claim.load(std::memory_order_relaxed);
+					               while (claimant < holder &&
+					                      !claim.compare_exchange_weak(holder, claimant, std::memory_order_relaxed)) {
+					               }
+				               }
+				               return true;
+			               });
+		}
+	});
+	vector<vector<TraversalRow>> found((level_size + GRAIN - 1) / GRAIN);
+	GqlParallelFor(context, level_size, GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+		auto &rows = found[begin / GRAIN];
+		for (idx_t index = begin; index < end; index++) {
+			const auto claimant = static_cast<uint32_t>(index);
+			const auto &row = state.queue[level_begin + index];
+			VisitNeighbors(snapshot, row.vertex, data.direction, state.filter_label, state.required_label,
+			               [&](idx_t neighbor, uint64_t edge_id) {
+				               auto &claim = state.claims[neighbor];
+				               if (is_new(neighbor) && claim.load(std::memory_order_relaxed) == claimant) {
+					               // Given up, so that a second edge to it does not count.
+					               claim.store(UNCLAIMED, std::memory_order_relaxed);
+					               rows.push_back({neighbor, row.depth + 1, row.vertex, edge_id, true});
+				               }
+				               return true;
+			               });
+		}
+	});
+	state.expanded_end = state.queue.size();
+	for (auto &rows : found) {
+		for (const auto &row : rows) {
+			state.visited[row.vertex] = true;
+		}
+		state.queue.insert(state.queue.end(), rows.begin(), rows.end());
+		vector<TraversalRow>().swap(rows);
+	}
 }
 
 static void BfsFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
@@ -733,13 +813,17 @@ static void BfsFunction(ClientContext &context, TableFunctionInput &input, DataC
 		if (context.IsInterrupted()) {
 			throw InterruptException();
 		}
+		if (state.head == state.level_end) {
+			state.level_end = state.queue.size();
+			ExpandBfsLevel(context, data, state);
+		}
 		auto row = state.queue[state.head++];
 		writer.Write(count++, *state.snapshot, row, state.visit_order++);
 		if (state.has_target && row.vertex == state.target) {
 			state.finished = true;
 			break;
 		}
-		if (row.depth >= data.max_depth) {
+		if (row.depth >= data.max_depth || state.head <= state.expanded_end) {
 			continue;
 		}
 		VisitNeighbors(*state.snapshot, row.vertex, data.direction, state.filter_label, state.required_label,
@@ -752,6 +836,7 @@ static void BfsFunction(ClientContext &context, TableFunctionInput &input, DataC
 			               return true;
 		               });
 	}
+	ReserveBfsMemory(context, state);
 	output.SetChildCardinality(count);
 }
 
@@ -771,6 +856,7 @@ struct DfsState : GlobalTableFunctionState {
 	vector<uint8_t> vertex_mask;
 	vector<uint8_t> visited;
 	vector<DfsFrame> stack;
+	GqlMemoryReservation memory;
 	TraversalRow start_row;
 	idx_t visit_order = 0;
 	bool filter_label = false;
@@ -823,13 +909,14 @@ static void InitializeDfs(ClientContext &context, const TraversalBindData &data,
 	state.snapshot = GqlGetOrBuildCsrSnapshot(
 	    context, data.graph_name, AlgorithmCsrCapabilities(data.direction, data.edge_label, data.vertex_label, true));
 	idx_t projected_count;
-	state.vertex_mask = BuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
+	state.vertex_mask = GqlBuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
 	auto start = RequireProjectedVertex(*state.snapshot, state.vertex_mask, data.start_vertex_id, "start");
 	state.has_target = data.has_target;
 	if (data.has_target) {
 		state.target = RequireProjectedVertex(*state.snapshot, state.vertex_mask, data.target_vertex_id, "target");
 	}
-	state.required_label = ResolveLabel(*state.snapshot, data.edge_label, state.filter_label);
+	state.required_label = GqlResolveCsrLabel(*state.snapshot, data.edge_label, state.filter_label);
+	state.memory.Grow(context, state.snapshot->vertex_ids.size(), "A depth-first search");
 	state.visited.resize(state.snapshot->vertex_ids.size(), false);
 	state.visited[start] = true;
 	state.start_row = {start, 0, 0, 0, false};
@@ -889,14 +976,43 @@ struct PageRankBindData : TableFunctionData {
 	double tolerance = 1e-8;
 	string edge_label;
 	string vertex_label;
+	//! Whether random jumps lead to the sources only, rather than to any vertex.
+	bool personalized = false;
+	vector<uint64_t> sources;
 };
 
-static unique_ptr<FunctionData> PageRankBind(ClientContext &, TableFunctionBindInput &input,
-                                             vector<LogicalType> &return_types, vector<Identifier> &names) {
-	if ((input.inputs.size() != 1 && input.inputs.size() != 2) || input.inputs[0].IsNull()) {
-		throw BinderException("GQL PageRank requires a graph name");
+static void ReadPageRankSources(const Value &input, vector<uint64_t> &sources) {
+	auto read = [&](const Value &value) {
+		auto id = value.DefaultTryCastAs(LogicalType::UBIGINT);
+		if (value.IsNull() || !id) {
+			throw BinderException("GQL personalized PageRank sources must be vertex IDs");
+		}
+		sources.push_back(id->GetValue<uint64_t>());
+	};
+	if (input.type().id() == LogicalTypeId::LIST && !input.IsNull()) {
+		for (const auto &value : ListValue::GetChildren(input)) {
+			read(value);
+		}
+	} else {
+		read(input);
+	}
+	if (sources.empty()) {
+		throw BinderException("GQL personalized PageRank requires at least one source vertex");
+	}
+}
+
+static unique_ptr<FunctionData> ReadPageRankBind(TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                                                 vector<Identifier> &names, bool personalized) {
+	const idx_t required = personalized ? 2 : 1;
+	if ((input.inputs.size() != required && input.inputs.size() != required + 1) || input.inputs[0].IsNull()) {
+		throw BinderException(personalized ? "GQL personalized PageRank requires a graph name and source vertex IDs"
+		                                   : "GQL PageRank requires a graph name");
 	}
 	auto result = make_uniq<PageRankBindData>();
+	result->personalized = personalized;
+	if (personalized) {
+		ReadPageRankSources(input.inputs[1], result->sources);
+	}
 	result->graph_name = input.inputs[0].GetValue<string>();
 	if (auto value = NamedParameter(input, "damping")) {
 		if (!value->IsNull()) {
@@ -918,7 +1034,7 @@ static unique_ptr<FunctionData> PageRankBind(ClientContext &, TableFunctionBindI
 		}
 	}
 	result->edge_label = ReadLabelParameter(input, "edge_label");
-	result->vertex_label = ReadVertexLabel(input, 1);
+	result->vertex_label = ReadVertexLabel(input, required);
 	if (result->graph_name.empty()) {
 		throw BinderException("GQL PageRank requires a graph name");
 	}
@@ -936,12 +1052,23 @@ static unique_ptr<FunctionData> PageRankBind(ClientContext &, TableFunctionBindI
 	return std::move(result);
 }
 
+static unique_ptr<FunctionData> PageRankBind(ClientContext &, TableFunctionBindInput &input,
+                                             vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return ReadPageRankBind(input, return_types, names, false);
+}
+
+static unique_ptr<FunctionData> PersonalizedPageRankBind(ClientContext &, TableFunctionBindInput &input,
+                                                         vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return ReadPageRankBind(input, return_types, names, true);
+}
+
 struct PageRankState : GlobalTableFunctionState {
 	bool initialized = false;
 	shared_ptr<const GqlCsrSnapshot> snapshot;
 	shared_ptr<GqlAlgorithmMetrics> metrics;
 	vector<uint8_t> vertex_mask;
 	vector<double> ranks;
+	GqlMemoryReservation memory;
 	idx_t iterations = 0;
 	bool converged = false;
 	idx_t offset = 0;
@@ -961,73 +1088,20 @@ static idx_t PageRankOutDegree(const GqlCsrSnapshot &snapshot, const vector<idx_
 	return snapshot.outgoing_degrees[vertex];
 }
 
-struct alignas(64) PageRankTaskResult {
+//! Vertices handed to a worker at a time. Few enough that hubs do not hold up an iteration.
+static constexpr idx_t PAGERANK_GRAIN = 4096;
+
+//! What a chunk of vertices adds to the sums of an iteration.
+struct PageRankSums {
 	double difference = 0;
 	double dangling_rank = 0;
-};
-
-class PageRankPullTask : public BaseExecutorTask {
-public:
-	PageRankPullTask(TaskExecutor &executor, const GqlCsrSnapshot &snapshot, const vector<uint8_t> &vertex_mask,
-	                 const vector<idx_t> &filtered_degrees, const vector<double> &ranks, vector<double> &next,
-	                 idx_t begin, idx_t end, bool filter_label, uint32_t required_label, double damping, double base,
-	                 PageRankTaskResult &result)
-	    : BaseExecutorTask(executor), snapshot(snapshot), vertex_mask(vertex_mask), filtered_degrees(filtered_degrees),
-	      ranks(ranks), next(next), begin(begin), end(end), filter_label(filter_label), required_label(required_label),
-	      damping(damping), base(base), result(result) {
-	}
-
-	void ExecuteTask() override {
-		for (idx_t target = begin; target < end; target++) {
-			if (!InVertexProjection(vertex_mask, target)) {
-				next[target] = 0;
-				continue;
-			}
-			double rank = base;
-			for (idx_t edge = snapshot.incoming_offsets[target]; edge < snapshot.incoming_offsets[target + 1]; edge++) {
-				if (filter_label && snapshot.incoming_label_ids[edge] != required_label) {
-					continue;
-				}
-				auto source = snapshot.incoming_neighbors[edge];
-				if (!InVertexProjection(vertex_mask, source)) {
-					continue;
-				}
-				auto degree = PageRankOutDegree(snapshot, filtered_degrees, source);
-				D_ASSERT(degree > 0);
-				rank += damping * ranks[source] / static_cast<double>(degree);
-			}
-			next[target] = rank;
-			result.difference += std::abs(rank - ranks[target]);
-			if (PageRankOutDegree(snapshot, filtered_degrees, target) == 0) {
-				result.dangling_rank += rank;
-			}
-		}
-	}
-
-	string TaskType() const override {
-		return "PageRankPullTask";
-	}
-
-private:
-	const GqlCsrSnapshot &snapshot;
-	const vector<uint8_t> &vertex_mask;
-	const vector<idx_t> &filtered_degrees;
-	const vector<double> &ranks;
-	vector<double> &next;
-	idx_t begin;
-	idx_t end;
-	bool filter_label;
-	uint32_t required_label;
-	double damping;
-	double base;
-	PageRankTaskResult &result;
 };
 
 static void ComputePageRank(ClientContext &context, const PageRankBindData &data, PageRankState &state) {
 	auto total_start = std::chrono::steady_clock::now();
 	state.metrics = make_shared_ptr<GqlAlgorithmMetrics>();
 	state.metrics->graph_name = data.graph_name;
-	state.metrics->algorithm = "pagerank";
+	state.metrics->algorithm = data.personalized ? "personalized_pagerank" : "pagerank";
 	auto csr_start = std::chrono::steady_clock::now();
 	auto available_threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
 	auto capabilities =
@@ -1041,8 +1115,22 @@ static void ComputePageRank(ClientContext &context, const PageRankBindData &data
 	auto initialization_start = std::chrono::steady_clock::now();
 	const auto vertex_count = state.snapshot->vertex_ids.size();
 	idx_t projected_count;
-	state.vertex_mask = BuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
+	state.vertex_mask = GqlBuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
+	GqlMemoryReservation scratch;
+	state.memory.Grow(context, vertex_count * sizeof(double), "Computing PageRank");
+	scratch.Grow(context, vertex_count * (2 * sizeof(double) + sizeof(idx_t)), "Computing PageRank");
 	state.ranks.assign(vertex_count, 0.0);
+	vector<idx_t> sources;
+	for (const auto source : data.sources) {
+		sources.push_back(RequireProjectedVertex(*state.snapshot, state.vertex_mask, source, "source"));
+	}
+	std::sort(sources.begin(), sources.end());
+	sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
+	if (data.personalized && sources.empty()) {
+		// CALL with no source row has nothing to rank by.
+		state.ranks.clear();
+		projected_count = 0;
+	}
 	if (projected_count == 0) {
 		state.converged = true;
 		state.initialized = true;
@@ -1053,25 +1141,31 @@ static void ComputePageRank(ClientContext &context, const PageRankBindData &data
 		return;
 	}
 	bool filter_label;
-	auto required_label = ResolveLabel(*state.snapshot, data.edge_label, filter_label);
+	auto required_label = GqlResolveCsrLabel(*state.snapshot, data.edge_label, filter_label);
 	vector<idx_t> filtered_degrees;
 	if (!state.vertex_mask.empty() || filter_label) {
 		filtered_degrees.assign(vertex_count, 0);
 		if (state.snapshot->capabilities & GQL_CSR_INCOMING) {
-			for (idx_t target = 0; target < vertex_count; target++) {
-				if (!InVertexProjection(state.vertex_mask, target)) {
-					continue;
-				}
-				for (idx_t edge = state.snapshot->incoming_offsets[target];
-				     edge < state.snapshot->incoming_offsets[target + 1]; edge++) {
-					if (filter_label && state.snapshot->incoming_label_ids[edge] != required_label) {
+			vector<atomic<idx_t>> counts(vertex_count);
+			GqlParallelFor(context, vertex_count, PAGERANK_GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+				for (idx_t target = begin; target < end; target++) {
+					if (!InVertexProjection(state.vertex_mask, target)) {
 						continue;
 					}
-					auto source = state.snapshot->incoming_neighbors[edge];
-					if (InVertexProjection(state.vertex_mask, source)) {
-						filtered_degrees[source]++;
+					for (idx_t edge = state.snapshot->incoming_offsets[target];
+					     edge < state.snapshot->incoming_offsets[target + 1]; edge++) {
+						if (filter_label && state.snapshot->incoming_label_ids[edge] != required_label) {
+							continue;
+						}
+						auto source = state.snapshot->incoming_neighbors[edge];
+						if (InVertexProjection(state.vertex_mask, source)) {
+							counts[source].fetch_add(1, std::memory_order_relaxed);
+						}
 					}
 				}
+			});
+			for (idx_t source = 0; source < vertex_count; source++) {
+				filtered_degrees[source] = counts[source].load(std::memory_order_relaxed);
 			}
 		} else {
 			for (idx_t source = 0; source < vertex_count; source++) {
@@ -1089,43 +1183,55 @@ static void ComputePageRank(ClientContext &context, const PageRankBindData &data
 		}
 	}
 
+	// Where random jumps and the rank of vertices without outgoing edges go, in equal parts.
+	const auto jump_targets = static_cast<double>(data.personalized ? sources.size() : projected_count);
+	vector<uint8_t> source_mask;
+	if (data.personalized) {
+		source_mask.assign(vertex_count, 0);
+		for (const auto source : sources) {
+			source_mask[source] = 1;
+		}
+	}
+	auto is_jump_target = [&](idx_t vertex) {
+		return data.personalized ? source_mask[vertex] != 0 : InVertexProjection(state.vertex_mask, vertex);
+	};
 	double dangling_rank = 0;
 	for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-		if (InVertexProjection(state.vertex_mask, vertex)) {
-			state.ranks[vertex] = 1.0 / static_cast<double>(projected_count);
+		if (is_jump_target(vertex)) {
+			state.ranks[vertex] = 1.0 / jump_targets;
 			if (PageRankOutDegree(*state.snapshot, filtered_degrees, vertex) == 0) {
 				dangling_rank += state.ranks[vertex];
 			}
 		}
 	}
-	auto task_count = vertex_count < 32768 ? idx_t(1) : MinValue<idx_t>(available_threads, vertex_count);
-	state.metrics->worker_count = MaxValue<idx_t>(task_count, 1);
+	state.metrics->worker_count = GqlParallelWorkers(context, vertex_count, PAGERANK_GRAIN);
 	state.metrics->initialization_seconds = ElapsedSeconds(initialization_start);
 	vector<double> next(vertex_count, 0.0);
-	vector<PageRankTaskResult> task_results(state.metrics->worker_count);
+	// What each vertex passes along every outgoing edge.
+	vector<double> shares(vertex_count, 0.0);
+	// Kept per chunk and added up in order, so that rounding does not depend on the number of threads.
+	vector<PageRankSums> sums((vertex_count + PAGERANK_GRAIN - 1) / PAGERANK_GRAIN);
 	auto iteration_start = std::chrono::steady_clock::now();
 	for (idx_t iteration = 1; iteration <= data.max_iterations; iteration++) {
-		if (context.IsInterrupted()) {
-			throw InterruptException();
-		}
-		auto base = (1.0 - data.damping) / static_cast<double>(projected_count) +
-		            data.damping * dangling_rank / static_cast<double>(projected_count);
-		for (auto &result : task_results) {
-			result = PageRankTaskResult();
-		}
-		if (state.metrics->worker_count == 1 && (state.snapshot->capabilities & GQL_CSR_OUTGOING)) {
-			std::fill(next.begin(), next.end(), 0.0);
+		const auto base = (1.0 - data.damping) / jump_targets + data.damping * dangling_rank / jump_targets;
+		GqlParallelFor(context, vertex_count, PAGERANK_GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+			for (idx_t vertex = begin; vertex < end; vertex++) {
+				const auto degree = PageRankOutDegree(*state.snapshot, filtered_degrees, vertex);
+				shares[vertex] = degree == 0 ? 0.0 : data.damping * state.ranks[vertex] / static_cast<double>(degree);
+			}
+		});
+		const bool push = !(state.snapshot->capabilities & GQL_CSR_INCOMING);
+		if (push) {
 			for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-				if (InVertexProjection(state.vertex_mask, vertex)) {
-					next[vertex] = base;
-				}
+				next[vertex] = is_jump_target(vertex) ? base : 0.0;
 			}
 			for (idx_t source = 0; source < vertex_count; source++) {
-				auto degree = PageRankOutDegree(*state.snapshot, filtered_degrees, source);
-				if (degree == 0) {
+				if (source % PAGERANK_GRAIN == 0 && context.IsInterrupted()) {
+					throw InterruptException();
+				}
+				if (shares[source] == 0.0) {
 					continue;
 				}
-				auto contribution = data.damping * state.ranks[source] / static_cast<double>(degree);
 				for (idx_t edge = state.snapshot->outgoing_offsets[source];
 				     edge < state.snapshot->outgoing_offsets[source + 1]; edge++) {
 					if (filter_label && state.snapshot->outgoing_label_ids[edge] != required_label) {
@@ -1133,40 +1239,40 @@ static void ComputePageRank(ClientContext &context, const PageRankBindData &data
 					}
 					auto target = state.snapshot->outgoing_neighbors[edge];
 					if (InVertexProjection(state.vertex_mask, target)) {
-						next[target] += contribution;
+						next[target] += shares[source];
 					}
 				}
 			}
-			for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-				if (!InVertexProjection(state.vertex_mask, vertex)) {
+		}
+		GqlParallelFor(context, vertex_count, PAGERANK_GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+			PageRankSums sum;
+			for (idx_t target = begin; target < end; target++) {
+				if (!InVertexProjection(state.vertex_mask, target)) {
 					continue;
 				}
-				task_results[0].difference += std::abs(next[vertex] - state.ranks[vertex]);
-				if (PageRankOutDegree(*state.snapshot, filtered_degrees, vertex) == 0) {
-					task_results[0].dangling_rank += next[vertex];
+				if (!push) {
+					// Vertices outside of the projection have no share to pass on.
+					double rank = is_jump_target(target) ? base : 0.0;
+					for (idx_t edge = state.snapshot->incoming_offsets[target];
+					     edge < state.snapshot->incoming_offsets[target + 1]; edge++) {
+						if (!filter_label || state.snapshot->incoming_label_ids[edge] == required_label) {
+							rank += shares[state.snapshot->incoming_neighbors[edge]];
+						}
+					}
+					next[target] = rank;
+				}
+				sum.difference += std::abs(next[target] - state.ranks[target]);
+				if (PageRankOutDegree(*state.snapshot, filtered_degrees, target) == 0) {
+					sum.dangling_rank += next[target];
 				}
 			}
-		} else if (state.metrics->worker_count == 1) {
-			TaskExecutor executor(context);
-			PageRankPullTask task(executor, *state.snapshot, state.vertex_mask, filtered_degrees, state.ranks, next, 0,
-			                      vertex_count, filter_label, required_label, data.damping, base, task_results[0]);
-			task.ExecuteTask();
-		} else {
-			TaskExecutor executor(context);
-			for (idx_t task_index = 0; task_index < state.metrics->worker_count; task_index++) {
-				auto begin = vertex_count * task_index / state.metrics->worker_count;
-				auto end = vertex_count * (task_index + 1) / state.metrics->worker_count;
-				executor.ScheduleTask(make_uniq<PageRankPullTask>(
-				    executor, *state.snapshot, state.vertex_mask, filtered_degrees, state.ranks, next, begin, end,
-				    filter_label, required_label, data.damping, base, task_results[task_index]));
-			}
-			executor.WorkOnTasks();
-		}
+			sums[begin / PAGERANK_GRAIN] = sum;
+		});
 		double difference = 0;
 		dangling_rank = 0;
-		for (const auto &result : task_results) {
-			difference += result.difference;
-			dangling_rank += result.dangling_rank;
+		for (const auto &sum : sums) {
+			difference += sum.difference;
+			dangling_rank += sum.dangling_rank;
 		}
 		state.ranks.swap(next);
 		state.iterations = iteration;
@@ -1257,6 +1363,7 @@ struct ComponentState : GlobalTableFunctionState {
 	vector<uint8_t> vertex_mask;
 	vector<uint64_t> component_ids;
 	vector<idx_t> component_sizes;
+	GqlMemoryReservation memory;
 	idx_t offset = 0;
 };
 
@@ -1264,17 +1371,41 @@ static unique_ptr<GlobalTableFunctionState> ComponentInit(ClientContext &, Table
 	return make_uniq<ComponentState>();
 }
 
-static idx_t FindComponentRoot(vector<idx_t> &parents, idx_t vertex) {
-	auto root = vertex;
-	while (parents[root] != root) {
-		root = parents[root];
+//! Vertices handed to a worker at a time where the work per vertex is its degree.
+static constexpr idx_t EDGE_GRAIN = 1024;
+
+//! The root of a vertex's tree, halving the path to it. Parents only ever come earlier, so this ends whatever
+//! other workers do.
+static idx_t FindComponentRoot(vector<atomic<idx_t>> &parents, idx_t vertex) {
+	while (true) {
+		auto parent = parents[vertex].load(std::memory_order_relaxed);
+		if (parent == vertex) {
+			return vertex;
+		}
+		const auto grandparent = parents[parent].load(std::memory_order_relaxed);
+		if (parent != grandparent) {
+			parents[vertex].compare_exchange_weak(parent, grandparent, std::memory_order_relaxed);
+		}
+		vertex = grandparent;
 	}
-	while (parents[vertex] != vertex) {
-		auto parent = parents[vertex];
-		parents[vertex] = root;
-		vertex = parent;
+}
+
+//! Joins two trees by hanging the later root under the earlier one.
+static void JoinComponents(vector<atomic<idx_t>> &parents, idx_t left, idx_t right) {
+	while (true) {
+		left = FindComponentRoot(parents, left);
+		right = FindComponentRoot(parents, right);
+		if (left == right) {
+			return;
+		}
+		if (left < right) {
+			std::swap(left, right);
+		}
+		auto expected = left;
+		if (parents[left].compare_exchange_strong(expected, right, std::memory_order_relaxed)) {
+			return;
+		}
 	}
-	return root;
 }
 
 static void ComputeWcc(ClientContext &context, const GraphAlgorithmBindData &data, ComponentState &state) {
@@ -1282,40 +1413,36 @@ static void ComputeWcc(ClientContext &context, const GraphAlgorithmBindData &dat
 	    context, data.graph_name, AlgorithmCsrCapabilities(CsrDirection::OUT, data.edge_label, data.vertex_label));
 	const auto vertex_count = state.snapshot->vertex_ids.size();
 	idx_t projected_count;
-	state.vertex_mask = BuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
-	vector<idx_t> parents(vertex_count);
-	vector<idx_t> sizes(vertex_count, 1);
+	state.vertex_mask = GqlBuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
+	GqlMemoryReservation scratch;
+	state.memory.Grow(context, vertex_count * 2 * sizeof(uint64_t), "Finding connected components");
+	scratch.Grow(context, vertex_count * 3 * sizeof(uint64_t), "Finding connected components");
+	vector<atomic<idx_t>> parents(vertex_count);
 	for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-		parents[vertex] = vertex;
+		parents[vertex].store(vertex, std::memory_order_relaxed);
 	}
 	bool filter_label;
-	auto required_label = ResolveLabel(*state.snapshot, data.edge_label, filter_label);
-	for (idx_t source = 0; source < vertex_count; source++) {
-		if (!InVertexProjection(state.vertex_mask, source)) {
-			continue;
-		}
-		if (context.IsInterrupted()) {
-			throw InterruptException();
-		}
-		VisitRange(state.snapshot->outgoing_offsets, state.snapshot->outgoing_neighbors,
-		           state.snapshot->outgoing_edge_ids, state.snapshot->outgoing_label_ids, source, filter_label,
-		           required_label, [&](idx_t target, uint64_t) {
-			           if (!InVertexProjection(state.vertex_mask, target)) {
+	auto required_label = GqlResolveCsrLabel(*state.snapshot, data.edge_label, filter_label);
+	GqlParallelFor(context, vertex_count, EDGE_GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+		for (idx_t source = begin; source < end; source++) {
+			if (!InVertexProjection(state.vertex_mask, source)) {
+				continue;
+			}
+			VisitRange(state.snapshot->outgoing_offsets, state.snapshot->outgoing_neighbors,
+			           state.snapshot->outgoing_edge_ids, state.snapshot->outgoing_label_ids, source, filter_label,
+			           required_label, [&](idx_t target, uint64_t) {
+				           if (InVertexProjection(state.vertex_mask, target)) {
+					           JoinComponents(parents, source, target);
+				           }
 				           return true;
-			           }
-			           auto source_root = FindComponentRoot(parents, source);
-			           auto target_root = FindComponentRoot(parents, target);
-			           if (source_root == target_root) {
-				           return true;
-			           }
-			           if (sizes[source_root] < sizes[target_root]) {
-				           std::swap(source_root, target_root);
-			           }
-			           parents[target_root] = source_root;
-			           sizes[source_root] += sizes[target_root];
-			           return true;
-		           });
-	}
+			           });
+		}
+	});
+	GqlParallelFor(context, vertex_count, EDGE_GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+		for (idx_t vertex = begin; vertex < end; vertex++) {
+			parents[vertex].store(FindComponentRoot(parents, vertex), std::memory_order_relaxed);
+		}
+	});
 
 	vector<uint64_t> minimum_ids(vertex_count, std::numeric_limits<uint64_t>::max());
 	vector<idx_t> component_sizes(vertex_count, 0);
@@ -1323,20 +1450,19 @@ static void ComputeWcc(ClientContext &context, const GraphAlgorithmBindData &dat
 		if (!InVertexProjection(state.vertex_mask, vertex)) {
 			continue;
 		}
-		auto root = FindComponentRoot(parents, vertex);
+		const auto root = parents[vertex].load(std::memory_order_relaxed);
 		minimum_ids[root] = MinValue<uint64_t>(minimum_ids[root], state.snapshot->vertex_ids[vertex]);
 		component_sizes[root]++;
 	}
 	state.component_ids.resize(vertex_count);
 	state.component_sizes.resize(vertex_count);
-	for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-		if (!InVertexProjection(state.vertex_mask, vertex)) {
-			continue;
+	GqlParallelFor(context, vertex_count, EDGE_GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+		for (idx_t vertex = begin; vertex < end; vertex++) {
+			const auto root = parents[vertex].load(std::memory_order_relaxed);
+			state.component_ids[vertex] = minimum_ids[root];
+			state.component_sizes[vertex] = component_sizes[root];
 		}
-		auto root = FindComponentRoot(parents, vertex);
-		state.component_ids[vertex] = minimum_ids[root];
-		state.component_sizes[vertex] = component_sizes[root];
-	}
+	});
 	state.initialized = true;
 }
 
@@ -1351,9 +1477,12 @@ static void ComputeScc(ClientContext &context, const GraphAlgorithmBindData &dat
 	    context, data.graph_name, AlgorithmCsrCapabilities(CsrDirection::BOTH, data.edge_label, data.vertex_label));
 	const auto vertex_count = state.snapshot->vertex_ids.size();
 	idx_t projected_count;
-	state.vertex_mask = BuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
+	state.vertex_mask = GqlBuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
 	bool filter_label;
-	auto required_label = ResolveLabel(*state.snapshot, data.edge_label, filter_label);
+	auto required_label = GqlResolveCsrLabel(*state.snapshot, data.edge_label, filter_label);
+	GqlMemoryReservation scratch;
+	state.memory.Grow(context, vertex_count * 2 * sizeof(uint64_t), "Finding strongly connected components");
+	scratch.Grow(context, vertex_count * (1 + 3 * sizeof(uint64_t)), "Finding strongly connected components");
 	vector<uint8_t> visited(vertex_count, false);
 	vector<idx_t> finish_order;
 	finish_order.reserve(vertex_count);
@@ -1470,735 +1599,6 @@ static void SccFunction(ClientContext &context, TableFunctionInput &input, DataC
 	WriteComponentRows(state, output);
 }
 
-static unique_ptr<FunctionData> TriangleCountBind(ClientContext &, TableFunctionBindInput &input,
-                                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto result = ReadGraphAlgorithmBind(input, "triangle count");
-	names = {"vertex_id", "triangle_count", "degree", "local_clustering_coefficient", "global_triangle_count"};
-	return_types = {LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::DOUBLE,
-	                LogicalType::UBIGINT};
-	return std::move(result);
-}
-
-struct TriangleCountState : GlobalTableFunctionState {
-	bool initialized = false;
-	shared_ptr<const GqlCsrSnapshot> snapshot;
-	vector<uint8_t> vertex_mask;
-	vector<idx_t> triangle_counts;
-	vector<idx_t> degrees;
-	idx_t global_triangle_count = 0;
-	idx_t offset = 0;
-};
-
-static unique_ptr<GlobalTableFunctionState> TriangleCountInit(ClientContext &, TableFunctionInitInput &) {
-	return make_uniq<TriangleCountState>();
-}
-
-static void ComputeTriangleCounts(ClientContext &context, const GraphAlgorithmBindData &data,
-                                  TriangleCountState &state) {
-	state.snapshot = GqlGetOrBuildCsrSnapshot(
-	    context, data.graph_name, AlgorithmCsrCapabilities(CsrDirection::OUT, data.edge_label, data.vertex_label));
-	const auto vertex_count = state.snapshot->vertex_ids.size();
-	idx_t projected_count;
-	state.vertex_mask = BuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
-	bool filter_label;
-	auto required_label = ResolveLabel(*state.snapshot, data.edge_label, filter_label);
-
-	vector<std::pair<idx_t, idx_t>> undirected_edges;
-	undirected_edges.reserve(state.snapshot->outgoing_neighbors.size());
-	for (idx_t source = 0; source < vertex_count; source++) {
-		if (!InVertexProjection(state.vertex_mask, source)) {
-			continue;
-		}
-		if (context.IsInterrupted()) {
-			throw InterruptException();
-		}
-		for (idx_t offset = state.snapshot->outgoing_offsets[source];
-		     offset < state.snapshot->outgoing_offsets[source + 1]; offset++) {
-			if (filter_label && state.snapshot->outgoing_label_ids[offset] != required_label) {
-				continue;
-			}
-			auto target = state.snapshot->outgoing_neighbors[offset];
-			if (source == target || !InVertexProjection(state.vertex_mask, target)) {
-				continue;
-			}
-			undirected_edges.emplace_back(MinValue<idx_t>(source, target), MaxValue<idx_t>(source, target));
-		}
-	}
-	std::sort(undirected_edges.begin(), undirected_edges.end());
-	undirected_edges.erase(std::unique(undirected_edges.begin(), undirected_edges.end()), undirected_edges.end());
-
-	state.degrees.assign(vertex_count, 0);
-	for (const auto &edge : undirected_edges) {
-		state.degrees[edge.first]++;
-		state.degrees[edge.second]++;
-	}
-	vector<idx_t> forward_degrees(vertex_count, 0);
-	auto is_lower_rank = [&](idx_t left, idx_t right) {
-		return state.degrees[left] < state.degrees[right] ||
-		       (state.degrees[left] == state.degrees[right] && left < right);
-	};
-	for (const auto &edge : undirected_edges) {
-		auto source = is_lower_rank(edge.first, edge.second) ? edge.first : edge.second;
-		forward_degrees[source]++;
-	}
-	vector<idx_t> forward_offsets(vertex_count + 1, 0);
-	for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-		forward_offsets[vertex + 1] = forward_offsets[vertex] + forward_degrees[vertex];
-	}
-	vector<idx_t> forward_neighbors(undirected_edges.size());
-	auto cursors = forward_offsets;
-	for (const auto &edge : undirected_edges) {
-		auto source = is_lower_rank(edge.first, edge.second) ? edge.first : edge.second;
-		auto target = source == edge.first ? edge.second : edge.first;
-		forward_neighbors[cursors[source]++] = target;
-	}
-	undirected_edges.clear();
-	undirected_edges.shrink_to_fit();
-
-	state.triangle_counts.assign(vertex_count, 0);
-	const auto unmarked = std::numeric_limits<idx_t>::max();
-	vector<idx_t> markers(vertex_count, unmarked);
-	for (idx_t source = 0; source < vertex_count; source++) {
-		if (!InVertexProjection(state.vertex_mask, source)) {
-			continue;
-		}
-		if (context.IsInterrupted()) {
-			throw InterruptException();
-		}
-		for (idx_t offset = forward_offsets[source]; offset < forward_offsets[source + 1]; offset++) {
-			markers[forward_neighbors[offset]] = source;
-		}
-		for (idx_t offset = forward_offsets[source]; offset < forward_offsets[source + 1]; offset++) {
-			auto middle = forward_neighbors[offset];
-			for (idx_t middle_offset = forward_offsets[middle]; middle_offset < forward_offsets[middle + 1];
-			     middle_offset++) {
-				auto target = forward_neighbors[middle_offset];
-				if (markers[target] != source) {
-					continue;
-				}
-				state.triangle_counts[source]++;
-				state.triangle_counts[middle]++;
-				state.triangle_counts[target]++;
-				state.global_triangle_count++;
-			}
-		}
-	}
-	state.initialized = true;
-}
-
-static void TriangleCountFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-	auto &data = input.bind_data->Cast<GraphAlgorithmBindData>();
-	auto &state = input.global_state->Cast<TriangleCountState>();
-	if (!state.initialized) {
-		ComputeTriangleCounts(context, data, state);
-	}
-	auto vertex_ids = FlatVector::GetDataMutable<uint64_t>(output.data[0]);
-	auto triangle_counts = FlatVector::GetDataMutable<uint64_t>(output.data[1]);
-	auto degrees = FlatVector::GetDataMutable<uint64_t>(output.data[2]);
-	auto coefficients = FlatVector::GetDataMutable<double>(output.data[3]);
-	auto global_counts = FlatVector::GetDataMutable<uint64_t>(output.data[4]);
-	idx_t count = 0;
-	while (count < STANDARD_VECTOR_SIZE && state.offset < state.triangle_counts.size()) {
-		auto vertex = state.offset++;
-		if (!InVertexProjection(state.vertex_mask, vertex)) {
-			continue;
-		}
-		vertex_ids[count] = state.snapshot->vertex_ids[vertex];
-		triangle_counts[count] = state.triangle_counts[vertex];
-		degrees[count] = state.degrees[vertex];
-		coefficients[count] = state.degrees[vertex] < 2
-		                          ? 0.0
-		                          : (2.0 * state.triangle_counts[vertex]) /
-		                                (static_cast<double>(state.degrees[vertex]) * (state.degrees[vertex] - 1));
-		global_counts[count] = state.global_triangle_count;
-		count++;
-	}
-	output.SetChildCardinality(count);
-}
-
-static unique_ptr<FunctionData> LccBind(ClientContext &, TableFunctionBindInput &input,
-                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto result = ReadGraphAlgorithmBind(input, "local clustering coefficient");
-	names = {"vertex_id", "degree", "directed_neighbor_edge_count", "local_clustering_coefficient"};
-	return_types = {LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::DOUBLE};
-	return std::move(result);
-}
-
-struct LccState : GlobalTableFunctionState {
-	bool initialized = false;
-	shared_ptr<const GqlCsrSnapshot> snapshot;
-	vector<uint8_t> vertex_mask;
-	vector<idx_t> degrees;
-	vector<idx_t> directed_neighbor_edge_counts;
-	idx_t offset = 0;
-};
-
-static unique_ptr<GlobalTableFunctionState> LccInit(ClientContext &, TableFunctionInitInput &) {
-	return make_uniq<LccState>();
-}
-
-static void ComputeLcc(ClientContext &context, const GraphAlgorithmBindData &data, LccState &state) {
-	state.snapshot = GqlGetOrBuildCsrSnapshot(
-	    context, data.graph_name, AlgorithmCsrCapabilities(CsrDirection::OUT, data.edge_label, data.vertex_label));
-	const auto vertex_count = state.snapshot->vertex_ids.size();
-	idx_t projected_count;
-	state.vertex_mask = BuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
-	bool filter_label;
-	auto required_label = ResolveLabel(*state.snapshot, data.edge_label, filter_label);
-
-	// Graphalytics defines N(v) as the unique union of incoming and outgoing
-	// neighbors, but preserves direction when counting edges between members of
-	// N(v). Materialize each relation once: directed_edges supplies the
-	// numerator, while undirected_edges supplies the neighbor sets.
-	vector<std::pair<idx_t, idx_t>> directed_edges;
-	directed_edges.reserve(state.snapshot->outgoing_neighbors.size());
-	for (idx_t source = 0; source < vertex_count; source++) {
-		if (!InVertexProjection(state.vertex_mask, source)) {
-			continue;
-		}
-		if (context.IsInterrupted()) {
-			throw InterruptException();
-		}
-		for (idx_t offset = state.snapshot->outgoing_offsets[source];
-		     offset < state.snapshot->outgoing_offsets[source + 1]; offset++) {
-			if (filter_label && state.snapshot->outgoing_label_ids[offset] != required_label) {
-				continue;
-			}
-			auto target = state.snapshot->outgoing_neighbors[offset];
-			if (source != target && InVertexProjection(state.vertex_mask, target)) {
-				directed_edges.emplace_back(source, target);
-			}
-		}
-	}
-	std::sort(directed_edges.begin(), directed_edges.end());
-	directed_edges.erase(std::unique(directed_edges.begin(), directed_edges.end()), directed_edges.end());
-
-	vector<std::pair<idx_t, idx_t>> undirected_edges;
-	undirected_edges.reserve(directed_edges.size());
-	for (const auto &edge : directed_edges) {
-		undirected_edges.emplace_back(MinValue(edge.first, edge.second), MaxValue(edge.first, edge.second));
-	}
-	std::sort(undirected_edges.begin(), undirected_edges.end());
-	undirected_edges.erase(std::unique(undirected_edges.begin(), undirected_edges.end()), undirected_edges.end());
-
-	state.degrees.assign(vertex_count, 0);
-	for (const auto &edge : undirected_edges) {
-		state.degrees[edge.first]++;
-		state.degrees[edge.second]++;
-	}
-	vector<idx_t> neighbor_offsets(vertex_count + 1, 0);
-	for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-		neighbor_offsets[vertex + 1] = neighbor_offsets[vertex] + state.degrees[vertex];
-	}
-	vector<idx_t> neighbors(undirected_edges.size() * 2);
-	auto cursors = neighbor_offsets;
-	for (const auto &edge : undirected_edges) {
-		neighbors[cursors[edge.first]++] = edge.second;
-		neighbors[cursors[edge.second]++] = edge.first;
-	}
-	undirected_edges.clear();
-	undirected_edges.shrink_to_fit();
-	for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-		std::sort(neighbors.begin() + neighbor_offsets[vertex], neighbors.begin() + neighbor_offsets[vertex + 1]);
-	}
-
-	// For each directed u->w, every vertex in N(u) intersect N(w) sees that
-	// arc between two of its neighbors. Reciprocal arcs therefore contribute
-	// twice, exactly as required for directed LCC; symmetric undirected input
-	// naturally reduces to the conventional 2T/(d(d-1)) coefficient.
-	state.directed_neighbor_edge_counts.assign(vertex_count, 0);
-	for (const auto &edge : directed_edges) {
-		if (context.IsInterrupted()) {
-			throw InterruptException();
-		}
-		auto left = neighbor_offsets[edge.first];
-		auto left_end = neighbor_offsets[edge.first + 1];
-		auto right = neighbor_offsets[edge.second];
-		auto right_end = neighbor_offsets[edge.second + 1];
-		while (left < left_end && right < right_end) {
-			auto left_neighbor = neighbors[left];
-			auto right_neighbor = neighbors[right];
-			if (left_neighbor < right_neighbor) {
-				left++;
-			} else if (right_neighbor < left_neighbor) {
-				right++;
-			} else {
-				state.directed_neighbor_edge_counts[left_neighbor]++;
-				left++;
-				right++;
-			}
-		}
-	}
-	state.initialized = true;
-}
-
-static void LccFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-	auto &data = input.bind_data->Cast<GraphAlgorithmBindData>();
-	auto &state = input.global_state->Cast<LccState>();
-	if (!state.initialized) {
-		ComputeLcc(context, data, state);
-	}
-	auto vertex_ids = FlatVector::GetDataMutable<uint64_t>(output.data[0]);
-	auto degrees = FlatVector::GetDataMutable<uint64_t>(output.data[1]);
-	auto edge_counts = FlatVector::GetDataMutable<uint64_t>(output.data[2]);
-	auto coefficients = FlatVector::GetDataMutable<double>(output.data[3]);
-	idx_t count = 0;
-	while (count < STANDARD_VECTOR_SIZE && state.offset < state.degrees.size()) {
-		auto vertex = state.offset++;
-		if (!InVertexProjection(state.vertex_mask, vertex)) {
-			continue;
-		}
-		vertex_ids[count] = state.snapshot->vertex_ids[vertex];
-		degrees[count] = state.degrees[vertex];
-		edge_counts[count] = state.directed_neighbor_edge_counts[vertex];
-		coefficients[count] = state.degrees[vertex] < 2
-		                          ? 0.0
-		                          : static_cast<double>(state.directed_neighbor_edge_counts[vertex]) /
-		                                (static_cast<double>(state.degrees[vertex]) * (state.degrees[vertex] - 1));
-		count++;
-	}
-	output.SetChildCardinality(count);
-}
-
-struct LouvainBindData : GraphAlgorithmBindData {
-	double resolution = 1.0;
-	idx_t max_iterations = 32;
-	idx_t max_levels = 32;
-	double tolerance = 1e-12;
-};
-
-static unique_ptr<FunctionData> LouvainBind(ClientContext &, TableFunctionBindInput &input,
-                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto projection = ReadGraphAlgorithmBind(input, "Louvain");
-	auto result = make_uniq<LouvainBindData>();
-	result->graph_name = std::move(projection->graph_name);
-	result->edge_label = std::move(projection->edge_label);
-	result->vertex_label = std::move(projection->vertex_label);
-	if (auto value = NamedParameter(input, "resolution")) {
-		if (!value->IsNull()) {
-			result->resolution = value->GetValue<double>();
-		}
-	}
-	if (auto value = NamedParameter(input, "max_iterations")) {
-		if (!value->IsNull()) {
-			auto max_iterations = value->GetValue<int64_t>();
-			if (max_iterations <= 0) {
-				throw BinderException("GQL Louvain max_iterations must be positive");
-			}
-			result->max_iterations = NumericCast<idx_t>(max_iterations);
-		}
-	}
-	if (auto value = NamedParameter(input, "max_levels")) {
-		if (!value->IsNull()) {
-			auto max_levels = value->GetValue<int64_t>();
-			if (max_levels <= 0) {
-				throw BinderException("GQL Louvain max_levels must be positive");
-			}
-			result->max_levels = NumericCast<idx_t>(max_levels);
-		}
-	}
-	if (auto value = NamedParameter(input, "tolerance")) {
-		if (!value->IsNull()) {
-			result->tolerance = value->GetValue<double>();
-		}
-	}
-	if (!std::isfinite(result->resolution) || result->resolution <= 0.0) {
-		throw BinderException("GQL Louvain resolution must be positive and finite");
-	}
-	if (!std::isfinite(result->tolerance) || result->tolerance < 0.0) {
-		throw BinderException("GQL Louvain tolerance must be non-negative and finite");
-	}
-	names = {"vertex_id", "community_id", "community_size", "modularity", "levels", "iterations", "converged"};
-	return_types = {LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::DOUBLE,
-	                LogicalType::UBIGINT, LogicalType::UBIGINT, LogicalType::BOOLEAN};
-	return std::move(result);
-}
-
-struct LouvainGraph {
-	vector<uint64_t> offsets;
-	GqlCsrOrdinals neighbors;
-	vector<double> weights;
-	vector<double> degrees;
-	double total_degree = 0.0;
-
-	idx_t VertexCount() const {
-		return degrees.size();
-	}
-
-	double EdgeWeight(idx_t edge) const {
-		return weights.empty() ? 1.0 : weights[edge];
-	}
-};
-
-template <class CALLBACK>
-static void VisitLouvainNeighbors(const GqlCsrSnapshot &snapshot, idx_t snapshot_vertex,
-                                  const vector<idx_t> &snapshot_to_projected, vector<idx_t> &markers,
-                                  idx_t projected_vertex, bool filter_label, uint32_t required_label,
-                                  CALLBACK &&callback) {
-	auto visit = [&](idx_t snapshot_neighbor, uint64_t) {
-		auto projected_neighbor = snapshot_to_projected[snapshot_neighbor];
-		if (projected_neighbor == std::numeric_limits<idx_t>::max() || projected_neighbor == projected_vertex ||
-		    markers[projected_neighbor] == projected_vertex) {
-			return true;
-		}
-		markers[projected_neighbor] = projected_vertex;
-		callback(projected_neighbor);
-		return true;
-	};
-	VisitRange(snapshot.outgoing_offsets, snapshot.outgoing_neighbors, snapshot.outgoing_edge_ids,
-	           snapshot.outgoing_label_ids, snapshot_vertex, filter_label, required_label, visit);
-	VisitRange(snapshot.incoming_offsets, snapshot.incoming_neighbors, snapshot.incoming_edge_ids,
-	           snapshot.incoming_label_ids, snapshot_vertex, filter_label, required_label, visit);
-}
-
-static LouvainGraph BuildLouvainGraph(ClientContext &context, const GqlCsrSnapshot &snapshot,
-                                      const vector<uint8_t> &vertex_mask, const string &edge_label,
-                                      idx_t projected_count, vector<idx_t> &projected_to_snapshot) {
-	const auto invalid = std::numeric_limits<idx_t>::max();
-	vector<idx_t> snapshot_to_projected(snapshot.vertex_ids.size(), invalid);
-	projected_to_snapshot.reserve(projected_count);
-	for (idx_t snapshot_vertex = 0; snapshot_vertex < snapshot.vertex_ids.size(); snapshot_vertex++) {
-		if (!InVertexProjection(vertex_mask, snapshot_vertex)) {
-			continue;
-		}
-		snapshot_to_projected[snapshot_vertex] = projected_to_snapshot.size();
-		projected_to_snapshot.push_back(snapshot_vertex);
-	}
-
-	LouvainGraph graph;
-	const auto vertex_count = projected_to_snapshot.size();
-	graph.offsets.assign(vertex_count + 1, 0);
-	graph.degrees.assign(vertex_count, 0.0);
-	if (vertex_count == 0) {
-		return graph;
-	}
-	bool filter_label;
-	auto required_label = ResolveLabel(snapshot, edge_label, filter_label);
-	vector<idx_t> markers(vertex_count, invalid);
-	for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-		if (context.IsInterrupted()) {
-			throw InterruptException();
-		}
-		idx_t degree = 0;
-		VisitLouvainNeighbors(snapshot, projected_to_snapshot[vertex], snapshot_to_projected, markers, vertex,
-		                      filter_label, required_label, [&](idx_t) { degree++; });
-		graph.offsets[vertex + 1] = graph.offsets[vertex] + degree;
-		graph.degrees[vertex] = static_cast<double>(degree);
-	}
-
-	const auto edge_count = NumericCast<idx_t>(graph.offsets.back());
-	graph.neighbors.Resize(edge_count, vertex_count - 1 <= std::numeric_limits<uint32_t>::max());
-	std::fill(markers.begin(), markers.end(), invalid);
-	for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-		auto cursor = NumericCast<idx_t>(graph.offsets[vertex]);
-		VisitLouvainNeighbors(snapshot, projected_to_snapshot[vertex], snapshot_to_projected, markers, vertex,
-		                      filter_label, required_label,
-		                      [&](idx_t neighbor) { graph.neighbors.Set(cursor++, neighbor); });
-	}
-	graph.total_degree = static_cast<double>(edge_count);
-	return graph;
-}
-
-struct LouvainMoveResult {
-	vector<idx_t> communities;
-	idx_t community_count = 0;
-	idx_t iterations = 0;
-	bool converged = false;
-};
-
-static LouvainMoveResult LouvainLocalMove(ClientContext &context, const LouvainGraph &graph,
-                                          const LouvainBindData &data) {
-	LouvainMoveResult result;
-	const auto vertex_count = graph.VertexCount();
-	result.communities.resize(vertex_count);
-	vector<double> community_totals(vertex_count, 0.0);
-	for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-		result.communities[vertex] = vertex;
-		community_totals[vertex] = graph.degrees[vertex];
-	}
-	if (vertex_count == 0 || graph.total_degree == 0.0) {
-		result.community_count = vertex_count;
-		result.iterations = vertex_count == 0 ? 0 : 1;
-		result.converged = true;
-		return result;
-	}
-
-	vector<uint64_t> affinity_markers(vertex_count, 0);
-	vector<double> affinities(vertex_count, 0.0);
-	vector<idx_t> candidates;
-	candidates.reserve(64);
-	const auto minimum_score_gain = data.tolerance * graph.total_degree;
-	uint64_t affinity_epoch = 0;
-	for (idx_t iteration = 0; iteration < data.max_iterations; iteration++) {
-		bool moved = false;
-		for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-			if (context.IsInterrupted()) {
-				throw InterruptException();
-			}
-			const auto degree = graph.degrees[vertex];
-			if (degree == 0.0) {
-				continue;
-			}
-			const auto current = result.communities[vertex];
-			candidates.clear();
-			if (++affinity_epoch == 0) {
-				std::fill(affinity_markers.begin(), affinity_markers.end(), 0);
-				affinity_epoch = 1;
-			}
-			auto touch = [&](idx_t community) {
-				if (affinity_markers[community] == affinity_epoch) {
-					return;
-				}
-				affinity_markers[community] = affinity_epoch;
-				affinities[community] = 0.0;
-				candidates.push_back(community);
-			};
-			touch(current);
-			for (idx_t edge = graph.offsets[vertex]; edge < graph.offsets[vertex + 1]; edge++) {
-				auto neighbor = graph.neighbors[edge];
-				if (neighbor == vertex) {
-					continue;
-				}
-				auto community = result.communities[neighbor];
-				touch(community);
-				affinities[community] += graph.EdgeWeight(edge);
-			}
-
-			community_totals[current] -= degree;
-			auto score = [&](idx_t community) {
-				return affinities[community] -
-				       data.resolution * degree * community_totals[community] / graph.total_degree;
-			};
-			auto best = current;
-			auto current_score = score(current);
-			auto best_score = current_score;
-			for (auto community : candidates) {
-				auto candidate_score = score(community);
-				if (candidate_score > best_score + minimum_score_gain ||
-				    (candidate_score > current_score + minimum_score_gain &&
-				     std::abs(candidate_score - best_score) <= minimum_score_gain && community < best)) {
-					best = community;
-					best_score = candidate_score;
-				}
-			}
-			result.communities[vertex] = best;
-			community_totals[best] += degree;
-			moved |= best != current;
-		}
-		result.iterations = iteration + 1;
-		if (!moved) {
-			result.converged = true;
-			break;
-		}
-	}
-
-	const auto invalid = std::numeric_limits<idx_t>::max();
-	vector<idx_t> compact(vertex_count, invalid);
-	for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
-		auto community = result.communities[vertex];
-		if (compact[community] == invalid) {
-			compact[community] = result.community_count++;
-		}
-		result.communities[vertex] = compact[community];
-	}
-	return result;
-}
-
-static LouvainGraph CoarsenLouvainGraph(ClientContext &context, const LouvainGraph &graph,
-                                        const LouvainMoveResult &move) {
-	LouvainGraph coarse;
-	const auto coarse_count = move.community_count;
-	coarse.offsets.reserve(coarse_count + 1);
-	coarse.offsets.push_back(0);
-	coarse.degrees.assign(coarse_count, 0.0);
-
-	vector<idx_t> member_offsets(coarse_count + 1, 0);
-	for (auto community : move.communities) {
-		member_offsets[community + 1]++;
-	}
-	for (idx_t community = 0; community < coarse_count; community++) {
-		member_offsets[community + 1] += member_offsets[community];
-	}
-	vector<idx_t> members(graph.VertexCount());
-	auto member_cursors = member_offsets;
-	for (idx_t vertex = 0; vertex < graph.VertexCount(); vertex++) {
-		members[member_cursors[move.communities[vertex]]++] = vertex;
-	}
-
-	const auto invalid = std::numeric_limits<idx_t>::max();
-	vector<idx_t> markers(coarse_count, invalid);
-	vector<double> affinities(coarse_count, 0.0);
-	vector<idx_t> targets;
-	vector<idx_t> coarse_neighbors;
-	vector<double> coarse_weights;
-	auto estimated_count =
-	    coarse_count > std::numeric_limits<idx_t>::max() / 8 ? std::numeric_limits<idx_t>::max() : coarse_count * 8;
-	auto reserve_count = MinValue<idx_t>(graph.neighbors.size(), estimated_count);
-	coarse_neighbors.reserve(reserve_count);
-	coarse_weights.reserve(reserve_count);
-	for (idx_t community = 0; community < coarse_count; community++) {
-		if (context.IsInterrupted()) {
-			throw InterruptException();
-		}
-		targets.clear();
-		for (idx_t member = member_offsets[community]; member < member_offsets[community + 1]; member++) {
-			auto vertex = members[member];
-			for (idx_t edge = graph.offsets[vertex]; edge < graph.offsets[vertex + 1]; edge++) {
-				auto target = move.communities[graph.neighbors[edge]];
-				if (markers[target] != community) {
-					markers[target] = community;
-					affinities[target] = 0.0;
-					targets.push_back(target);
-				}
-				affinities[target] += graph.EdgeWeight(edge);
-			}
-		}
-		std::sort(targets.begin(), targets.end());
-		for (auto target : targets) {
-			auto weight = affinities[target];
-			coarse_neighbors.push_back(target);
-			coarse_weights.push_back(weight);
-			coarse.degrees[community] += weight;
-		}
-		coarse.offsets.push_back(coarse_neighbors.size());
-	}
-
-	coarse.neighbors.Resize(coarse_neighbors.size(), coarse_count - 1 <= std::numeric_limits<uint32_t>::max());
-	for (idx_t edge = 0; edge < coarse_neighbors.size(); edge++) {
-		coarse.neighbors.Set(edge, coarse_neighbors[edge]);
-	}
-	coarse.weights = std::move(coarse_weights);
-	coarse.total_degree = graph.total_degree;
-	return coarse;
-}
-
-static double LouvainModularity(const LouvainGraph &graph, const vector<idx_t> &communities, idx_t community_count,
-                                double resolution) {
-	if (graph.total_degree == 0.0) {
-		return 0.0;
-	}
-	vector<double> community_degrees(community_count, 0.0);
-	double internal_weight = 0.0;
-	for (idx_t vertex = 0; vertex < graph.VertexCount(); vertex++) {
-		auto community = communities[vertex];
-		community_degrees[community] += graph.degrees[vertex];
-		for (idx_t edge = graph.offsets[vertex]; edge < graph.offsets[vertex + 1]; edge++) {
-			if (communities[graph.neighbors[edge]] == community) {
-				internal_weight += graph.EdgeWeight(edge);
-			}
-		}
-	}
-	double degree_penalty = 0.0;
-	for (auto degree : community_degrees) {
-		auto fraction = degree / graph.total_degree;
-		degree_penalty += fraction * fraction;
-	}
-	return internal_weight / graph.total_degree - resolution * degree_penalty;
-}
-
-struct LouvainState : GlobalTableFunctionState {
-	bool initialized = false;
-	shared_ptr<const GqlCsrSnapshot> snapshot;
-	vector<idx_t> projected_to_snapshot;
-	vector<idx_t> communities;
-	vector<uint64_t> community_ids;
-	vector<idx_t> community_sizes;
-	double modularity = 0.0;
-	idx_t levels = 0;
-	idx_t iterations = 0;
-	bool converged = false;
-	idx_t offset = 0;
-};
-
-static unique_ptr<GlobalTableFunctionState> LouvainInit(ClientContext &, TableFunctionInitInput &) {
-	return make_uniq<LouvainState>();
-}
-
-static void ComputeLouvain(ClientContext &context, const LouvainBindData &data, LouvainState &state) {
-	state.snapshot = GqlGetOrBuildCsrSnapshot(
-	    context, data.graph_name, AlgorithmCsrCapabilities(CsrDirection::BOTH, data.edge_label, data.vertex_label));
-	idx_t projected_count;
-	auto vertex_mask = BuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
-	auto original_graph = BuildLouvainGraph(context, *state.snapshot, vertex_mask, data.edge_label, projected_count,
-	                                        state.projected_to_snapshot);
-	if (projected_count == 0) {
-		state.converged = true;
-		state.initialized = true;
-		return;
-	}
-	vector<idx_t> original_communities(projected_count);
-	for (idx_t vertex = 0; vertex < projected_count; vertex++) {
-		original_communities[vertex] = vertex;
-	}
-	idx_t final_community_count = projected_count;
-	state.converged = true;
-	const LouvainGraph *graph = &original_graph;
-	unique_ptr<LouvainGraph> coarse_graph;
-	for (idx_t level = 0; level < data.max_levels; level++) {
-		auto move = LouvainLocalMove(context, *graph, data);
-		state.levels++;
-		state.iterations += move.iterations;
-		state.converged &= move.converged;
-		for (idx_t vertex = 0; vertex < projected_count; vertex++) {
-			original_communities[vertex] = move.communities[original_communities[vertex]];
-		}
-		final_community_count = move.community_count;
-		if (move.community_count == graph->VertexCount()) {
-			break;
-		}
-		if (level + 1 == data.max_levels) {
-			state.converged = false;
-			break;
-		}
-		coarse_graph = make_uniq<LouvainGraph>(CoarsenLouvainGraph(context, *graph, move));
-		graph = coarse_graph.get();
-	}
-
-	state.modularity = LouvainModularity(original_graph, original_communities, final_community_count, data.resolution);
-	const auto invalid_id = std::numeric_limits<uint64_t>::max();
-	vector<uint64_t> minimum_ids(final_community_count, invalid_id);
-	vector<idx_t> sizes(final_community_count, 0);
-	for (idx_t vertex = 0; vertex < projected_count; vertex++) {
-		auto community = original_communities[vertex];
-		auto snapshot_vertex = state.projected_to_snapshot[vertex];
-		minimum_ids[community] = MinValue(minimum_ids[community], state.snapshot->vertex_ids[snapshot_vertex]);
-		sizes[community]++;
-	}
-	state.communities = std::move(original_communities);
-	state.community_ids = std::move(minimum_ids);
-	state.community_sizes = std::move(sizes);
-	state.initialized = true;
-}
-
-static void LouvainFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-	auto &data = input.bind_data->Cast<LouvainBindData>();
-	auto &state = input.global_state->Cast<LouvainState>();
-	if (!state.initialized) {
-		ComputeLouvain(context, data, state);
-	}
-	auto vertex_ids = FlatVector::GetDataMutable<uint64_t>(output.data[0]);
-	auto community_ids = FlatVector::GetDataMutable<uint64_t>(output.data[1]);
-	auto community_sizes = FlatVector::GetDataMutable<uint64_t>(output.data[2]);
-	auto modularities = FlatVector::GetDataMutable<double>(output.data[3]);
-	auto levels = FlatVector::GetDataMutable<uint64_t>(output.data[4]);
-	auto iterations = FlatVector::GetDataMutable<uint64_t>(output.data[5]);
-	auto converged = FlatVector::GetDataMutable<bool>(output.data[6]);
-	idx_t count = 0;
-	while (count < STANDARD_VECTOR_SIZE && state.offset < state.projected_to_snapshot.size()) {
-		auto vertex = state.offset++;
-		auto community = state.communities[vertex];
-		vertex_ids[count] = state.snapshot->vertex_ids[state.projected_to_snapshot[vertex]];
-		community_ids[count] = state.community_ids[community];
-		community_sizes[count] = state.community_sizes[community];
-		modularities[count] = state.modularity;
-		levels[count] = state.levels;
-		iterations[count] = state.iterations;
-		converged[count] = state.converged;
-		count++;
-	}
-	output.SetChildCardinality(count);
-}
-
 static unique_ptr<FunctionData> DegreeBind(ClientContext &, TableFunctionBindInput &input,
                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = ReadGraphAlgorithmBind(input, "degree");
@@ -2213,6 +1613,7 @@ struct DegreeState : GlobalTableFunctionState {
 	vector<uint8_t> vertex_mask;
 	vector<idx_t> out_degrees;
 	vector<idx_t> in_degrees;
+	GqlMemoryReservation memory;
 	idx_t offset = 0;
 };
 
@@ -2225,11 +1626,12 @@ static void ComputeDegrees(ClientContext &context, const GraphAlgorithmBindData 
 	    context, data.graph_name, AlgorithmCsrCapabilities(CsrDirection::BOTH, data.edge_label, data.vertex_label));
 	auto vertex_count = state.snapshot->vertex_ids.size();
 	idx_t projected_count;
-	state.vertex_mask = BuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
+	state.vertex_mask = GqlBuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
+	state.memory.Grow(context, vertex_count * 2 * sizeof(idx_t), "Counting degrees");
 	state.out_degrees.assign(vertex_count, 0);
 	state.in_degrees.assign(vertex_count, 0);
 	bool filter_label;
-	auto required_label = ResolveLabel(*state.snapshot, data.edge_label, filter_label);
+	auto required_label = GqlResolveCsrLabel(*state.snapshot, data.edge_label, filter_label);
 	for (idx_t vertex = 0; vertex < vertex_count; vertex++) {
 		if (!InVertexProjection(state.vertex_mask, vertex)) {
 			continue;
@@ -2329,7 +1731,7 @@ static void ComputeCloseness(ClientContext &context, const ClosenessBindData &da
 	    context, data.graph_name, AlgorithmCsrCapabilities(data.direction, data.edge_label, data.vertex_label));
 	auto vertex_count = state.snapshot->vertex_ids.size();
 	idx_t projected_count;
-	state.vertex_mask = BuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
+	state.vertex_mask = GqlBuildVertexMask(*state.snapshot, data.vertex_label, projected_count);
 	state.reachable_counts.assign(vertex_count, 0);
 	state.distance_sums.assign(vertex_count, 0);
 	state.scores.assign(vertex_count, 0.0);
@@ -2338,48 +1740,44 @@ static void ComputeCloseness(ClientContext &context, const ClosenessBindData &da
 		return;
 	}
 	bool filter_label;
-	auto required_label = ResolveLabel(*state.snapshot, data.edge_label, filter_label);
-	vector<uint32_t> visited(vertex_count, 0);
-	vector<idx_t> distances(vertex_count, 0);
-	vector<idx_t> queue;
-	queue.reserve(vertex_count);
-	uint32_t stamp = 0;
-	for (idx_t source = 0; source < vertex_count; source++) {
-		if (!InVertexProjection(state.vertex_mask, source)) {
-			continue;
+	auto required_label = GqlResolveCsrLabel(*state.snapshot, data.edge_label, filter_label);
+	struct Worker {
+		vector<uint32_t> visited;
+		vector<uint32_t> queue;
+		uint32_t stamp = 0;
+	};
+	static constexpr idx_t GRAIN = 16;
+	GqlMemoryReservation scratch;
+	const auto worker_count = scratch.GrowPerWorker(context, GqlParallelWorkers(context, vertex_count, GRAIN),
+	                                                vertex_count * 2 * sizeof(uint32_t), "Computing closeness");
+	vector<Worker> workers(worker_count);
+	auto search = [&](Worker &worker, idx_t source) {
+		if (++worker.stamp == 0) {
+			std::fill(worker.visited.begin(), worker.visited.end(), 0);
+			worker.stamp = 1;
 		}
-		if (context.IsInterrupted()) {
-			throw InterruptException();
-		}
-		if (++stamp == 0) {
-			std::fill(visited.begin(), visited.end(), 0);
-			stamp = 1;
-		}
+		auto &queue = worker.queue;
 		queue.clear();
-		queue.push_back(source);
-		visited[source] = stamp;
-		distances[source] = 0;
-		idx_t head = 0;
-		uint64_t distance_sum = 0;
-		idx_t reachable_count = 0;
-		while (head < queue.size()) {
-			auto vertex = queue[head++];
-			VisitNeighbors(*state.snapshot, vertex, data.direction, filter_label, required_label,
-			               [&](idx_t neighbor, uint64_t) {
-				               if (!InVertexProjection(state.vertex_mask, neighbor) || visited[neighbor] == stamp) {
+		queue.push_back(NumericCast<uint32_t>(source));
+		worker.visited[source] = worker.stamp;
+		uint64_t distance_sum = 0, distance = 0;
+		// Every level of the search is one step further away.
+		for (idx_t head = 0, level_end = 1; head < queue.size(); level_end = queue.size()) {
+			distance++;
+			for (; head < level_end; head++) {
+				VisitNeighbors(*state.snapshot, queue[head], data.direction, filter_label, required_label,
+				               [&](idx_t neighbor, uint64_t) {
+					               if (InVertexProjection(state.vertex_mask, neighbor) &&
+					                   worker.visited[neighbor] != worker.stamp) {
+						               worker.visited[neighbor] = worker.stamp;
+						               queue.push_back(static_cast<uint32_t>(neighbor));
+						               distance_sum += distance;
+					               }
 					               return true;
-				               }
-				               visited[neighbor] = stamp;
-				               distances[neighbor] = distances[vertex] + 1;
-				               if (distance_sum > NumericLimits<uint64_t>::Maximum() - distances[neighbor]) {
-					               throw OutOfRangeException("GQL closeness distance sum overflow");
-				               }
-				               distance_sum += distances[neighbor];
-				               reachable_count++;
-				               queue.push_back(neighbor);
-				               return true;
-			               });
+				               });
+			}
 		}
+		const auto reachable_count = queue.size() - 1;
 		state.reachable_counts[source] = reachable_count;
 		state.distance_sums[source] = distance_sum;
 		if (distance_sum > 0) {
@@ -2389,7 +1787,22 @@ static void ComputeCloseness(ClientContext &context, const ClosenessBindData &da
 			state.scores[source] = (reachable * reachable) /
 			                       (static_cast<double>(projected_count - 1) * static_cast<double>(distance_sum));
 		}
-	}
+	};
+	GqlParallelFor(
+	    context, vertex_count, GRAIN,
+	    [&](idx_t worker_index, idx_t begin, idx_t end) {
+		    auto &worker = workers[worker_index];
+		    worker.visited.resize(vertex_count, 0);
+		    for (idx_t source = begin; source < end; source++) {
+			    if (context.IsInterrupted()) {
+				    throw InterruptException();
+			    }
+			    if (InVertexProjection(state.vertex_mask, source)) {
+				    search(worker, source);
+			    }
+		    }
+	    },
+	    worker_count);
 	state.initialized = true;
 }
 
@@ -2450,6 +1863,7 @@ struct PipelineDfsState : GlobalTableFunctionState {
 	vector<idx_t> frontier;
 	idx_t next_frontier = 0;
 	vector<DfsFrame> stack;
+	GqlMemoryReservation memory;
 	idx_t visit_order = 0;
 };
 
@@ -2738,14 +2152,10 @@ static unique_ptr<FunctionData> AlgorithmCallBind(ClientContext &, TableFunction
 	}
 	for (const auto &output : definition->outputs) {
 		names.emplace_back(output.name);
-		// Algorithm ordinals/counts are non-negative and their hot writers use
-		// uint64_t arrays. Keep that physical representation while the GQL binder
-		// continues to expose the values as semantic INTEGERs.
 		if (definition->name == "shortest_path_length" && output.name == "distance") {
 			return_types.push_back(LogicalType::BIGINT);
 		} else {
-			return_types.push_back(output.type.id == GqlTypeId::INTEGER ? LogicalType::UBIGINT
-			                                                            : GqlDuckType(output.type));
+			return_types.push_back(GqlAlgorithmOutputType(output.type.id));
 		}
 	}
 	return std::move(result);
@@ -2809,19 +2219,21 @@ static int64_t ComputeShortestPathLength(ClientContext &context, const Algorithm
 	auto snapshot = GqlGetOrBuildCsrSnapshot(context, data.configuration[0].value,
 	                                         AlgorithmCsrCapabilities(CsrDirection::BOTH, edge_label, vertex_label));
 	idx_t projected_count;
-	auto vertex_mask = BuildVertexMask(*snapshot, vertex_label, projected_count);
+	auto vertex_mask = GqlBuildVertexMask(*snapshot, vertex_label, projected_count);
 	auto source = RequireProjectedVertex(*snapshot, vertex_mask, state.frontier[0], "source");
 	auto target = RequireProjectedVertex(*snapshot, vertex_mask, state.targets[0], "target");
 	if (source == target) {
 		return 0;
 	}
 	bool filter_label;
-	auto required_label = ResolveLabel(*snapshot, edge_label, filter_label);
+	auto required_label = GqlResolveCsrLabel(*snapshot, edge_label, filter_label);
 	// Each side advances a complete BFS layer. Until the first intersection,
 	// their visited balls are disjoint, so the first connecting edge gives
 	// forward_depth + backward_depth + 1, regardless of which side advances.
 	// One byte per vertex records ownership; no per-vertex distances or full
 	// traversal history are needed for this scalar result.
+	GqlMemoryReservation scratch;
+	scratch.Grow(context, snapshot->vertex_ids.size(), "A shortest path search");
 	vector<uint8_t> visited(snapshot->vertex_ids.size(), 0);
 	vector<idx_t> forward {source}, backward {target}, next;
 	visited[source] = 1;
@@ -2896,12 +2308,13 @@ static void InitializePipelineBfs(ClientContext &context, const AlgorithmCallBin
 	bfs->initialized = true;
 	bfs->snapshot = std::move(snapshot);
 	idx_t projected_count;
-	bfs->vertex_mask = BuildVertexMask(*bfs->snapshot, traversal->vertex_label, projected_count);
-	bfs->required_label = ResolveLabel(*bfs->snapshot, traversal->edge_label, bfs->filter_label);
+	bfs->vertex_mask = GqlBuildVertexMask(*bfs->snapshot, traversal->vertex_label, projected_count);
+	bfs->required_label = GqlResolveCsrLabel(*bfs->snapshot, traversal->edge_label, bfs->filter_label);
 	bfs->has_target = traversal->has_target;
 	if (traversal->has_target) {
 		bfs->target = RequireProjectedVertex(*bfs->snapshot, bfs->vertex_mask, traversal->target_vertex_id, "target");
 	}
+	bfs->memory.Grow(context, bfs->snapshot->vertex_ids.size(), "A breadth-first search");
 	bfs->visited.resize(bfs->snapshot->vertex_ids.size(), false);
 	for (auto vertex_id : state.frontier) {
 		auto vertex = RequireProjectedVertex(*bfs->snapshot, bfs->vertex_mask, vertex_id, "frontier");
@@ -2922,9 +2335,10 @@ static void InitializePipelineDfs(ClientContext &context, const AlgorithmCallBin
 	dfs->snapshot = GqlGetOrBuildCsrSnapshot(context, graph_name,
 	                                         AlgorithmCsrCapabilities(CsrDirection::OUT, string(), vertex_label, true));
 	idx_t projected_count;
-	dfs->vertex_mask = BuildVertexMask(*dfs->snapshot, vertex_label, projected_count);
+	dfs->vertex_mask = GqlBuildVertexMask(*dfs->snapshot, vertex_label, projected_count);
 	std::sort(state.frontier.begin(), state.frontier.end());
 	state.frontier.erase(std::unique(state.frontier.begin(), state.frontier.end()), state.frontier.end());
+	dfs->memory.Grow(context, dfs->snapshot->vertex_ids.size(), "A depth-first search");
 	dfs->visited.resize(dfs->snapshot->vertex_ids.size(), false);
 	for (auto vertex_id : state.frontier) {
 		dfs->frontier.push_back(RequireProjectedVertex(*dfs->snapshot, dfs->vertex_mask, vertex_id, "frontier"));
@@ -3013,10 +2427,12 @@ static void InitializeAlgorithmCall(ExecutionContext &context, const AlgorithmCa
 		// scalar BFS result is produced during finalize.
 	} else if (name == "dfs") {
 		InitializePipelineDfs(context.client, data, state);
-	} else if (name == "pagerank") {
+	} else if (name == "pagerank" || name == "personalized_pagerank") {
 		auto bind = make_uniq<PageRankBindData>();
 		bind->graph_name = graph_name;
 		bind->vertex_label = vertex_label;
+		bind->personalized = name != "pagerank";
+		bind->sources = state.frontier;
 		state.nested_bind_data = std::move(bind);
 		state.nested_global_state = make_uniq<PageRankState>();
 	} else if (name == "wcc" || name == "scc") {
@@ -3025,24 +2441,9 @@ static void InitializeAlgorithmCall(ExecutionContext &context, const AlgorithmCa
 		bind->vertex_label = vertex_label;
 		state.nested_bind_data = std::move(bind);
 		state.nested_global_state = make_uniq<ComponentState>();
-	} else if (name == "triangle_count") {
-		auto bind = make_uniq<GraphAlgorithmBindData>();
-		bind->graph_name = graph_name;
-		bind->vertex_label = vertex_label;
-		state.nested_bind_data = std::move(bind);
-		state.nested_global_state = make_uniq<TriangleCountState>();
-	} else if (name == "lcc") {
-		auto bind = make_uniq<GraphAlgorithmBindData>();
-		bind->graph_name = graph_name;
-		bind->vertex_label = vertex_label;
-		state.nested_bind_data = std::move(bind);
-		state.nested_global_state = make_uniq<LccState>();
-	} else if (name == "louvain") {
-		auto bind = make_uniq<LouvainBindData>();
-		bind->graph_name = graph_name;
-		bind->vertex_label = vertex_label;
-		state.nested_bind_data = std::move(bind);
-		state.nested_global_state = make_uniq<LouvainState>();
+	} else if (GqlIsAnalyticsProcedure(name)) {
+		state.nested_bind_data = GqlAnalyticsCallBind(name, graph_name, vertex_label);
+		state.nested_global_state = GqlAnalyticsCallState();
 	} else if (name == "degree") {
 		auto bind = make_uniq<GraphAlgorithmBindData>();
 		bind->graph_name = graph_name;
@@ -3084,18 +2485,14 @@ static OperatorFinalizeResultType AlgorithmCallFinalize(ExecutionContext &contex
 		TableFunctionInput nested(state.nested_bind_data.get(), nullptr, state.nested_global_state.get());
 		if (data.definition->name == "weighted_sssp") {
 			WeightedSsspFunction(context.client, nested, output);
-		} else if (data.definition->name == "pagerank") {
+		} else if (data.definition->name == "pagerank" || data.definition->name == "personalized_pagerank") {
 			PageRankFunction(context.client, nested, output);
 		} else if (data.definition->name == "wcc") {
 			WccFunction(context.client, nested, output);
 		} else if (data.definition->name == "scc") {
 			SccFunction(context.client, nested, output);
-		} else if (data.definition->name == "triangle_count") {
-			TriangleCountFunction(context.client, nested, output);
-		} else if (data.definition->name == "lcc") {
-			LccFunction(context.client, nested, output);
-		} else if (data.definition->name == "louvain") {
-			LouvainFunction(context.client, nested, output);
+		} else if (GqlIsAnalyticsProcedure(data.definition->name)) {
+			GqlAnalyticsFunction(context.client, nested, output);
 		} else if (data.definition->name == "degree") {
 			DegreeFunction(context.client, nested, output);
 		} else if (data.definition->name == "closeness") {
@@ -3176,9 +2573,10 @@ TableFunction GqlWeightedSsspFunction() {
 	return function;
 }
 
-TableFunction GqlPageRankFunction() {
-	TableFunction function("pagerank", {LogicalType::VARCHAR}, PageRankFunction);
-	function.bind = PageRankBind;
+static TableFunction PageRankTableFunction(const string &name, vector<LogicalType> arguments,
+                                           table_function_bind_t bind) {
+	TableFunction function(Identifier(name), std::move(arguments), PageRankFunction);
+	function.bind = bind;
 	function.init_global = PageRankInit;
 	function.GetSignature().AddArgs("args", LogicalType::VARCHAR);
 	function.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
@@ -3189,6 +2587,16 @@ TableFunction GqlPageRankFunction() {
 		options.Add("vertex_label", LogicalType::VARCHAR);
 	});
 	return function;
+}
+
+TableFunction GqlPageRankFunction() {
+	return PageRankTableFunction("pagerank", {LogicalType::VARCHAR}, PageRankBind);
+}
+
+TableFunction GqlPersonalizedPageRankFunction() {
+	// The second argument is a vertex ID or a list of them.
+	return PageRankTableFunction("personalized_pagerank", {LogicalType::VARCHAR, LogicalType::ANY},
+	                             PersonalizedPageRankBind);
 }
 
 static void AddProjectionParameters(TableFunction &function) {
@@ -3212,36 +2620,6 @@ TableFunction GqlSccFunction() {
 	function.bind = SccBind;
 	function.init_global = ComponentInit;
 	AddProjectionParameters(function);
-	return function;
-}
-
-TableFunction GqlTriangleCountFunction() {
-	TableFunction function("triangle_count", {LogicalType::VARCHAR}, TriangleCountFunction);
-	function.bind = TriangleCountBind;
-	function.init_global = TriangleCountInit;
-	AddProjectionParameters(function);
-	return function;
-}
-
-TableFunction GqlLccFunction() {
-	TableFunction function("lcc", {LogicalType::VARCHAR}, LccFunction);
-	function.bind = LccBind;
-	function.init_global = LccInit;
-	AddProjectionParameters(function);
-	return function;
-}
-
-TableFunction GqlLouvainFunction() {
-	TableFunction function("louvain", {LogicalType::VARCHAR}, LouvainFunction);
-	function.bind = LouvainBind;
-	function.init_global = LouvainInit;
-	AddProjectionParameters(function);
-	function.GetSignature().ExtendTypedKwargs([](TypedKwargs &options) {
-		options.Add("resolution", LogicalType::DOUBLE);
-		options.Add("max_iterations", LogicalType::BIGINT);
-		options.Add("max_levels", LogicalType::BIGINT);
-		options.Add("tolerance", LogicalType::DOUBLE);
-	});
 	return function;
 }
 

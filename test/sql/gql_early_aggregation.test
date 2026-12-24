@@ -1,0 +1,254 @@
+# name: test/sql/gql_early_aggregation.test
+# description: Aggregates grouped down between the edges of a pattern equal those of the whole pattern
+# group: [gql]
+
+require duckgql
+
+# Parallel edges, a self-loop, a reciprocal pair, a 4-clique, and vertices without edges.
+statement ok
+CREATE GRAPH counts TYPED {
+    (Person :Person {id INT64}), (Post :Post {id INT64}), (Tag :Tag {id INT64}),
+    (Person)-[:KNOWS]->(Person),
+    (Person)-[:LIKES]->(Post),
+    (Post)-[:HAS]->(Tag),
+    (Person)-[:FOLLOWS]->(Tag)
+}
+
+statement ok
+SESSION SET GRAPH counts
+
+statement ok
+INSERT (p1:Person {id: 1})-[:KNOWS]->(p2:Person {id: 2}), (p1)-[:KNOWS]->(p2), (p2)-[:KNOWS]->(p1),
+       (p2)-[:KNOWS]->(p3:Person {id: 3}), (p1)-[:KNOWS]->(p3), (p3)-[:KNOWS]->(p4:Person {id: 4}),
+       (p1)-[:KNOWS]->(p4), (p2)-[:KNOWS]->(p4), (p4)-[:KNOWS]->(p4), (:Person {id: 5}),
+       (p1)-[:LIKES]->(m1:Post {id: 1}), (p2)-[:LIKES]->(m1), (p2)-[:LIKES]->(m1), (p3)-[:LIKES]->(m2:Post {id: 2}),
+       (p4)-[:LIKES]->(m3:Post {id: 3}), (:Post {id: 4}),
+       (m1)-[:HAS]->(t1:Tag {id: 1}), (m1)-[:HAS]->(t2:Tag {id: 2}), (m2)-[:HAS]->(t1), (m3)-[:HAS]->(t3:Tag {id: 3}),
+       (p1)-[:FOLLOWS]->(t1), (p2)-[:FOLLOWS]->(t3), (p3)-[:FOLLOWS]->(t1)
+
+statement ok
+CALL gql_build_csr('counts')
+
+statement ok
+SET gql_early_aggregation='always'
+
+query II
+EXPLAIN MATCH (a:Person)-[:KNOWS]->(b)-[:LIKES]->(c) RETURN count(*)
+----
+physical_plan	<REGEX>:.*__gql_weight_0.*
+
+statement error
+SET gql_early_aggregation='sometimes'
+----
+gql_early_aggregation
+
+foreach early always never
+
+statement ok
+SET gql_early_aggregation='{early}'
+
+statement ok
+SET query_dialect='gql'
+
+query I
+MATCH (a:Person)-[:KNOWS]->(b) RETURN count(*)
+----
+9
+
+# An edge without a direction matches both ways.
+query I
+MATCH (a:Person)-[:KNOWS]-(b) RETURN count(*)
+----
+18
+
+query I
+MATCH (a)-[:KNOWS]->(a) RETURN count(*)
+----
+1
+
+# One path does not take an edge twice; two patterns may.
+query I
+MATCH (a)-[:KNOWS]->(b)<-[:KNOWS]-(c) RETURN count(*)
+----
+16
+
+query I
+MATCH (a)-[:KNOWS]->(b), (b)<-[:KNOWS]-(c) RETURN count(*)
+----
+25
+
+query I
+MATCH (a)-[:KNOWS]->(b)-[:KNOWS]->(c), (a)-[:KNOWS]->(c) WHERE a <> b AND b <> c AND a <> c RETURN count(*) AS triangles
+----
+8
+
+query I
+MATCH (a)-[:KNOWS]->(b), (a)-[:KNOWS]->(c), (a)-[:KNOWS]->(d), (b)-[:KNOWS]->(c), (b)-[:KNOWS]->(d), (c)-[:KNOWS]->(d)
+WHERE a <> b AND c <> d RETURN count(*) AS cliques
+----
+3
+
+query I
+MATCH (a:Person)-[:LIKES]->(m)-[:HAS]->(t) WHERE NOT EXISTS { MATCH (a)-[:FOLLOWS]->(t) } RETURN count(*)
+----
+6
+
+query I
+MATCH (a:Person)-[:LIKES]->(m)-[:HAS]->(t) WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(t) } RETURN count(*)
+----
+2
+
+# Existence of a path of two edges between two bound vertices.
+query I
+MATCH (a:Person)-[:KNOWS]->(b) WHERE a <> b AND NOT EXISTS { MATCH (a)-[:LIKES]->(:Post)<-[:LIKES]-(b) } RETURN count(*)
+----
+5
+
+query I
+MATCH (a:Person) , (a)-[:KNOWS]->(b) WHERE NOT EXISTS { MATCH (b)-[:FOLLOWS]->(:Tag) } RETURN count(*)
+----
+4
+
+# Isolated vertices and their predicates are not dropped by early aggregation.
+query I
+MATCH (x:Tag), (a:Person)-[:KNOWS]->(b)-[:LIKES]->(m) RETURN count(*)
+----
+33
+
+query I
+MATCH (x:Tag), (a:Person)-[:KNOWS]->(b)-[:LIKES]->(m) WHERE x.id = 1 RETURN count(*)
+----
+11
+
+query I
+MATCH (a:Person)-[:LIKES]->(m) OPTIONAL MATCH (a)-[:FOLLOWS]->(t) OPTIONAL MATCH (m)-[:HAS]->(u) RETURN count(*)
+----
+8
+
+query I
+MATCH (a:Post)-[:KNOWS]->(b) RETURN count(*)
+----
+0
+
+query I
+MATCH (a:Person)-[:KNOWS]->(b) RETURN count(b) AS n
+----
+9
+
+query III
+MATCH (a:Person)-[:KNOWS]-(b)-[:LIKES]->(m) RETURN a.id AS i, count(*) AS n, count(DISTINCT m) AS d ORDER BY i
+----
+1	8	3
+2	5	3
+3	4	2
+4	6	3
+
+query IIII
+MATCH (a:Person)-[:KNOWS]->(b)-[:LIKES]->(m)-[:HAS]->(t) RETURN t.id AS i, min(a.id) AS lo, max(a.id) AS hi, count(*) + 1 AS n ORDER BY n DESC, i LIMIT 2
+----
+1	1	2	8
+2	1	2	6
+
+query I
+MATCH (a:Person)-[:KNOWS]->(b)-[:LIKES]->(m) WHERE a.id < b.id RETURN DISTINCT m.id AS i ORDER BY i
+----
+1
+2
+3
+
+endloop
+
+# A node that rows are grouped by keeps its properties when an edge matches in either direction, and its labels
+# are those of the graph.
+statement ok
+SET query_dialect='cypher'
+
+query II
+MATCH (a:Person)-[:KNOWS]-(b) WITH b, count(*) AS n RETURN b.id AS i, n ORDER BY i
+----
+1	5
+2	5
+3	3
+4	5
+
+query III
+MATCH (a)-[e:KNOWS]-(b) RETURN labels(b) AS l, type(e) AS t, count(*) AS n
+----
+[person]	knows	18
+
+# A write leaves the CSR behind, and the count follows the data.
+statement ok
+SET gql_early_aggregation='always'
+
+statement ok
+INSERT (:Person {id: 6})-[:LIKES]->(:Post {id: 5})
+
+query I
+MATCH (a:Person)-[:LIKES]->(m) RETURN count(*)
+----
+6
+
+statement ok
+BEGIN
+
+statement ok
+INSERT (:Person {id: 7})-[:LIKES]->(:Post {id: 6})
+
+query I
+MATCH (a:Person)-[:LIKES]->(m) RETURN count(*)
+----
+7
+
+statement ok
+ROLLBACK
+
+query I
+MATCH (a:Person)-[:LIKES]->(m) RETURN count(*)
+----
+6
+
+# OPTIONAL MATCH over an edge without a direction, or over several types, is optional once, not once per
+# way the edge can match.
+foreach dialect gql cypher
+
+statement ok
+SET query_dialect='{dialect}'
+
+query II
+MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]-(b) RETURN a.id AS i, count(b) AS n ORDER BY i
+----
+1	5
+2	5
+3	3
+4	5
+5	0
+6	0
+
+query II
+MATCH (a:Person) OPTIONAL MATCH (a)-[:LIKES]-(b) RETURN a.id AS i, b.id AS n ORDER BY i, n
+----
+1	1
+2	1
+2	1
+3	2
+4	3
+5	NULL
+6	5
+
+query III
+MATCH (a:Person) OPTIONAL MATCH (a)-[:FOLLOWS]-(t) OPTIONAL MATCH (a)-[:LIKES]-(b) RETURN a.id AS i, t.id AS j, b.id AS n ORDER BY i, j, n
+----
+1	1	1
+2	3	1
+2	3	1
+3	1	2
+4	NULL	3
+5	NULL	NULL
+6	NULL	5
+
+query I
+OPTIONAL MATCH (a:Tag)-[:KNOWS]-(b) RETURN count(*) AS n
+----
+1
+
+endloop

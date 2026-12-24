@@ -341,8 +341,7 @@ idx_t GqlBinder::DefineBinding(GqlBinding binding) {
 		join->right = ExternalElementId(std::move(external));
 		external_joins.push_back(std::move(join));
 		if (binding.type.id == GqlTypeId::NODE && incoming->second.slot >= GQL_NEXT_INPUT_SLOT) {
-			external_node_seeds.push_back(
-			    {binding.index, incoming->second.slot - GQL_NEXT_INPUT_SLOT, "", "", ""});
+			external_node_seeds.push_back({binding.index, incoming->second.slot - GQL_NEXT_INPUT_SLOT, "", "", ""});
 		}
 	}
 	if (!scopes[current_scope].bindings.emplace(binding.name, binding_index).second) {
@@ -541,8 +540,7 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 		}
 		auto raw_name = StringUtil::Lower(expression.function_name);
 		if (raw_name == "__gql_list_filter" || raw_name == "__gql_list_transform") {
-			if (expression.arguments.size() != 3 ||
-			    expression.arguments[1]->type != GqlExpressionType::LITERAL ||
+			if (expression.arguments.size() != 3 || expression.arguments[1]->type != GqlExpressionType::LITERAL ||
 			    expression.arguments[1]->literal.type != GqlLiteralType::STRING) {
 				throw InternalException("Invalid GQL list lambda expression");
 			}
@@ -583,14 +581,14 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			    result->arguments[0]->result_type.id == GqlTypeId::LIST) {
 				throw BinderException("GQL CAST requires one scalar argument");
 			}
-			result->result_type = {name == "__gql_cast_integer"  ? GqlTypeId::INTEGER
-			                       : name == "__gql_cast_float"  ? GqlTypeId::DOUBLE
-			                       : name == "__gql_cast_string" ? GqlTypeId::STRING
-			                       : (name == "__gql_cast_date" || name == "__gql_cast_timestamp" ||
-			                          name == "__gql_cast_time")
-			                           ? GqlTypeId::PROPERTY_VALUE
-			                           : GqlTypeId::BOOLEAN,
-			                       result->arguments[0]->result_type.nullable};
+			result->result_type = {
+			    name == "__gql_cast_integer"  ? GqlTypeId::INTEGER
+			    : name == "__gql_cast_float"  ? GqlTypeId::DOUBLE
+			    : name == "__gql_cast_string" ? GqlTypeId::STRING
+			    : (name == "__gql_cast_date" || name == "__gql_cast_timestamp" || name == "__gql_cast_time")
+			        ? GqlTypeId::PROPERTY_VALUE
+			        : GqlTypeId::BOOLEAN,
+			    result->arguments[0]->result_type.nullable};
 			return result;
 		}
 		if (name == "__gql_elements") {
@@ -637,6 +635,25 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			return result;
 		}
 		if (name == "count") {
+			// An element is null exactly when its ID is, and two elements are equal exactly when their
+			// IDs are. Counting the ID reads no other column of the element.
+			for (auto &argument : result->arguments) {
+				const auto type = argument->result_type;
+				if (argument->expression_type != GqlExpressionType::VARIABLE_REFERENCE ||
+				    (type.id != GqlTypeId::NODE && type.id != GqlTypeId::EDGE)) {
+					continue;
+				}
+				if (argument->binding_source == GqlBinding::Source::FOR) {
+					argument = ExternalElementId(argument);
+				} else if (argument->binding_source == GqlBinding::Source::GRAPH) {
+					auto id = make_shared_ptr<GqlBoundExpression>();
+					id->expression_type = GqlExpressionType::ELEMENT_ID;
+					id->binding_index = argument->binding_index;
+					id->result_type = {GqlTypeId::ELEMENT_ID, type.nullable};
+					id->left = argument;
+					argument = std::move(id);
+				}
+			}
 			result->result_type = {GqlTypeId::INTEGER, false};
 			return result;
 		}
@@ -700,8 +717,8 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 					throw BinderException("GQL function '%s' requires string arguments", expression.function_name);
 				}
 			}
-			result->result_type = {GqlTypeId::BOOLEAN,
-			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			result->result_type = {GqlTypeId::BOOLEAN, result->arguments[0]->result_type.nullable ||
+			                                               result->arguments[1]->result_type.nullable};
 			return result;
 		}
 		if (name == "substr") {
@@ -753,8 +770,8 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 					throw BinderException("GQL function 'string_split' requires string arguments");
 				}
 			}
-			result->result_type = {GqlTypeId::LIST,
-			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			result->result_type = {GqlTypeId::LIST, result->arguments[0]->result_type.nullable ||
+			                                            result->arguments[1]->result_type.nullable};
 			return result;
 		}
 		if (name == "reverse") {
@@ -786,8 +803,8 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			if (!IsScalar(result->arguments[1]->result_type.id)) {
 				throw BinderException("GQL IN requires a scalar left-hand operand");
 			}
-			result->result_type = {GqlTypeId::BOOLEAN,
-			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			result->result_type = {GqlTypeId::BOOLEAN, result->arguments[0]->result_type.nullable ||
+			                                               result->arguments[1]->result_type.nullable};
 			return result;
 		}
 		if (name == "labels") {
@@ -875,14 +892,14 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			return node_ref;
 		}
 		if (name == "keys" || name == "properties") {
-			if (result->arguments.size() != 1 ||
-			    (result->arguments[0]->result_type.id != GqlTypeId::NODE &&
-			     result->arguments[0]->result_type.id != GqlTypeId::EDGE)) {
+			if (result->arguments.size() != 1 || (result->arguments[0]->result_type.id != GqlTypeId::NODE &&
+			                                      result->arguments[0]->result_type.id != GqlTypeId::EDGE)) {
 				throw BinderException("GQL function '%s' requires one node or edge argument", expression.function_name);
 			}
 			auto &arg = result->arguments[0];
 			if (arg->binding_source != GqlBinding::Source::GRAPH) {
-				throw NotImplementedException("GQL function '%s' on an element from WITH/NEXT", expression.function_name);
+				throw NotImplementedException("GQL function '%s' on an element from WITH/NEXT",
+				                              expression.function_name);
 			}
 			result->function_name = name == "keys" ? "__gql_keys" : "__gql_properties";
 			result->binding_index = arg->binding_index;
@@ -941,8 +958,8 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 					throw BinderException("GQL function 'list_concat' requires list arguments");
 				}
 			}
-			result->result_type = {GqlTypeId::LIST,
-			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			result->result_type = {GqlTypeId::LIST, result->arguments[0]->result_type.nullable ||
+			                                            result->arguments[1]->result_type.nullable};
 			return result;
 		}
 		if (name == "len" || name == "size") {
@@ -950,8 +967,8 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 				throw BinderException("GQL function '%s' requires one argument", expression.function_name);
 			}
 			const auto arg_type = result->arguments[0]->result_type.id;
-			if (arg_type != GqlTypeId::STRING && arg_type != GqlTypeId::LIST &&
-			    arg_type != GqlTypeId::PROPERTY_VALUE && arg_type != GqlTypeId::NULL_VALUE) {
+			if (arg_type != GqlTypeId::STRING && arg_type != GqlTypeId::LIST && arg_type != GqlTypeId::PROPERTY_VALUE &&
+			    arg_type != GqlTypeId::NULL_VALUE) {
 				throw BinderException("GQL function '%s' requires a string or list argument", expression.function_name);
 			}
 			result->function_name = "len";
@@ -1025,32 +1042,32 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			    !IsNumeric(result->arguments[1]->result_type.id)) {
 				throw BinderException("GQL function '%s' requires two numeric arguments", expression.function_name);
 			}
-			result->result_type = {GqlTypeId::DOUBLE,
-			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			result->result_type = {GqlTypeId::DOUBLE, result->arguments[0]->result_type.nullable ||
+			                                              result->arguments[1]->result_type.nullable};
 			return result;
 		}
 		if (name == "regexp_matches") {
 			if (result->arguments.size() < 2 || result->arguments.size() > 3) {
 				throw BinderException("GQL function 'regexp_matches' requires two or three arguments");
 			}
-			result->result_type = {GqlTypeId::BOOLEAN,
-			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			result->result_type = {GqlTypeId::BOOLEAN, result->arguments[0]->result_type.nullable ||
+			                                               result->arguments[1]->result_type.nullable};
 			return result;
 		}
 		if (name == "regexp_replace") {
 			if (result->arguments.size() < 3 || result->arguments.size() > 4) {
 				throw BinderException("GQL function 'regexp_replace' requires three or four arguments");
 			}
-			result->result_type = {GqlTypeId::STRING,
-			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			result->result_type = {GqlTypeId::STRING, result->arguments[0]->result_type.nullable ||
+			                                              result->arguments[1]->result_type.nullable};
 			return result;
 		}
 		if (name == "lpad" || name == "rpad") {
 			if (result->arguments.size() != 3 || !IsNumeric(result->arguments[1]->result_type.id)) {
 				throw BinderException("GQL function '%s' requires (string, length, pad)", expression.function_name);
 			}
-			result->result_type = {GqlTypeId::STRING,
-			                       result->arguments[0]->result_type.nullable || result->arguments[2]->result_type.nullable};
+			result->result_type = {GqlTypeId::STRING, result->arguments[0]->result_type.nullable ||
+			                                              result->arguments[2]->result_type.nullable};
 			return result;
 		}
 		if (name == "strpos" || name == "instr") {
@@ -1058,8 +1075,8 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 				throw BinderException("GQL function '%s' requires two string arguments", expression.function_name);
 			}
 			result->function_name = "strpos";
-			result->result_type = {GqlTypeId::INTEGER,
-			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			result->result_type = {GqlTypeId::INTEGER, result->arguments[0]->result_type.nullable ||
+			                                               result->arguments[1]->result_type.nullable};
 			return result;
 		}
 		if (name == "concat") {
@@ -1070,8 +1087,8 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			if (result->arguments.size() != 2 || !IsNumeric(result->arguments[1]->result_type.id)) {
 				throw BinderException("GQL function 'repeat' requires (string, count)");
 			}
-			result->result_type = {GqlTypeId::STRING,
-			                       result->arguments[0]->result_type.nullable || result->arguments[1]->result_type.nullable};
+			result->result_type = {GqlTypeId::STRING, result->arguments[0]->result_type.nullable ||
+			                                              result->arguments[1]->result_type.nullable};
 			return result;
 		}
 		if (name == "nullif") {
@@ -1119,8 +1136,8 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			if (result->arguments.size() != 3) {
 				throw BinderException("GQL function 'date_diff' requires (part, start, end)");
 			}
-			result->result_type = {GqlTypeId::INTEGER,
-			                       result->arguments[1]->result_type.nullable || result->arguments[2]->result_type.nullable};
+			result->result_type = {GqlTypeId::INTEGER, result->arguments[1]->result_type.nullable ||
+			                                               result->arguments[2]->result_type.nullable};
 			return result;
 		}
 		if (name == "strftime") {
@@ -1167,7 +1184,8 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			result->result_type = {GqlTypeId::DOUBLE, true};
 			return result;
 		}
-		if (name == "quantile_cont" || name == "quantile_disc" || name == "percentile_cont" || name == "percentile_disc") {
+		if (name == "quantile_cont" || name == "quantile_disc" || name == "percentile_cont" ||
+		    name == "percentile_disc") {
 			if (result->arguments.size() != 2 || !IsNumeric(result->arguments[0]->result_type.id) ||
 			    !IsNumeric(result->arguments[1]->result_type.id)) {
 				throw BinderException("GQL aggregate '%s' requires (numeric, percentile)", expression.function_name);
@@ -1216,8 +1234,9 @@ shared_ptr<GqlBoundExpression> GqlBinder::BindExpression(const GqlExpression &ex
 			if (name == "round" && result->arguments.size() == 2 && !IsNumeric(result->arguments[1]->result_type.id)) {
 				throw BinderException("GQL function ROUND requires numeric arguments");
 			}
-			result->result_type = name == "sign" ? GqlType {GqlTypeId::INTEGER, result->arguments[0]->result_type.nullable}
-			                                     : result->arguments[0]->result_type;
+			result->result_type = name == "sign"
+			                          ? GqlType {GqlTypeId::INTEGER, result->arguments[0]->result_type.nullable}
+			                          : result->arguments[0]->result_type;
 			return result;
 		}
 		if (name == "sum" || name == "avg") {
@@ -2362,15 +2381,23 @@ GqlLogicalPlan GqlBinder::Bind(const GqlMatchStatement &statement) {
 		// so the inner MATCH can semijoin/seed directly from the materialized NEXT/WITH CTE.
 		if (!optional && predicate->expression_type == GqlExpressionType::BINARY &&
 		    predicate->binary_operator == GqlBinaryOperator::EQUAL && predicate->left && predicate->right) {
+			auto is_node = [&](idx_t binding_index) {
+				for (const auto &binding : bindings) {
+					if (binding.index == binding_index) {
+						return binding.type.id == GqlTypeId::NODE;
+					}
+				}
+				return false;
+			};
 			auto try_prop_seed = [&](const GqlBoundExpression &lhs, const GqlBoundExpression &rhs) {
 				if (lhs.expression_type == GqlExpressionType::PROPERTY_REFERENCE &&
-				    lhs.binding_index < bindings.size() && bindings[lhs.binding_index].type.id == GqlTypeId::NODE &&
+				    lhs.binding_source == GqlBinding::Source::GRAPH && is_node(lhs.binding_index) &&
 				    rhs.expression_type == GqlExpressionType::VARIABLE_REFERENCE &&
 				    rhs.binding_source == GqlBinding::Source::FOR &&
 				    rhs.binding_index >= GQL_FOR_SLOT_BASE + GQL_NEXT_INPUT_SLOT) {
-					external_node_seeds.push_back(
-					    {lhs.binding_index, rhs.binding_index - (GQL_FOR_SLOT_BASE + GQL_NEXT_INPUT_SLOT), "", "",
-					     lhs.property});
+					external_node_seeds.push_back({lhs.binding_index,
+					                               rhs.binding_index - (GQL_FOR_SLOT_BASE + GQL_NEXT_INPUT_SLOT), "",
+					                               "", lhs.property});
 					return true;
 				}
 				return false;

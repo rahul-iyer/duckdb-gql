@@ -40,11 +40,9 @@ TableFunction GqlDfsFunction();
 TableFunction GqlSsspFunction();
 TableFunction GqlWeightedSsspFunction();
 TableFunction GqlPageRankFunction();
+TableFunction GqlPersonalizedPageRankFunction();
 TableFunction GqlWccFunction();
 TableFunction GqlSccFunction();
-TableFunction GqlTriangleCountFunction();
-TableFunction GqlLccFunction();
-TableFunction GqlLouvainFunction();
 TableFunction GqlDegreeFunction();
 TableFunction GqlClosenessFunction();
 

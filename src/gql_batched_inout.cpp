@@ -8,6 +8,8 @@
 
 #include <cmath>
 
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/operator/projection/physical_tableinout_function.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
@@ -274,7 +276,8 @@ static void RestoreMissingJoinStats(ClientContext &context, LogicalOperator &op,
 	}
 }
 
-static bool TryReadStructPackConstant(const LogicalOperator &child, idx_t field_idx, Value &out) {
+static bool TryReadStructPackConstant(ClientContext &context, const LogicalOperator &child, idx_t field_idx,
+                                      Value &out) {
 	if (child.type != LogicalOperatorType::LOGICAL_PROJECTION) {
 		return false;
 	}
@@ -287,11 +290,8 @@ static bool TryReadStructPackConstant(const LogicalOperator &child, idx_t field_
 		return false;
 	}
 	const auto &arg = *func.GetChildren()[field_idx];
-	if (arg.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-		return false;
-	}
-	out = arg.Cast<BoundConstantExpression>().GetValue();
-	return true;
+	// Constant casts are not folded yet when the plan's cardinalities are set.
+	return arg.IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, arg, out);
 }
 
 static double CsrAverageDegree(const GqlCsrSnapshot &snapshot, const string &direction, const string &edge_label) {
@@ -341,8 +341,13 @@ static void PropagateGraphOperatorCardinalities(ClientContext &context, LogicalO
 		return;
 	}
 
+	Value v_rows;
+	if (is_expand && TryReadStructPackConstant(context, *get.children[0], 5, v_rows) && !v_rows.IsNull()) {
+		get.SetEstimatedCardinality(MaxValue<idx_t>(1, v_rows.GetValue<uint64_t>()));
+		return;
+	}
 	Value v_graph;
-	string graph_name = TryReadStructPackConstant(*get.children[0], 0, v_graph) && !v_graph.IsNull()
+	string graph_name = TryReadStructPackConstant(context, *get.children[0], 0, v_graph) && !v_graph.IsNull()
 	                        ? v_graph.GetValue<string>()
 	                        : GqlGetSelectedGraph(context);
 	auto snapshot = graph_name.empty() ? nullptr : GqlTryGetCsrSnapshot(context, graph_name);
@@ -357,10 +362,12 @@ static void PropagateGraphOperatorCardinalities(ClientContext &context, LogicalO
 	}
 
 	Value v_dir, v_label;
-	const string direction =
-	    TryReadStructPackConstant(*get.children[0], 2, v_dir) && !v_dir.IsNull() ? v_dir.GetValue<string>() : "out";
-	const string edge_label =
-	    TryReadStructPackConstant(*get.children[0], 3, v_label) && !v_label.IsNull() ? v_label.GetValue<string>() : "";
+	const string direction = TryReadStructPackConstant(context, *get.children[0], 2, v_dir) && !v_dir.IsNull()
+	                             ? v_dir.GetValue<string>()
+	                             : "out";
+	const string edge_label = TryReadStructPackConstant(context, *get.children[0], 3, v_label) && !v_label.IsNull()
+	                              ? v_label.GetValue<string>()
+	                              : "";
 	const double avg_deg = CsrAverageDegree(*snapshot, direction, edge_label);
 
 	if (is_expand) {
@@ -373,7 +380,7 @@ static void PropagateGraphOperatorCardinalities(ClientContext &context, LogicalO
 
 	// gql_csr_shortest_expand / gql_csr_path_expand
 	Value v_target;
-	if (name == "gql_csr_shortest_expand" && TryReadStructPackConstant(*get.children[0], 7, v_target) &&
+	if (name == "gql_csr_shortest_expand" && TryReadStructPackConstant(context, *get.children[0], 7, v_target) &&
 	    !v_target.IsNull()) {
 		// Point-to-point shortest path returns at most one path per input pair.
 		get.SetEstimatedCardinality(input_rows);
@@ -381,10 +388,10 @@ static void PropagateGraphOperatorCardinalities(ClientContext &context, LogicalO
 	}
 	idx_t max_hops = 2;
 	Value v_max, v_unbounded;
-	if (TryReadStructPackConstant(*get.children[0], 6, v_unbounded) && !v_unbounded.IsNull() &&
+	if (TryReadStructPackConstant(context, *get.children[0], 6, v_unbounded) && !v_unbounded.IsNull() &&
 	    v_unbounded.GetValue<bool>()) {
 		max_hops = 3;
-	} else if (TryReadStructPackConstant(*get.children[0], 5, v_max) && !v_max.IsNull()) {
+	} else if (TryReadStructPackConstant(context, *get.children[0], 5, v_max) && !v_max.IsNull()) {
 		max_hops = MinValue<idx_t>(3, MaxValue<idx_t>(1, v_max.GetValue<uint64_t>()));
 	}
 	const double fanout = std::pow(MaxValue<double>(1.0, avg_deg), static_cast<double>(max_hops));
@@ -394,9 +401,42 @@ static void PropagateGraphOperatorCardinalities(ClientContext &context, LogicalO
 	get.SetEstimatedCardinality(est);
 }
 
+//! Whether a plan has stages or union branches whose nested subplans can trigger DuckDB's common_subplan binder bug.
+static bool HasMultiStageOrUnion(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE || op.type == LogicalOperatorType::LOGICAL_UNION) {
+		return true;
+	}
+	for (const auto &child : op.children) {
+		if (HasMultiStageOrUnion(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Makes every scan differ from every other. DuckDB's common_subplan optimizer finds equal parts of a plan by
+//! comparing their serialized form, and fails to bind some plans that share parts within parts, as the stages and
+//! edge directions of a graph query do. The number of files is serialized and only read by scans of files.
+static void DistinguishScans(LogicalOperator &op, idx_t &next) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		const auto table = get.GetTable();
+		if (table ? table->IsDuckTable() : StringUtil::StartsWith(get.function.GetName().GetIdentifierName(), "gql_")) {
+			get.extra_info.total_files = next++;
+		}
+	}
+	for (auto &child : op.children) {
+		DistinguishScans(*child, next);
+	}
+}
+
 void GqlPreOptimizeMatchPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	if (!plan || !GqlPlanReuseStatementBindsMatch(input.context)) {
 		return;
+	}
+	if (HasMultiStageOrUnion(*plan)) {
+		idx_t next_scan = 0;
+		DistinguishScans(*plan, next_scan);
 	}
 	GqlAddEndpointEstimates(input.context, *plan);
 	PropagateGraphOperatorCardinalities(input.context, *plan);

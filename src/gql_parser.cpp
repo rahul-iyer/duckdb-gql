@@ -20,6 +20,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
@@ -42,11 +43,13 @@
 #include "cypher_transformer.hpp"
 #include "gql_binder.hpp"
 #include "gql_catalog.hpp"
+#include "gql_early_aggregate.hpp"
 #include "gql_csr.hpp"
 #include "gql_import.hpp"
 #include "gql_lowerer.hpp"
 #include "gql_mutation.hpp"
 #include "gql_sql_utils.hpp"
+#include "gql_stages.hpp"
 #include "gql_storage.hpp"
 #include "gql_transformer.hpp"
 
@@ -2698,12 +2701,20 @@ static bool SpliceQueryNode(QueryNode &target, const string &placeholder, unique
 static unique_ptr<SQLStatement> LowerCompositeQuery(const GqlCompositeQueryStatement &composite,
                                                     ParserOptions &options);
 
+//! Rows a query reads that no query before it returns.
+struct GqlQueryInput {
+	shared_ptr<SQLStatement> rows;
+	vector<pair<string, GqlType>> columns;
+};
+
 //! Binds a MATCH statement, first lowering the query a NEXT statement reads.
-static vector<GqlLogicalPlan> BindQueryPlans(const GqlMatchStatement &match, ParserOptions &options);
+static vector<GqlLogicalPlan> BindQueryPlans(const GqlMatchStatement &match, ParserOptions &options,
+                                             const GqlQueryInput *input = nullptr);
 
 //! Lowers a query statement and reports its result columns.
 static unique_ptr<SQLStatement> LowerQueryStatement(const GqlStatement &statement, ParserOptions &options,
-                                                    vector<pair<string, GqlType>> &columns) {
+                                                    vector<pair<string, GqlType>> &columns,
+                                                    vector<GqlColumnSource> *sources = nullptr) {
 	if (statement.type == GqlStatementType::COMPOSITE_QUERY) {
 		auto &composite = statement.Cast<GqlCompositeQueryStatement>();
 		columns =
@@ -2712,7 +2723,7 @@ static unique_ptr<SQLStatement> LowerQueryStatement(const GqlStatement &statemen
 	}
 	auto plans = BindQueryPlans(statement.Cast<GqlMatchStatement>(), options);
 	columns = GqlBinder::ResultColumns(plans[0]);
-	return GqlLowerSelect(std::move(plans));
+	return GqlLowerSelect(std::move(plans), sources);
 }
 
 static unique_ptr<SelectStatement> AsSelectStatement(unique_ptr<QueryNode> node) {
@@ -2789,10 +2800,9 @@ static unordered_set<string> ExistsBodyVariables(const GqlMatchStatement &body) 
 	return names;
 }
 
-//! An EXISTS predicate's body: one linear mandatory MATCH that returns only its match count (see
-//! GqlTransformer::TransformExists), with no OPTIONAL MATCH or quantified/shortest paths that
-//! depend on incoming bindings being pre-anchored.
-static bool IsPlainExistsBody(const GqlInlineCall &call) {
+//! An EXISTS predicate's body: one linear query of patterns and predicates that returns only its
+//! match count (see GqlTransformer::TransformExists), so ExistsBodyVariables sees every name in it.
+static bool IsExistsBody(const GqlInlineCall &call) {
 	if (call.optional || call.has_scope || !call.body || call.body->type != GqlStatementType::MATCH) {
 		return false;
 	}
@@ -2804,7 +2814,19 @@ static bool IsPlainExistsBody(const GqlInlineCall &call) {
 	if (!count || count->type != GqlExpressionType::FUNCTION || !count->aggregate) {
 		return false;
 	}
-	for (const auto &pattern : body.patterns) {
+	return !body.previous && !body.input_call && body.let_bindings.empty() && body.for_items.empty() &&
+	       body.procedure_calls.empty() && body.inline_calls.empty() && body.mutations.empty() && !body.insertion &&
+	       !body.has_mutation && body.order_by.empty() && body.group_by_variables.empty() && !body.distinct &&
+	       !body.has_offset && !body.has_limit && !body.return_all;
+}
+
+//! An EXISTS body with no OPTIONAL MATCH or quantified/shortest paths, which depend on incoming
+//! bindings being pre-anchored.
+static bool IsPlainExistsBody(const GqlInlineCall &call) {
+	if (!IsExistsBody(call)) {
+		return false;
+	}
+	for (const auto &pattern : call.body->Cast<GqlMatchStatement>().patterns) {
 		if (pattern.optional) {
 			return false;
 		}
@@ -2814,10 +2836,7 @@ static bool IsPlainExistsBody(const GqlInlineCall &call) {
 			}
 		}
 	}
-	return !body.previous && !body.input_call && body.let_bindings.empty() && body.for_items.empty() &&
-	       body.procedure_calls.empty() && body.inline_calls.empty() && body.mutations.empty() && !body.insertion &&
-	       !body.has_mutation && body.order_by.empty() && body.group_by_variables.empty() && !body.distinct &&
-	       !body.has_offset && !body.has_limit && !body.return_all;
+	return true;
 }
 
 static unique_ptr<ParsedExpression> ElementKey(const string &table, const string &column, GqlTypeId type) {
@@ -2858,7 +2877,8 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 		}
 		// Every pattern occurrence of this variable in the body must have the same element kind
 		// (node vs edge) as the incoming column, and it must actually appear in a pattern.
-		const auto expected_kind = type == GqlTypeId::NODE ? GqlPatternElementType::VERTEX : GqlPatternElementType::EDGE;
+		const auto expected_kind =
+		    type == GqlTypeId::NODE ? GqlPatternElementType::VERTEX : GqlPatternElementType::EDGE;
 		bool matched_in_pattern = false;
 		for (const auto &pattern : body_match.patterns) {
 			if (pattern.variable.value == name) {
@@ -2883,13 +2903,15 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 	}
 
 	const string outer_alias = "__gql_call_outer";
-	auto outer_column = [&](idx_t column) { return "__gql_outer_" + to_string(column); };
+	auto outer_column = [&](idx_t column) {
+		return "__gql_outer_" + to_string(column);
+	};
 
 	// Fast path: single-edge existence probe `(v0)-[e]->(v1)` (or `<-` / `-`) between two
 	// incoming outer nodes with no extra filters, lowered directly to a vectorized CSR probe
 	// instead of materializing `SELECT DISTINCT` + a full-table LEFT/ANTI hash join.
-	if (options.context && body_match.predicates.empty() &&
-	    body_match.patterns.size() == 1 && body_match.patterns[0].elements.size() == 3) {
+	if (options.context && body_match.predicates.empty() && body_match.patterns.size() == 1 &&
+	    body_match.patterns[0].elements.size() == 3) {
 		const auto &elems = body_match.patterns[0].elements;
 		const auto &v0 = elems[0];
 		const auto &e = elems[1];
@@ -2935,8 +2957,11 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 					}
 				}
 				auto graph_name = GqlGetSelectedGraph(*options.context);
-				if (direction_compatible && !graph_name.empty() &&
-				    GqlTryGetCsrSnapshot(*options.context, graph_name)) {
+				auto snapshot = direction_compatible && !graph_name.empty()
+				                    ? GqlTryGetCsrSnapshot(*options.context, graph_name)
+				                    : nullptr;
+				// The outer rows are unknown here, and may be every vertex.
+				if (snapshot && GqlCsrFitsMemory(*options.context, *snapshot)) {
 					const string direction = e.edge_direction == GqlEdgeDirection::RIGHT  ? "out"
 					                         : e.edge_direction == GqlEdgeDirection::LEFT ? "in"
 					                                                                      : "any";
@@ -2964,8 +2989,8 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 
 					auto probed = make_uniq<SelectNode>();
 					for (idx_t column = 0; column < outer_columns.size(); column++) {
-						probed->select_list.push_back(
-						    make_uniq<ColumnRefExpression>(Identifier(outer_column(column)), Identifier(incoming_alias)));
+						probed->select_list.push_back(make_uniq<ColumnRefExpression>(Identifier(outer_column(column)),
+						                                                             Identifier(incoming_alias)));
 					}
 					probed->select_list.push_back(std::move(count));
 					probed->from_table = std::move(incoming);
@@ -3030,14 +3055,15 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 	distinct_body->from_table = std::move(body_rows);
 	distinct_body->modifiers.push_back(make_uniq<DistinctModifier>());
 	for (idx_t index = 0; index < keys.size(); index++) {
-		distinct_body->select_list.push_back(
-		    make_uniq<ColumnRefExpression>(Identifier("__gql_body_" + to_string(index)), Identifier("__gql_exists_raw")));
+		distinct_body->select_list.push_back(make_uniq<ColumnRefExpression>(
+		    Identifier("__gql_body_" + to_string(index)), Identifier("__gql_exists_raw")));
 	}
 	auto present_literal = ConstantExpression::FromValue(Value::BIGINT(1));
 	present_literal->SetAlias(Identifier("__gql_exists_present"));
 	distinct_body->select_list.push_back(std::move(present_literal));
 
-	auto right_ref = make_uniq<SubqueryRef>(AsSelectStatement(std::move(distinct_body)), Identifier("__gql_exists_body"));
+	auto right_ref =
+	    make_uniq<SubqueryRef>(AsSelectStatement(std::move(distinct_body)), Identifier("__gql_exists_body"));
 
 	// The incoming rows with each key's id as a column of its own, which the join correlates on.
 	auto with_ids = make_uniq<SelectNode>();
@@ -3063,7 +3089,8 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 		unique_ptr<ParsedExpression> equal = make_uniq<ComparisonExpression>(
 		    ExpressionType::COMPARE_EQUAL,
 		    make_uniq<ColumnRefExpression>(Identifier("__gql_exists_id_" + to_string(index)), Identifier(outer_alias)),
-		    make_uniq<ColumnRefExpression>(Identifier("__gql_body_" + to_string(index)), Identifier("__gql_exists_body")));
+		    make_uniq<ColumnRefExpression>(Identifier("__gql_body_" + to_string(index)),
+		                                   Identifier("__gql_exists_body")));
 		if (condition) {
 			condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(condition),
 			                                             std::move(equal));
@@ -3085,7 +3112,8 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 
 	auto joined = make_uniq<SelectNode>();
 	for (idx_t column = 0; column < outer_columns.size(); column++) {
-		joined->select_list.push_back(make_uniq<ColumnRefExpression>(Identifier(outer_column(column)), Identifier(outer_alias)));
+		joined->select_list.push_back(
+		    make_uniq<ColumnRefExpression>(Identifier(outer_column(column)), Identifier(outer_alias)));
 	}
 	joined->select_list.push_back(std::move(count));
 	joined->from_table = std::move(join);
@@ -3099,12 +3127,14 @@ static unique_ptr<SQLStatement> TryLowerExistsCall(const GqlInlineCall &call, un
 //! the call's body yields for it. The body sees the imported variables through one
 //! correlated row, so DuckDB runs it as a lateral join.
 static unique_ptr<SQLStatement> LowerInlineCallInput(const GqlMatchStatement &match, ParserOptions &options,
-                                                     vector<pair<string, GqlType>> &columns) {
+                                                     vector<pair<string, GqlType>> &columns,
+                                                     vector<GqlColumnSource> &sources) {
 	const auto &call = *match.input_call;
 	vector<pair<string, GqlType>> outer_columns;
 	unique_ptr<SQLStatement> outer;
 	if (match.previous) {
-		outer = LowerQueryStatement(*match.previous, options, outer_columns);
+		// The previous rows' columns come first; the call may repeat a row, never add a value.
+		outer = LowerQueryStatement(*match.previous, options, outer_columns, &sources);
 	}
 	vector<idx_t> imported;
 	if (call.has_scope) {
@@ -3119,8 +3149,15 @@ static unique_ptr<SQLStatement> LowerInlineCallInput(const GqlMatchStatement &ma
 			imported.push_back(column);
 		}
 	} else {
+		// An EXISTS body runs once per distinct combination of what it imports, so it imports only
+		// the variables it names.
+		const bool names_known = IsExistsBody(call);
+		auto referenced =
+		    names_known ? ExistsBodyVariables(call.body->Cast<GqlMatchStatement>()) : unordered_set<string>();
 		for (idx_t column = 0; column < outer_columns.size(); column++) {
-			imported.push_back(column);
+			if (!names_known || referenced.find(outer_columns[column].first) != referenced.end()) {
+				imported.push_back(column);
+			}
 		}
 	}
 
@@ -3140,22 +3177,16 @@ static unique_ptr<SQLStatement> LowerInlineCallInput(const GqlMatchStatement &ma
 		if (body_match.previous || body_match.input_call) {
 			throw NotImplementedException("GQL inline procedure body with NEXT or inline calls that imports variables");
 		}
-		vector<pair<string, GqlType>> imported_columns;
+		GqlQueryInput input;
 		auto row = make_uniq<SelectNode>();
 		row->from_table = make_uniq<EmptyTableRef>();
 		for (auto column : imported) {
-			imported_columns.push_back(outer_columns[column]);
+			input.columns.push_back(outer_columns[column]);
 			row->select_list.push_back(make_uniq<ColumnRefExpression>(Identifier("__gql_outer_" + to_string(column)),
 			                                                          Identifier("__gql_call_outer")));
 		}
-		shared_ptr<SQLStatement> correlated_row = AsSelectStatement(std::move(row));
-		GqlBinder binder;
-		binder.SetEdgeTypes(ReadEdgeTypes(options));
-		binder.SetInputColumns(std::move(imported_columns));
-		auto plans = binder.BindAlternatives(body_match);
-		for (auto &plan : plans) {
-			plan.for_lowering->previous = correlated_row;
-		}
+		input.rows = AsSelectStatement(std::move(row));
+		auto plans = BindQueryPlans(body_match, options, &input);
 		body_columns = GqlBinder::ResultColumns(plans[0]);
 		body = GqlLowerSelect(std::move(plans));
 	}
@@ -3209,23 +3240,49 @@ static unique_ptr<SQLStatement> LowerInlineCallInput(const GqlMatchStatement &ma
 	return AsSelectStatement(std::move(joined));
 }
 
-static vector<GqlLogicalPlan> BindQueryPlans(const GqlMatchStatement &match, ParserOptions &options) {
+static vector<GqlLogicalPlan> BindQueryPlans(const GqlMatchStatement &match, ParserOptions &options,
+                                             const GqlQueryInput *input) {
+	if (auto split = GqlSplitVaryingOptional(match, input != nullptr)) {
+		return BindQueryPlans(*split, options, input);
+	}
+	if (options.context && !input) {
+		if (auto stages = GqlAggregateEarly(*options.context, match)) {
+			try {
+				return BindQueryPlans(*stages, options);
+			} catch (const std::exception &) {
+				// The query as written either binds or says what is wrong with it.
+			}
+		}
+	}
 	GqlBinder binder;
 	binder.SetEdgeTypes(ReadEdgeTypes(options));
 	shared_ptr<SQLStatement> previous;
+	shared_ptr<vector<GqlLogicalPlan>> previous_plans;
+	vector<GqlColumnSource> sources;
 	if (match.input_call) {
 		vector<pair<string, GqlType>> columns;
-		previous = LowerInlineCallInput(match, options, columns);
+		previous = LowerInlineCallInput(match, options, columns, sources);
 		binder.SetInputColumns(std::move(columns));
+	} else if (match.previous && match.previous->type == GqlStatementType::MATCH) {
+		auto plans = BindQueryPlans(match.previous->Cast<GqlMatchStatement>(), options, input);
+		binder.SetInputColumns(GqlBinder::ResultColumns(plans[0]));
+		previous_plans = make_shared_ptr<vector<GqlLogicalPlan>>(std::move(plans));
 	} else if (match.previous) {
 		vector<pair<string, GqlType>> columns;
-		previous = LowerQueryStatement(*match.previous, options, columns);
+		previous = LowerQueryStatement(*match.previous, options, columns, &sources);
 		binder.SetInputColumns(std::move(columns));
+	} else if (input) {
+		previous = input->rows;
+		binder.SetInputColumns(input->columns);
 	}
 	auto plans = binder.BindAlternatives(match);
 	for (auto &plan : plans) {
+		if (previous_plans) {
+			plan.for_lowering->previous_plans = previous_plans;
+		}
 		if (previous) {
 			plan.for_lowering->previous = previous;
+			plan.for_lowering->next_sources = sources;
 		}
 	}
 	return plans;
@@ -3453,8 +3510,9 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 		return ParserOverrideResult();
 	}
 	const string &parse_input = explicit_cypher ? cypher_query : query;
-	auto substituted = options.context ? SubstituteSessionParameters(parse_input, GqlGetSessionParameters(*options.context))
-	                                   : parse_input;
+	auto substituted = options.context
+	                       ? SubstituteSessionParameters(parse_input, GqlGetSessionParameters(*options.context))
+	                       : parse_input;
 	auto parsed = use_cypher ? CypherParse(substituted) : GqlParse(nullptr, substituted);
 	if (parsed.type == ParserExtensionResultType::DISPLAY_EXTENSION_ERROR) {
 		throw ParserException::SyntaxError(parse_input, parsed.error, parsed.error_location);
@@ -3516,9 +3574,8 @@ ParserOverrideResult GqlParserOverride(ParserExtensionInfo *, const string &quer
 		const bool referenced_write =
 		    writes && options.context && GqlLoadReferencedWriteGraph(*options.context, referenced_graph);
 		GqlTableGraphBinding partitioned_graph;
-		const bool partitioned_write =
-		    !referenced_write && writes && options.context &&
-		    GqlLoadPartitionedWriteGraph(*options.context, partitioned_graph);
+		const bool partitioned_write = !referenced_write && writes && options.context &&
+		                               GqlLoadPartitionedWriteGraph(*options.context, partitioned_graph);
 		if (referenced_write && gql_ptr->statement->type == GqlStatementType::MERGE) {
 			throw NotImplementedException("MERGE is not supported for referenced graphs");
 		}

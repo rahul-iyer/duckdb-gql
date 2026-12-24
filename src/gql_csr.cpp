@@ -1,5 +1,8 @@
 #include "gql_csr.hpp"
 
+#include "gql_parallel.hpp"
+#include "gql_projection.hpp"
+
 #include "gql_catalog.hpp"
 #include "gql_optimizer.hpp"
 #include "gql_sql_utils.hpp"
@@ -416,6 +419,8 @@ struct GqlDerivedGraphStorageState : ObjectCacheEntry {
 	mutex lock;
 	//! Held across a delta catch-up's queries, so readers don't repeat each other's scan.
 	mutex delta_catch_up_lock;
+	//! Held while a CSR is written to the database.
+	mutex save_lock;
 	std::condition_variable build_finished;
 	unordered_map<uint64_t, vector<shared_ptr<GqlCsrSnapshot>>> snapshots;
 	unordered_set<uint64_t> builds_in_progress;
@@ -491,6 +496,14 @@ static void EvictColdSnapshotsLocked(GqlDerivedGraphStorageState &storage, idx_t
 		}
 	}
 	storage.cached_memory_bytes.store(total, std::memory_order_relaxed);
+}
+
+static shared_ptr<GqlDerivedGraphStorageState> GetDerivedGraphStorageState(ClientContext &context);
+
+void GqlDropIdleCsrs(ClientContext &context) {
+	auto storage = GetDerivedGraphStorageState(context);
+	lock_guard<mutex> guard(storage->lock);
+	EvictColdSnapshotsLocked(*storage, 0);
 }
 
 static shared_ptr<GqlDerivedGraphStorageState> GetDerivedGraphStorageState(ClientContext &context) {
@@ -966,10 +979,15 @@ static uint64_t ReadCsrRowWatermark(Connection &connection, const string &table)
 	    .GetValue<uint64_t>();
 }
 
-static void BuildTypedCsrSlices(GqlCsrSnapshot &snapshot) {
-	const auto &csnap = snapshot;
-	snapshot.typed_csr_slices.clear();
+static void DropTypedCsrSlices(GqlCsrSnapshot &snapshot) {
+	vector<GqlTypedCsrSlice>().swap(snapshot.typed_csr_slices);
 	snapshot.typed_csr_by_edge_label.clear();
+	snapshot.heap_memory.Release();
+}
+
+static void BuildTypedCsrSlices(ClientContext &context, GqlCsrSnapshot &snapshot) {
+	const auto &csnap = snapshot;
+	DropTypedCsrSlices(snapshot);
 	if (!csnap.partitioned_managed || !csnap.vertex_partitions_disjoint || csnap.vertex_partitions.empty() ||
 	    csnap.edge_partitions.empty() || csnap.outgoing_offsets.empty()) {
 		return;
@@ -1012,111 +1030,95 @@ static void BuildTypedCsrSlices(GqlCsrSnapshot &snapshot) {
 		slice.edge_base_id = ep.min_id;
 		slice.edge_ids_match_rowids = ep.ids_match_rowids;
 
-		slice.out_offsets.assign(NumericCast<idx_t>(src_vp.row_count) + 1, 0);
-		if (has_incoming) {
-			slice.in_offsets.assign(NumericCast<idx_t>(dst_vp.row_count) + 1, 0);
+		const auto src_count = NumericCast<idx_t>(src_vp.row_count);
+		const auto dst_count = NumericCast<idx_t>(dst_vp.row_count);
+		const auto slice_bytes = [&](idx_t edges) {
+			return edges * (sizeof(uint32_t) + (has_edge_ids ? sizeof(uint64_t) : 0));
+		};
+		// Slices only make reads faster, so they are left out rather than exceed the memory limit.
+		if (!snapshot.heap_memory.TryGrow(context,
+		                                  (src_count + 1 + (has_incoming ? dst_count + 1 : 0)) * sizeof(uint32_t))) {
+			DropTypedCsrSlices(snapshot);
+			return;
 		}
-		for (uint64_t local_src = 0; local_src < src_vp.row_count; local_src++) {
-			idx_t src_ord = 0;
-			if (!GqlTryGetCsrOrdinal(csnap, src_vp.min_id + local_src, src_ord)) {
-				continue;
-			}
-			const auto start = csnap.outgoing_offsets[src_ord];
-			const auto end = csnap.outgoing_offsets[src_ord + 1];
-			for (idx_t pos = start; pos < end; pos++) {
-				if (csnap.outgoing_label_ids[pos] != slice.edge_label_id) {
-					continue;
-				}
-				const auto dst_id = csnap.vertex_ids[csnap.outgoing_neighbors[pos]];
-				if (dst_id < dst_vp.min_id || dst_id > dst_vp.max_id) {
-					continue;
-				}
-				slice.out_offsets[local_src + 1]++;
-				if (has_incoming) {
-					slice.in_offsets[dst_id - dst_vp.min_id + 1]++;
-				}
-			}
-		}
-		for (idx_t i = 1; i < slice.out_offsets.size(); i++) {
-			slice.out_offsets[i] += slice.out_offsets[i - 1];
-		}
-		const auto total_out = slice.out_offsets.back();
-		slice.out_neighbors.resize(total_out);
-		if (has_edge_ids) {
-			slice.out_edge_ids.resize(total_out);
-		}
-		if (has_incoming) {
-			for (idx_t i = 1; i < slice.in_offsets.size(); i++) {
-				slice.in_offsets[i] += slice.in_offsets[i - 1];
-			}
-			const auto total_in = slice.in_offsets.back();
-			slice.in_neighbors.resize(total_in);
-			if (has_edge_ids) {
-				slice.in_edge_ids.resize(total_in);
-			}
-		}
-		auto out_cursor = slice.out_offsets;
-		auto in_cursor = slice.in_offsets;
-		for (uint64_t local_src = 0; local_src < src_vp.row_count; local_src++) {
-			idx_t src_ord = 0;
-			if (!GqlTryGetCsrOrdinal(csnap, src_vp.min_id + local_src, src_ord)) {
-				continue;
-			}
-			const auto start = csnap.outgoing_offsets[src_ord];
-			const auto end = csnap.outgoing_offsets[src_ord + 1];
-			for (idx_t pos = start; pos < end; pos++) {
-				if (csnap.outgoing_label_ids[pos] != slice.edge_label_id) {
-					continue;
-				}
-				const auto dst_id = csnap.vertex_ids[csnap.outgoing_neighbors[pos]];
-				if (dst_id < dst_vp.min_id || dst_id > dst_vp.max_id) {
-					continue;
-				}
-				const auto local_dst = NumericCast<uint32_t>(dst_id - dst_vp.min_id);
-				const auto out_pos = out_cursor[local_src]++;
-				slice.out_neighbors[out_pos] = local_dst;
-				if (has_edge_ids) {
-					slice.out_edge_ids[out_pos] = csnap.outgoing_edge_ids[pos];
-				}
-				if (has_incoming) {
-					const auto in_pos = in_cursor[local_dst]++;
-					slice.in_neighbors[in_pos] = NumericCast<uint32_t>(local_src);
-					if (has_edge_ids) {
-						slice.in_edge_ids[in_pos] = csnap.outgoing_edge_ids[pos];
-					}
-				}
-			}
-		}
-		// Sort each adjacency list by local neighbor ID for sequential next-hop cache locality.
-		auto sort_adj = [&](const vector<uint32_t> &offsets, vector<uint32_t> &nbrs, vector<uint64_t> &eids) {
-			vector<pair<uint32_t, uint64_t>> pairs;
-			for (idx_t v = 0; v + 1 < offsets.size(); v++) {
-				const auto s = offsets[v];
-				const auto e = offsets[v + 1];
-				if (e - s <= 1) {
-					continue;
-				}
-				if (eids.empty()) {
-					std::sort(nbrs.begin() + s, nbrs.begin() + e);
-				} else {
-					pairs.resize(e - s);
-					for (idx_t k = 0; k < e - s; k++) {
-						pairs[k] = {nbrs[s + k], eids[s + k]};
-					}
-					std::sort(pairs.begin(), pairs.end(),
-					          [](const pair<uint32_t, uint64_t> &a, const pair<uint32_t, uint64_t> &b) {
-						          return a.first < b.first;
-					          });
-					for (idx_t k = 0; k < e - s; k++) {
-						nbrs[s + k] = pairs[k].first;
-						eids[s + k] = pairs[k].second;
-					}
+		// Calls function(local target, position) for the edges of this slice that leave a vertex.
+		auto for_each_edge = [&](idx_t local_src, auto &&function) {
+			const auto ordinal = slice.src_base_ordinal + local_src;
+			const auto end = NumericCast<idx_t>(csnap.outgoing_offsets[ordinal + 1]);
+			for (auto position = NumericCast<idx_t>(csnap.outgoing_offsets[ordinal]); position < end; position++) {
+				const auto target = csnap.outgoing_neighbors[position];
+				if (csnap.outgoing_label_ids[position] == slice.edge_label_id && target >= slice.dst_base_ordinal &&
+				    target - slice.dst_base_ordinal < dst_count) {
+					function(static_cast<uint32_t>(target - slice.dst_base_ordinal), position);
 				}
 			}
 		};
-		sort_adj(slice.out_offsets, slice.out_neighbors, slice.out_edge_ids);
+		static constexpr idx_t GRAIN = 4096;
+		slice.out_offsets.assign(src_count + 1, 0);
+		GqlParallelFor(context, src_count, GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+			for (idx_t local_src = begin; local_src < end; local_src++) {
+				uint32_t degree = 0;
+				for_each_edge(local_src, [&](uint32_t, idx_t) { degree++; });
+				slice.out_offsets[local_src + 1] = degree;
+			}
+		});
+		FinalizeOffsets(slice.out_offsets);
+		const auto edge_total = static_cast<idx_t>(slice.out_offsets.back());
+		if (!snapshot.heap_memory.TryGrow(context, slice_bytes(edge_total) * (has_incoming ? 2 : 1))) {
+			DropTypedCsrSlices(snapshot);
+			return;
+		}
+		slice.out_neighbors.resize(edge_total);
+		if (has_edge_ids) {
+			slice.out_edge_ids.resize(edge_total);
+		}
+		GqlParallelFor(context, src_count, GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+			vector<pair<uint32_t, uint64_t>> edges;
+			for (idx_t local_src = begin; local_src < end; local_src++) {
+				edges.clear();
+				for_each_edge(local_src, [&](uint32_t local_dst, idx_t position) {
+					edges.emplace_back(local_dst, has_edge_ids ? csnap.outgoing_edge_ids[position] : 0);
+				});
+				// Lists are in order of neighbor, for binary searches and merges.
+				std::sort(edges.begin(), edges.end());
+				idx_t target = slice.out_offsets[local_src];
+				for (const auto &edge : edges) {
+					slice.out_neighbors[target] = edge.first;
+					if (has_edge_ids) {
+						slice.out_edge_ids[target] = edge.second;
+					}
+					target++;
+				}
+			}
+		});
 		if (has_incoming) {
-			sort_adj(slice.in_offsets, slice.in_neighbors, slice.in_edge_ids);
+			// Reading the sources in order leaves each target's list in order. Workers split the targets.
+			slice.in_offsets.assign(dst_count + 1, 0);
+			slice.in_neighbors.resize(edge_total);
+			if (has_edge_ids) {
+				slice.in_edge_ids.resize(edge_total);
+			}
+			for (const auto local_dst : slice.out_neighbors) {
+				slice.in_offsets[local_dst + 1]++;
+			}
+			FinalizeOffsets(slice.in_offsets);
+			auto in_cursor = slice.in_offsets;
+			GqlParallelRanges(context, slice.in_offsets, edge_total, [&](idx_t first, idx_t last) {
+				for (idx_t local_src = 0; local_src < src_count; local_src++) {
+					const auto end = slice.out_offsets[local_src + 1];
+					for (auto position = slice.out_offsets[local_src]; position < end; position++) {
+						const auto local_dst = slice.out_neighbors[position];
+						if (local_dst < first || local_dst >= last) {
+							continue;
+						}
+						const auto target = in_cursor[local_dst]++;
+						slice.in_neighbors[target] = static_cast<uint32_t>(local_src);
+						if (has_edge_ids) {
+							slice.in_edge_ids[target] = slice.out_edge_ids[position];
+						}
+					}
+				}
+			});
 		}
 		// Partition this typed slice into 2^17-vertex NodeGroup chunks for O(1) chunk
 		// addressing, fine-grained observability, and GraphAr-style Parquet CSR export.
@@ -1145,6 +1147,50 @@ static void BuildTypedCsrSlices(GqlCsrSnapshot &snapshot) {
 		snapshot.typed_csr_slices.push_back(std::move(slice));
 	}
 }
+
+//! Edges read from the tables, to be placed in the CSR together.
+struct CsrEdgeBatch {
+	static constexpr idx_t ROWS = 1 << 19;
+	static constexpr idx_t GRAIN = 1 << 14;
+
+	vector<uint64_t> ids;
+	//! Vertex IDs, and once resolved their ordinals.
+	vector<idx_t> sources;
+	vector<idx_t> targets;
+	vector<uint32_t> labels;
+	vector<double> weights;
+
+	idx_t Count() const {
+		return ids.size();
+	}
+	void Clear() {
+		ids.clear();
+		sources.clear();
+		targets.clear();
+		labels.clear();
+		weights.clear();
+	}
+	void Resolve(ClientContext &context, const GqlCsrSnapshot &snapshot) {
+		atomic<idx_t> invalid(Count());
+		GqlParallelFor(context, Count(), GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+			for (idx_t row = begin; row < end; row++) {
+				if (GqlTryGetCsrOrdinal(snapshot, sources[row], sources[row]) &&
+				    GqlTryGetCsrOrdinal(snapshot, targets[row], targets[row])) {
+					continue;
+				}
+				// Report the first one, whichever worker finds it.
+				auto first = invalid.load();
+				while (row < first && !invalid.compare_exchange_weak(first, row)) {
+				}
+				return;
+			}
+		});
+		if (invalid < Count()) {
+			throw InvalidInputException("Graph contains edge %llu with an invalid endpoint",
+			                            static_cast<unsigned long long>(ids[invalid]));
+		}
+	}
+};
 
 static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, const string &graph_name,
                                                      GqlCsrCapabilities requested_capabilities,
@@ -1390,7 +1436,16 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	    GqlQuery(connection, "SELECT count(*)::UBIGINT" +
 	                             string(build_vertex_row_ids ? ", coalesce(max(rowid), 0)::UBIGINT" : "") + " FROM " +
 	                             QualifiedTable(binding.vertex));
-	snapshot->vertex_ids.reserve(NumericCast<idx_t>(vertex_count->GetValue(0, 0).GetValue<uint64_t>()));
+	const auto planned_vertices = NumericCast<idx_t>(vertex_count->GetValue(0, 0).GetValue<uint64_t>());
+	const string purpose = "Building the CSR of graph '" + graph_name + "'";
+	// What a vertex takes outside of pages until the arrays are done: its ID and labels, and per direction an
+	// offset, a cursor and a degree count.
+	GqlMemoryReservation scratch;
+	scratch.Grow(context,
+	             planned_vertices * (sizeof(uint64_t) + (build_vertex_labels ? 16 : 0) +
+	                                 (idx_t(build_outgoing) + idx_t(build_incoming)) * 3 * sizeof(uint64_t)),
+	             purpose);
+	snapshot->vertex_ids.reserve(planned_vertices);
 	if (build_vertex_row_ids) {
 		snapshot->has_vertex_row_ids = true;
 		snapshot->vertex_row_ids.Resize(
@@ -1497,6 +1552,7 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	const bool fast_partitioned_ordinals =
 	    snapshot->partitioned_managed && snapshot->vertex_partitions_disjoint && snapshot->vertex_ids_match_rowids;
 	if (!snapshot->dense_vertex_ids && !fast_partitioned_ordinals) {
+		scratch.Grow(context, snapshot->vertex_ids.size() * 40, purpose);
 		snapshot->ordinal_by_id.reserve(snapshot->vertex_ids.size());
 		for (idx_t ordinal = 0; ordinal < snapshot->vertex_ids.size(); ordinal++) {
 			snapshot->ordinal_by_id.emplace(snapshot->vertex_ids[ordinal], ordinal);
@@ -1583,55 +1639,70 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	if (!partitioned_managed) {
 		snapshot->edge_ids_match_rowids = build_edge_ids && managed_edges;
 	}
-	while (auto chunk = FetchCsrRows(*degree_rows)) {
-		UnifiedVectorFormat edge_id_data;
-		UnifiedVectorFormat source_data;
-		UnifiedVectorFormat target_data;
-		UnifiedVectorFormat row_id_data;
-		chunk->data[0].ToUnifiedFormat(chunk->size(), edge_id_data);
-		chunk->data[1].ToUnifiedFormat(chunk->size(), source_data);
-		chunk->data[2].ToUnifiedFormat(chunk->size(), target_data);
-		chunk->data[3].ToUnifiedFormat(chunk->size(), row_id_data);
-		auto edge_id_values = UnifiedVectorFormat::GetData<uint64_t>(edge_id_data);
-		auto source_values = UnifiedVectorFormat::GetData<uint64_t>(source_data);
-		auto target_values = UnifiedVectorFormat::GetData<uint64_t>(target_data);
-		auto row_id_values = UnifiedVectorFormat::GetData<uint64_t>(row_id_data);
-		for (idx_t row = 0; row < chunk->size(); row++) {
-			auto edge_index = edge_id_data.sel->get_index(row);
-			auto source_index = source_data.sel->get_index(row);
-			auto target_index = target_data.sel->get_index(row);
-			auto row_id_index = row_id_data.sel->get_index(row);
-			if ((build_edge_ids &&
-			     (!edge_id_data.validity.RowIsValid(edge_index) || !row_id_data.validity.RowIsValid(row_id_index))) ||
-			    !source_data.validity.RowIsValid(source_index) || !target_data.validity.RowIsValid(target_index)) {
-				throw InvalidInputException("Table-backed CSR edge keys and endpoints "
-				                            "must not contain NULL values");
+	CsrEdgeBatch batch;
+	vector<atomic<uint64_t>> outgoing_counts(build_outgoing || build_out_degrees ? snapshot->vertex_ids.size() : 0);
+	vector<atomic<uint64_t>> incoming_counts(build_incoming ? snapshot->vertex_ids.size() : 0);
+	for (bool more = true; more;) {
+		batch.Clear();
+		while (batch.Count() < CsrEdgeBatch::ROWS) {
+			auto chunk = FetchCsrRows(*degree_rows);
+			if (!chunk) {
+				more = false;
+				break;
 			}
-			auto edge_id = build_edge_ids ? edge_id_values[edge_index] : NumericCast<uint64_t>(counted_edges + 1);
-			max_edge_id = MaxValue<uint64_t>(max_edge_id, edge_id);
-			if (build_edge_ids && !partitioned_managed) {
-				snapshot->edge_ids_match_rowids =
-				    snapshot->edge_ids_match_rowids && edge_id > 0 && row_id_values[row_id_index] == edge_id - 1;
+			UnifiedVectorFormat formats[4];
+			const uint64_t *values[4];
+			for (idx_t column = 0; column < 4; column++) {
+				chunk->data[column].ToUnifiedFormat(chunk->size(), formats[column]);
+				values[column] = UnifiedVectorFormat::GetData<uint64_t>(formats[column]);
 			}
-			idx_t source;
-			idx_t target;
-			if (!GqlTryGetCsrOrdinal(*snapshot, source_values[source_index], source) ||
-			    !GqlTryGetCsrOrdinal(*snapshot, target_values[target_index], target)) {
-				throw InvalidInputException("Graph contains edge %llu with an invalid endpoint",
-				                            static_cast<unsigned long long>(edge_id));
+			for (idx_t row = 0; row < chunk->size(); row++) {
+				idx_t index[4];
+				for (idx_t column = 0; column < 4; column++) {
+					index[column] = formats[column].sel->get_index(row);
+					if (!formats[column].validity.RowIsValid(index[column])) {
+						throw InvalidInputException("Table-backed CSR edge keys and endpoints "
+						                            "must not contain NULL values");
+					}
+				}
+				const auto edge_id =
+				    build_edge_ids ? values[0][index[0]] : NumericCast<uint64_t>(counted_edges + batch.Count() + 1);
+				max_edge_id = MaxValue<uint64_t>(max_edge_id, edge_id);
+				if (build_edge_ids && !partitioned_managed) {
+					snapshot->edge_ids_match_rowids =
+					    snapshot->edge_ids_match_rowids && edge_id > 0 && values[3][index[3]] == edge_id - 1;
+				}
+				batch.ids.push_back(edge_id);
+				batch.sources.push_back(values[1][index[1]]);
+				batch.targets.push_back(values[2][index[2]]);
 			}
-			if (build_outgoing) {
-				snapshot->outgoing_offsets[source + 1]++;
+		}
+		batch.Resolve(context, *snapshot);
+		GqlParallelFor(context, batch.Count(), CsrEdgeBatch::GRAIN, [&](idx_t, idx_t begin, idx_t end) {
+			for (idx_t row = begin; row < end; row++) {
+				if (!outgoing_counts.empty()) {
+					outgoing_counts[batch.sources[row]].fetch_add(1, std::memory_order_relaxed);
+				}
+				if (build_incoming) {
+					incoming_counts[batch.targets[row]].fetch_add(1, std::memory_order_relaxed);
+				}
 			}
-			if (build_incoming) {
-				snapshot->incoming_offsets[target + 1]++;
-			}
-			if (build_out_degrees) {
-				snapshot->outgoing_degrees.Set(source, snapshot->outgoing_degrees[source] + 1);
-			}
-			counted_edges++;
+		});
+		counted_edges += batch.Count();
+	}
+	for (idx_t vertex = 0; vertex < snapshot->vertex_ids.size(); vertex++) {
+		if (build_outgoing) {
+			snapshot->outgoing_offsets[vertex + 1] = outgoing_counts[vertex].load(std::memory_order_relaxed);
+		}
+		if (build_incoming) {
+			snapshot->incoming_offsets[vertex + 1] = incoming_counts[vertex].load(std::memory_order_relaxed);
+		}
+		if (build_out_degrees) {
+			snapshot->outgoing_degrees.Set(vertex, outgoing_counts[vertex].load(std::memory_order_relaxed));
 		}
 	}
+	vector<atomic<uint64_t>>().swap(outgoing_counts);
+	vector<atomic<uint64_t>>().swap(incoming_counts);
 	if (counted_edges != expected_edges) {
 		throw InternalException("GQL CSR edge scan returned an unexpected row count");
 	}
@@ -1670,131 +1741,163 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 			snapshot->incoming_label_ids.Reset(expected_edges, true, 0);
 		}
 	}
+	scratch.Grow(context,
+	             (idx_t(build_outgoing) + idx_t(build_incoming)) * expected_edges *
+	                     ((build_edge_labels ? sizeof(uint32_t) : 0) + (weight_property.empty() ? 0 : sizeof(double))) +
+	                 MinValue<idx_t>(expected_edges, CsrEdgeBatch::ROWS) * 5 * sizeof(uint64_t) +
+	                 (validate_edge_ids ? expected_edges * 32 : 0),
+	             purpose);
 	auto outgoing_cursor = snapshot->outgoing_offsets.Values();
 	auto incoming_cursor = snapshot->incoming_offsets.Values();
 	auto edge_rows = make_uniq<QueryResultStream<>>(connection.Submit(edge_projection));
 
+	// Each worker places the edges of its own range of vertices, which keeps every list in the order read.
+	auto scatter = [&](bool outgoing, const vector<idx_t> &vertices, const vector<idx_t> &others) {
+		auto &offsets = outgoing ? snapshot->outgoing_offsets : snapshot->incoming_offsets;
+		auto &neighbors = outgoing ? snapshot->outgoing_neighbors : snapshot->incoming_neighbors;
+		auto &placed_ids = outgoing ? snapshot->outgoing_edge_ids : snapshot->incoming_edge_ids;
+		auto &placed_labels = outgoing ? snapshot->outgoing_label_ids : snapshot->incoming_label_ids;
+		auto &placed_weights = outgoing ? snapshot->outgoing_weights : snapshot->incoming_weights;
+		auto &cursor = outgoing ? outgoing_cursor : incoming_cursor;
+		const bool place_labels = build_edge_labels && !placed_labels.IsUniform();
+		GqlParallelRanges(context, offsets, batch.Count(), [&](idx_t first, idx_t last) {
+			for (idx_t row = 0; row < batch.Count(); row++) {
+				const auto vertex = vertices[row];
+				if (vertex < first || vertex >= last) {
+					continue;
+				}
+				const auto position = NumericCast<idx_t>(cursor[vertex]++);
+				neighbors.Set(position, others[row]);
+				if (!weight_property.empty()) {
+					placed_weights[position] = batch.weights[row];
+				}
+				if (build_edge_ids) {
+					placed_ids.Set(position, batch.ids[row]);
+				}
+				if (place_labels) {
+					placed_labels.Set(position, batch.labels[row]);
+				}
+			}
+		});
+	};
 	idx_t scattered_edges = 0;
+	string last_label;
+	uint32_t last_label_id = 0;
 	// Managed edge IDs are rowids + 1, so each edge's row group is known without another scan.
 	const bool count_row_groups = build_edge_stats && build_edge_labels && snapshot->edge_ids_match_rowids;
 	vector<vector<bool>> label_row_groups;
 	bool edge_labels_uniform = true;
 	bool saw_edge_label = false;
 	uint32_t uniform_edge_label_id = 0;
-	while (auto chunk = FetchCsrRows(*edge_rows)) {
-		UnifiedVectorFormat edge_id_data;
-		UnifiedVectorFormat source_data;
-		UnifiedVectorFormat target_data;
-		UnifiedVectorFormat label_data;
-		UnifiedVectorFormat weight_data;
-		chunk->data[0].ToUnifiedFormat(chunk->size(), edge_id_data);
-		chunk->data[1].ToUnifiedFormat(chunk->size(), source_data);
-		chunk->data[2].ToUnifiedFormat(chunk->size(), target_data);
-		chunk->data[3].ToUnifiedFormat(chunk->size(), label_data);
-		auto edge_id_values = UnifiedVectorFormat::GetData<uint64_t>(edge_id_data);
-		auto source_values = UnifiedVectorFormat::GetData<uint64_t>(source_data);
-		auto target_values = UnifiedVectorFormat::GetData<uint64_t>(target_data);
-		if (!weight_property.empty()) {
-			chunk->data[4].ToUnifiedFormat(chunk->size(), weight_data);
-		}
-		auto label_values = UnifiedVectorFormat::GetData<string_t>(label_data);
-		for (idx_t row = 0; row < chunk->size(); row++) {
-			auto edge_index = edge_id_data.sel->get_index(row);
-			auto source_index = source_data.sel->get_index(row);
-			auto target_index = target_data.sel->get_index(row);
-			auto edge_id = edge_id_values[edge_index];
-			if (validate_edge_ids && !edge_ids.insert(edge_id).second) {
-				throw InvalidInputException("Table-backed CSR requires unique edge keys; duplicate key %llu",
-				                            static_cast<unsigned long long>(edge_id));
+	for (bool more = true; more;) {
+		batch.Clear();
+		while (batch.Count() < CsrEdgeBatch::ROWS) {
+			auto chunk = FetchCsrRows(*edge_rows);
+			if (!chunk) {
+				more = false;
+				break;
 			}
-			idx_t source;
-			idx_t target;
-			if (!GqlTryGetCsrOrdinal(*snapshot, source_values[source_index], source) ||
-			    !GqlTryGetCsrOrdinal(*snapshot, target_values[target_index], target)) {
-				throw InternalException("GQL CSR endpoints changed within a read transaction");
-			}
-			// NULL and NaN both remain invalid weights for algorithms to validate
-			// after applying their vertex and edge projections.
-			double weight = 0;
+			UnifiedVectorFormat edge_id_data;
+			UnifiedVectorFormat source_data;
+			UnifiedVectorFormat target_data;
+			UnifiedVectorFormat label_data;
+			UnifiedVectorFormat weight_data;
+			chunk->data[0].ToUnifiedFormat(chunk->size(), edge_id_data);
+			chunk->data[1].ToUnifiedFormat(chunk->size(), source_data);
+			chunk->data[2].ToUnifiedFormat(chunk->size(), target_data);
+			chunk->data[3].ToUnifiedFormat(chunk->size(), label_data);
+			auto edge_id_values = UnifiedVectorFormat::GetData<uint64_t>(edge_id_data);
+			auto source_values = UnifiedVectorFormat::GetData<uint64_t>(source_data);
+			auto target_values = UnifiedVectorFormat::GetData<uint64_t>(target_data);
 			if (!weight_property.empty()) {
-				auto weight_index = weight_data.sel->get_index(row);
-				weight = weight_data.validity.RowIsValid(weight_index)
-				             ? UnifiedVectorFormat::GetData<double>(weight_data)[weight_index]
-				             : std::numeric_limits<double>::quiet_NaN();
+				chunk->data[4].ToUnifiedFormat(chunk->size(), weight_data);
 			}
-			uint32_t label_id = 0;
-			if (build_edge_labels) {
-				auto label_index = label_data.sel->get_index(row);
-				auto label =
-				    label_data.validity.RowIsValid(label_index) ? label_values[label_index].GetString() : string();
-				if (label.empty() || label.find(';') != string::npos) {
-					throw InvalidInputException("Table-backed CSR requires every edge to have exactly one type");
+			auto label_values = UnifiedVectorFormat::GetData<string_t>(label_data);
+			for (idx_t row = 0; row < chunk->size(); row++) {
+				auto edge_index = edge_id_data.sel->get_index(row);
+				auto source_index = source_data.sel->get_index(row);
+				auto target_index = target_data.sel->get_index(row);
+				auto edge_id = edge_id_values[edge_index];
+				if (validate_edge_ids && !edge_ids.insert(edge_id).second) {
+					throw InvalidInputException("Table-backed CSR requires unique edge keys; duplicate key %llu",
+					                            static_cast<unsigned long long>(edge_id));
 				}
-				label_id = CsrLabelId(*snapshot, label);
-				if (build_edge_stats && label_id >= snapshot->edge_label_stats.size()) {
-					snapshot->edge_label_stats.resize(label_id + 1);
-				}
-				if (build_edge_stats) {
-					snapshot->edge_label_stats[label_id].edge_count++;
-				}
-				if (count_row_groups) {
-					if (label_id >= label_row_groups.size()) {
-						label_row_groups.resize(label_id + 1);
-					}
-					auto group = NumericCast<idx_t>((edge_id - 1) / DEFAULT_ROW_GROUP_SIZE);
-					auto &groups = label_row_groups[label_id];
-					if (group >= groups.size()) {
-						groups.resize(group + 1, false);
-					}
-					groups[group] = true;
-				}
-				if (!saw_edge_label) {
-					uniform_edge_label_id = label_id;
-					saw_edge_label = true;
-					if (build_outgoing) {
-						snapshot->outgoing_label_ids.Reset(expected_edges, true, label_id);
-					}
-					if (build_incoming) {
-						snapshot->incoming_label_ids.Reset(expected_edges, true, label_id);
-					}
-				} else if (edge_labels_uniform && label_id != uniform_edge_label_id) {
-					edge_labels_uniform = false;
-					if (build_outgoing) {
-						snapshot->outgoing_label_ids.MaterializeUniform();
-					}
-					if (build_incoming) {
-						snapshot->incoming_label_ids.MaterializeUniform();
-					}
-				}
-			}
-			if (build_outgoing) {
-				auto outgoing = outgoing_cursor[source]++;
-				snapshot->outgoing_neighbors.Set(outgoing, target);
+				// NULL and NaN both remain invalid weights for algorithms to validate
+				// after applying their vertex and edge projections.
+				double weight = 0;
 				if (!weight_property.empty()) {
-					snapshot->outgoing_weights[outgoing] = weight;
+					auto weight_index = weight_data.sel->get_index(row);
+					weight = weight_data.validity.RowIsValid(weight_index)
+					             ? UnifiedVectorFormat::GetData<double>(weight_data)[weight_index]
+					             : std::numeric_limits<double>::quiet_NaN();
 				}
-				if (build_edge_ids) {
-					snapshot->outgoing_edge_ids.Set(outgoing, edge_id);
+				uint32_t label_id = 0;
+				if (build_edge_labels) {
+					auto label_index = label_data.sel->get_index(row);
+					const auto label =
+					    label_data.validity.RowIsValid(label_index) ? label_values[label_index] : string_t("", 0);
+					if (last_label.empty() || label != string_t(last_label)) {
+						last_label = label.GetString();
+						if (last_label.empty() || last_label.find(';') != string::npos) {
+							throw InvalidInputException(
+							    "Table-backed CSR requires every edge to have exactly one type");
+						}
+						last_label_id = CsrLabelId(*snapshot, last_label);
+					}
+					label_id = last_label_id;
+					if (build_edge_stats && label_id >= snapshot->edge_label_stats.size()) {
+						snapshot->edge_label_stats.resize(label_id + 1);
+					}
+					if (build_edge_stats) {
+						snapshot->edge_label_stats[label_id].edge_count++;
+					}
+					if (count_row_groups) {
+						if (label_id >= label_row_groups.size()) {
+							label_row_groups.resize(label_id + 1);
+						}
+						auto group = NumericCast<idx_t>((edge_id - 1) / DEFAULT_ROW_GROUP_SIZE);
+						auto &groups = label_row_groups[label_id];
+						if (group >= groups.size()) {
+							groups.resize(group + 1, false);
+						}
+						groups[group] = true;
+					}
+					if (!saw_edge_label) {
+						uniform_edge_label_id = label_id;
+						saw_edge_label = true;
+						if (build_outgoing) {
+							snapshot->outgoing_label_ids.Reset(expected_edges, true, label_id);
+						}
+						if (build_incoming) {
+							snapshot->incoming_label_ids.Reset(expected_edges, true, label_id);
+						}
+					} else if (edge_labels_uniform && label_id != uniform_edge_label_id) {
+						edge_labels_uniform = false;
+						if (build_outgoing) {
+							snapshot->outgoing_label_ids.MaterializeUniform();
+						}
+						if (build_incoming) {
+							snapshot->incoming_label_ids.MaterializeUniform();
+						}
+					}
 				}
-				if (build_edge_labels && !edge_labels_uniform) {
-					snapshot->outgoing_label_ids.Set(outgoing, label_id);
-				}
-			}
-			if (build_incoming) {
-				auto incoming = incoming_cursor[target]++;
-				snapshot->incoming_neighbors.Set(incoming, source);
+				batch.ids.push_back(edge_id);
+				batch.sources.push_back(source_values[source_index]);
+				batch.targets.push_back(target_values[target_index]);
+				batch.labels.push_back(label_id);
 				if (!weight_property.empty()) {
-					snapshot->incoming_weights[incoming] = weight;
-				}
-				if (build_edge_ids) {
-					snapshot->incoming_edge_ids.Set(incoming, edge_id);
-				}
-				if (build_edge_labels && !edge_labels_uniform) {
-					snapshot->incoming_label_ids.Set(incoming, label_id);
+					batch.weights.push_back(weight);
 				}
 			}
-			scattered_edges++;
 		}
+		batch.Resolve(context, *snapshot);
+		if (build_outgoing) {
+			scatter(true, batch.sources, batch.targets);
+		}
+		if (build_incoming) {
+			scatter(false, batch.targets, batch.sources);
+		}
+		scattered_edges += batch.Count();
 	}
 	for (idx_t label = 0; label < label_row_groups.size() && label < snapshot->edge_label_stats.size(); label++) {
 		const auto &groups = label_row_groups[label];
@@ -1884,7 +1987,7 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	vector<uint64_t>().swap(incoming_cursor);
 	unordered_map<uint64_t, idx_t>().swap(snapshot->ordinal_by_id);
 	if (partitioned_managed) {
-		BuildTypedCsrSlices(*snapshot);
+		BuildTypedCsrSlices(context, *snapshot);
 	}
 	snapshot->Freeze(buffers);
 	snapshot->topology_bytes =
@@ -1922,6 +2025,10 @@ static shared_ptr<GqlCsrSnapshot> BuildTableSnapshot(ClientContext &context, con
 	    label_degrees.capacity() * sizeof(uint64_t) + touched_labels.capacity() * sizeof(uint32_t);
 	snapshot->memory_bytes =
 	    snapshot->topology_bytes + snapshot->identity_bytes + snapshot->label_bytes + snapshot->auxiliary_bytes;
+	const auto weight_bytes =
+	    (snapshot->outgoing_weights.capacity() + snapshot->incoming_weights.capacity()) * sizeof(double);
+	snapshot->heap_memory.Grow(context, weight_bytes, purpose);
+	snapshot->memory_bytes += snapshot->heap_memory.Bytes() - weight_bytes;
 	connection.Commit();
 	snapshot->ReleasePages();
 	Connection validation_connection(*context.db);
@@ -2094,7 +2201,12 @@ uint64_t GqlCsrBuildCount(ClientContext &context) {
 	return ReadCsrBuildCount(*GetDerivedGraphStorageState(context));
 }
 
-static constexpr uint32_t GQL_CSR_FORMAT_VERSION = 5;
+static constexpr uint32_t GQL_CSR_FORMAT_VERSION = 6;
+//! The same without rows between pages.
+static constexpr uint32_t GQL_CSR_DENSE_FORMAT_VERSION = 5;
+//! Pages saved per vector of csr_pages, and the array that the empty rows between them belong to.
+static constexpr idx_t GQL_CSR_VECTOR_PAGES = 32;
+static constexpr uint32_t GQL_CSR_NO_ARRAY = NumericLimits<uint32_t>::Maximum();
 
 class TableCsrPageSource : public GqlCsrPageSource {
 public:
@@ -2107,22 +2219,34 @@ public:
 		Connection connection(database);
 		connection.BeginTransaction();
 		auto &context = *connection.context;
-		auto row_id = FindRow(connection, array_id, page);
 		auto &manager = DatabaseManager::Get(context);
 		auto &catalog = Catalog::GetCatalog(context, manager.GetDefaultDatabase());
 		auto entry = catalog.GetEntry(context, CatalogType::TABLE_ENTRY, Identifier("gql_internal"),
 		                              Identifier("csr_pages"), OnEntryNotFound::THROW_EXCEPTION);
 		auto &table = entry->Cast<DuckTableEntry>();
 		DataChunk chunk;
-		chunk.Initialize(Allocator::Get(context), {LogicalType::UBIGINT, LogicalType::BLOB});
-		vector<StorageIndex> columns {table.GetStorageIndex(ColumnIndex(0)), table.GetStorageIndex(ColumnIndex(3))};
-		ColumnFetchState fetch_state;
-		Vector row_ids(LogicalType::ROW_TYPE, data_ptr_cast(&row_id), 1);
-		table.GetStorage().Fetch(DuckTransaction::Get(context, table.catalog), chunk, columns, row_ids, 1, fetch_state);
-		if (chunk.size() != 1 || chunk.GetValue(0, 0).GetValue<uint64_t>() != snapshot_id) {
+		chunk.Initialize(Allocator::Get(context),
+		                 {LogicalType::UBIGINT, LogicalType::UINTEGER, LogicalType::UINTEGER, LogicalType::BLOB});
+		vector<StorageIndex> columns;
+		for (idx_t column = 0; column < chunk.ColumnCount(); column++) {
+			columns.push_back(table.GetStorageIndex(ColumnIndex(column)));
+		}
+		auto fetch = [&](bool find_rows) {
+			auto row_id = FindRow(connection, array_id, page, find_rows);
+			ColumnFetchState fetch_state;
+			Vector row_ids(LogicalType::ROW_TYPE, data_ptr_cast(&row_id), 1);
+			chunk.Reset();
+			table.GetStorage().Fetch(DuckTransaction::Get(context, table.catalog), chunk, columns, row_ids, 1,
+			                         fetch_state);
+			return chunk.size() == 1 && chunk.GetValue(0, 0).GetValue<uint64_t>() == snapshot_id &&
+			       chunk.GetValue(1, 0).GetValue<uint32_t>() == array_id &&
+			       chunk.GetValue(2, 0).GetValue<uint32_t>() == page;
+		};
+		// A checkpoint moves rows once those before them are deleted, as when another graph's CSR is replaced.
+		if (!fetch(false) && !fetch(true)) {
 			throw InvalidInputException("The saved GQL CSR was replaced while being read; retry the operation");
 		}
-		const auto data = chunk.GetValue(1, 0);
+		const auto data = chunk.GetValue(3, 0);
 		const auto &value = StringValue::Get(data);
 		if (value.size() != bytes) {
 			throw InvalidInputException("A saved GQL CSR page has the wrong size");
@@ -2132,12 +2256,13 @@ public:
 	}
 
 private:
-	row_t FindRow(Connection &connection, idx_t array_id, idx_t page) {
+	row_t FindRow(Connection &connection, idx_t array_id, idx_t page, bool find_rows) {
 		lock_guard<mutex> guard(lock);
-		if (rows.empty()) {
+		if (rows.empty() || find_rows) {
+			rows.clear();
 			auto result =
 			    GqlQuery(connection, "SELECT array_id, page, rowid FROM gql_internal.csr_pages WHERE snapshot_id = " +
-			                             to_string(snapshot_id));
+			                             to_string(snapshot_id) + " AND array_id <> " + to_string(GQL_CSR_NO_ARRAY));
 			for (idx_t row = 0; row < result->RowCount(); row++) {
 				const auto array = result->GetValue(0, row).GetValue<uint32_t>();
 				const auto number = result->GetValue(1, row).GetValue<uint32_t>();
@@ -2243,7 +2368,8 @@ static void WriteCsrMetadata(GqlCsrWriter &writer, const GqlCsrSnapshot &snapsho
 }
 
 static bool ReadCsrMetadata(GqlCsrReader &reader, GqlCsrSnapshot &snapshot) {
-	if (reader.Read<uint32_t>() != GQL_CSR_FORMAT_VERSION) {
+	const auto version = reader.Read<uint32_t>();
+	if (version != GQL_CSR_FORMAT_VERSION && version != GQL_CSR_DENSE_FORMAT_VERSION) {
 		return false;
 	}
 	snapshot.capabilities = reader.Read<uint32_t>();
@@ -2348,7 +2474,17 @@ static bool CsrHasDestructiveWritesSinceBuild(ClientContext &context, const GqlC
 }
 
 // Appenders, since prepared writes count as writes to every graph.
+//
+// Pages are committed a few at a time, because a commit takes the memory of up to a vector of rows, which is 512MB of
+// pages. A CSR can be found once its row in csr_snapshots is there, which comes last. Pages without such a row are
+// left from a save that failed, and the next one deletes them. No two saves run at a time, so it cannot mistake
+// another's pages for those.
+//
+// DuckDB checkpoints csr_pages a vector of rows at a time and keeps all of their bytes in memory, and a database whose
+// checkpoint runs out of memory has to be reopened. Empty rows after each page keep a vector to 32 pages, or 8MB.
 static void SaveCsrSnapshot(ClientContext &context, const GqlCsrSnapshot &snapshot) {
+	auto storage = GetDerivedGraphStorageState(context);
+	lock_guard<mutex> save_guard(storage->save_lock);
 	Connection connection(*context.db);
 	const auto snapshot_id =
 	    GqlQuery(connection, "SELECT coalesce(max(snapshot_id), 0)::UBIGINT + 1 FROM gql_internal.csr_snapshots")
@@ -2364,11 +2500,14 @@ static void SaveCsrSnapshot(ClientContext &context, const GqlCsrSnapshot &snapsh
 	connection.BeginTransaction();
 	GqlQuery(connection, "DELETE FROM gql_internal.csr_pages WHERE snapshot_id IN (SELECT snapshot_id FROM "
 	                     "gql_internal.csr_snapshots WHERE graph_id = " +
-	                         graph + ")");
+	                         graph + ") OR snapshot_id NOT IN (SELECT snapshot_id FROM gql_internal.csr_snapshots)");
 	GqlQuery(connection, "DELETE FROM gql_internal.csr_snapshots WHERE graph_id = " + graph);
+	connection.Commit();
+	connection.BeginTransaction();
 	{
 		Appender pages(connection, "gql_internal", "csr_pages");
 		GqlCsrWriter writer;
+		idx_t uncommitted = 0;
 		writer.write_page = [&](idx_t array_id, idx_t page, const_data_ptr_t bytes) {
 			pages.BeginRow();
 			pages.Append<uint64_t>(snapshot_id);
@@ -2376,6 +2515,21 @@ static void SaveCsrSnapshot(ClientContext &context, const GqlCsrSnapshot &snapsh
 			pages.Append<uint32_t>(NumericCast<uint32_t>(page));
 			pages.Append<Value>(Value::BLOB(bytes, GqlCsrPages::PAGE_BYTES));
 			pages.EndRow();
+			for (idx_t row = 1; row < STANDARD_VECTOR_SIZE / GQL_CSR_VECTOR_PAGES; row++) {
+				pages.BeginRow();
+				pages.Append<uint64_t>(snapshot_id);
+				pages.Append<uint32_t>(GQL_CSR_NO_ARRAY);
+				pages.Append<uint32_t>(0);
+				pages.Append<Value>(Value::BLOB(const_data_ptr_cast(""), 0));
+				pages.EndRow();
+			}
+			static constexpr idx_t COMMIT_PAGES = 128;
+			if (++uncommitted == COMMIT_PAGES) {
+				pages.Flush();
+				connection.Commit();
+				connection.BeginTransaction();
+				uncommitted = 0;
+			}
 		};
 		WriteCsrMetadata(writer, snapshot);
 		snapshot.SaveArrays(writer);
@@ -2393,6 +2547,25 @@ static void SaveCsrSnapshot(ClientContext &context, const GqlCsrSnapshot &snapsh
 	if (CsrHasDestructiveWritesSinceBuild(context, snapshot)) {
 		DropSavedCsrs(context);
 	}
+}
+
+//! Builds the slices of a saved CSR, which reads all of it, if there is room for that. Queries read only the pages
+//! they need of a CSR without slices, or use none of it.
+static void LoadTypedCsrSlices(ClientContext &context, GqlCsrSnapshot &snapshot) {
+	{
+		GqlMemoryReservation probe;
+		// Slices stay in memory, so they follow the same limit as reading the CSR they replace.
+		if (!GqlCsrFitsMemory(context, snapshot) || !probe.TryGrow(context, snapshot.memory_bytes)) {
+			return;
+		}
+	}
+	try {
+		BuildTypedCsrSlices(context, snapshot);
+	} catch (const OutOfMemoryException &) {
+		DropTypedCsrSlices(snapshot);
+	}
+	// The slices are a copy, so what they were made from can leave memory again.
+	snapshot.ReleasePages();
 }
 
 static shared_ptr<GqlCsrSnapshot> TryLoadSavedSnapshot(ClientContext &context, uint64_t graph_id,
@@ -2455,7 +2628,7 @@ static shared_ptr<GqlCsrSnapshot> TryLoadSavedSnapshot(ClientContext &context, u
 			snapshot->source_topology_update_generations.emplace(key,
 			                                                     ReadCsrTableTopologyUpdateGeneration(context, key));
 		}
-		BuildTypedCsrSlices(*snapshot);
+		LoadTypedCsrSlices(context, *snapshot);
 	} else {
 		snapshot->vertex_catalog_name = catalog_name;
 		snapshot->edge_catalog_name = catalog_name;
@@ -2494,8 +2667,11 @@ struct GqlCsrLease {
 struct GqlCsrQueryLeases : ClientContextState {
 	mutex lock;
 	unordered_map<string, GqlCsrLease> leases;
+	//! The MATCH being planned reads more of the CSR than fits in memory, so it is planned without one.
+	atomic<bool> hidden_from_planner {false};
 
 	void QueryEnd(ClientContext &context) override {
+		hidden_from_planner = false;
 		{
 			lock_guard<mutex> guard(lock);
 			leases.clear();
@@ -3909,9 +4085,19 @@ shared_ptr<const GqlCsrSnapshot> GqlGetUnchangedCsrSnapshot(ClientContext &conte
 // Materializes a private, compact CSR snapshot merging a committed base snapshot with a
 // transaction-local delta (inserts + vertex/edge tombstones) so graph algorithms can run
 // inside explicit transactions without branching on deltas in their hot loops.
-static shared_ptr<GqlCsrSnapshot> MaterializeSnapshotWithDelta(const GqlCsrSnapshot &base, const GqlCsrDelta &delta,
+static shared_ptr<GqlCsrSnapshot> MaterializeSnapshotWithDelta(ClientContext &context, const GqlCsrSnapshot &base,
+                                                               const GqlCsrDelta &delta,
                                                                GqlCsrCapabilities capabilities) {
 	auto out = make_shared_ptr<GqlCsrSnapshot>();
+	const auto most_vertices = base.vertex_ids.size() + delta.vertex_ids.size();
+	const auto most_edges = base.edge_count + delta.edge_count;
+	const auto purpose = "Reading a graph changed by this transaction";
+	// Per vertex: its identifier, ordinal, offsets, degree and labels. Per edge and direction: its neighbor,
+	// identifier and label.
+	out->heap_memory.Grow(context, most_vertices * 96 + most_edges * 2 * (2 * sizeof(uint64_t) + sizeof(uint32_t)),
+	                      purpose);
+	GqlMemoryReservation scratch;
+	scratch.Grow(context, most_vertices * 64 + most_edges * 4 * sizeof(uint64_t), purpose);
 	out->capabilities = base.capabilities | capabilities;
 	out->graph_id = base.graph_id;
 	out->graph_version = base.graph_version;
@@ -4093,9 +4279,9 @@ shared_ptr<const GqlCsrSnapshot> GqlGetOrBuildCsrSnapshot(ClientContext &context
 		}
 		if (!has_delta) {
 			GqlCsrDelta empty_delta;
-			return MaterializeSnapshotWithDelta(*lease.snapshot, empty_delta, capabilities);
+			return MaterializeSnapshotWithDelta(context, *lease.snapshot, empty_delta, capabilities);
 		}
-		return MaterializeSnapshotWithDelta(*lease.snapshot, *lease.delta, capabilities);
+		return MaterializeSnapshotWithDelta(context, *lease.snapshot, *lease.delta, capabilities);
 	}
 	bool performed_build = false;
 	bool tried_saved = false;
@@ -4124,7 +4310,19 @@ shared_ptr<const GqlCsrSnapshot> GqlGetOrBuildCsrSnapshot(ClientContext &context
 	}
 }
 
+bool GqlCsrFitsMemory(ClientContext &context, const GqlCsrSnapshot &snapshot) {
+	// The rest of the query, which can spill, runs in the other half.
+	return snapshot.memory_bytes <= BufferManager::GetBufferManager(context).GetMaxMemory() / 2;
+}
+
+void GqlHideCsrFromPlanner(ClientContext &context, bool hidden) {
+	context.registered_state->GetOrCreate<GqlCsrQueryLeases>("gql_csr_query_leases")->hidden_from_planner = hidden;
+}
+
 shared_ptr<const GqlCsrSnapshot> GqlTryGetCsrSnapshot(ClientContext &context, const string &graph_name) {
+	if (context.registered_state->GetOrCreate<GqlCsrQueryLeases>("gql_csr_query_leases")->hidden_from_planner) {
+		return nullptr;
+	}
 	auto storage = GetDerivedGraphStorageState(context);
 	if (!context.transaction.IsAutoCommit()) {
 		try {
@@ -4585,7 +4783,7 @@ static bool BeginCsrExpansionRow(ExecutionContext &context, const DataChunk &inp
 	if (emitted > 0 && !SameString(raw_label, state.raw_edge_label)) {
 		return false;
 	}
-	const bool has_nbr = fields.size() == 5;
+	const bool has_nbr = fields.size() >= 5;
 	const bool nbr_valid = has_nbr && FlatVector::Validity(fields[4]).RowIsValid(row);
 	const string_t *raw_nbr = nbr_valid ? &FlatVector::GetData<string_t>(fields[4])[row] : nullptr;
 	ConfigureCsrExpansionMeta(context, global, state, FlatVector::GetData<string_t>(fields[0])[row],
@@ -4673,7 +4871,7 @@ static OperatorResultType CsrExpandFunction(ExecutionContext &context, TableFunc
 			    (raw_fields.size() < 5 || raw_fields[4].GetVectorType() == VectorType::CONSTANT_VECTOR) &&
 			    !ConstantVector::IsNull(raw_fields[0]) && !ConstantVector::IsNull(raw_fields[2]) &&
 			    !ConstantVector::IsNull(raw_fields[3])) {
-				const bool has_nbr = raw_fields.size() == 5;
+				const bool has_nbr = raw_fields.size() >= 5;
 				const bool nbr_valid = has_nbr && !ConstantVector::IsNull(raw_fields[4]);
 				const string_t *raw_nbr = nbr_valid ? ConstantVector::GetData<string_t>(raw_fields[4]) : nullptr;
 				ConfigureCsrExpansionMeta(context, global, state, *ConstantVector::GetData<string_t>(raw_fields[0]),
@@ -5569,6 +5767,7 @@ struct CsrShortestLocalState : LocalTableFunctionState {
 	vector<uint32_t> typed_settled_gen;
 	vector<uint32_t> typed_level_gen;
 	vector<uint32_t> typed_bwd_gen;
+	GqlMemoryReservation typed_memory;
 	uint32_t typed_gen = 0;
 	vector<uint32_t> typed_fwd_frontier;
 	vector<uint32_t> typed_bwd_frontier;
@@ -5758,6 +5957,8 @@ static void SearchCsrShortest(ExecutionContext &context, DataChunk &input, CsrEx
 			const auto start_l = NumericCast<uint32_t>(start - base_ord);
 			const auto target_l = has_target ? NumericCast<uint32_t>(target - base_ord) : uint32_t(0);
 			if (state.typed_settled_gen.size() < n) {
+				state.typed_memory.Grow(context.client, (n - state.typed_settled_gen.size()) * 3 * sizeof(uint32_t),
+				                        "A shortest path search");
 				state.typed_settled_gen.assign(n, 0);
 				state.typed_level_gen.assign(n, 0);
 				state.typed_bwd_gen.assign(n, 0);
@@ -7134,7 +7335,14 @@ static void BuildCsrFunction(ClientContext &context, TableFunctionInput &input, 
 	auto database = database_manager.GetDatabase(database_manager.GetDefaultDatabase());
 	if (database && !database->IsReadOnly() && !database->GetStorageManager().InMemory() && snapshot->supports_delta) {
 		if (data.persist) {
-			SaveCsrSnapshot(context, *snapshot);
+			try {
+				SaveCsrSnapshot(context, *snapshot);
+			} catch (const std::exception &ex) {
+				// The CSR is as usable without having been saved, and is built again after a restart.
+				if (ErrorData(ex).Type() != ExceptionType::OUT_OF_MEMORY) {
+					throw;
+				}
+			}
 		} else {
 			DropSavedCsrs(context, snapshot->vertex_table_key);
 		}
@@ -7313,6 +7521,9 @@ TableFunctionSet GqlCsrExpandFunctions() {
 	// Lowering passes a label the pattern requires, so the rows dropped here would
 	// otherwise be expanded, joined, and only then rejected by the label predicate.
 	fields.emplace_back("neighbor_label", LogicalType::VARCHAR);
+	add_overload();
+	// How many rows the graph optimizer expects, which DuckDB's join ordering reads from the plan.
+	fields.emplace_back("estimated_rows", LogicalType::UBIGINT);
 	add_overload();
 	return functions;
 }

@@ -1,0 +1,182 @@
+# name: test/sql/gql_stage_elements.test
+# description: Nodes and edges passed between statements carry only what is read of them
+# group: [gql]
+
+require duckgql
+
+foreach csr no yes
+
+statement ok
+CREATE GRAPH stage_{csr} TYPED {
+    (Person :Person {id INT64 NOT NULL, name STRING, city STRING}),
+    (Post :Post {id INT64 NOT NULL, title STRING}),
+    (Person)-[:KNOWS {since INT64}]->(Person),
+    (Person)-[:WROTE]->(Post)
+}
+
+statement ok
+SESSION SET GRAPH stage_{csr}
+
+statement ok
+INSERT (a:Person {id: 1, name: 'Ann', city: 'Oslo'})-[:KNOWS {since: 2001}]->(b:Person {id: 2, name: 'Bob', city: 'Rome'}),
+       (b)-[:KNOWS {since: 2002}]->(c:Person {id: 3, name: 'Bob', city: 'Rome'}),
+       (a)-[:KNOWS {since: 2003}]->(c),
+       (a)-[:WROTE]->(:Post {id: 10, title: 'x'}),
+       (a)-[:WROTE]->(:Post {id: 11, title: 'y'}),
+       (c)-[:WROTE]->(:Post {id: 12, title: 'z'})
+
+onlyif csr=yes
+statement ok
+CALL gql_build_csr('stage_{csr}')
+
+statement ok
+SET query_dialect='cypher'
+
+# Two persons agree on every property that is read; they stay two groups.
+query II
+MATCH (p:Person)<-[:KNOWS]-(q) WITH p, count(q) AS n RETURN p.name, n ORDER BY n
+----
+Bob	1
+Bob	2
+
+query I
+MATCH (p:Person) WITH DISTINCT p WHERE p.city = 'Rome' RETURN count(*)
+----
+2
+
+# The value itself is returned whole after passing through two statements.
+query III
+MATCH (p:Person {id: 1}) WITH p, 1 AS one WITH p, one + 1 AS two RETURN p.name, p.city, two
+----
+Ann	Oslo	2
+
+query I
+MATCH (p:Person) WITH p, p.id AS k WHERE k < 2 RETURN p
+----
+<REGEX>:.*person.*Oslo.*Ann.*
+
+# A missing optional node stays null and is not counted.
+query IIII
+MATCH (p:Person) OPTIONAL MATCH (p)-[:WROTE]->(w:Post)
+WITH p, w ORDER BY w.id
+RETURN p.id, w IS NULL, w.title, w.id ORDER BY p.id, w.id
+----
+1	false	x	10
+1	false	y	11
+2	true	NULL	NULL
+3	false	z	12
+
+query II
+MATCH (p:Person) OPTIONAL MATCH (p)-[:WROTE]->(w:Post) WITH p, w WITH p, count(w) AS n RETURN p.id, n ORDER BY p.id
+----
+1	2
+2	0
+3	1
+
+query II
+MATCH (p:Person) OPTIONAL MATCH (p)-[:WROTE]->(w:Post) WITH w, count(p) AS n RETURN w.title, n ORDER BY w.title
+----
+x	1
+y	1
+z	1
+NULL	1
+
+# Ordering by a node orders by its identity, not by the properties that are read.
+query I
+MATCH (p:Person) WITH p ORDER BY p DESC LIMIT 2 RETURN p.id ORDER BY p.id
+----
+2
+3
+
+# Labels, edges, and the patterns that start from passed values.
+query I
+MATCH (p {id: 10}) WITH p RETURN labels(p)
+----
+[post]
+
+query III
+MATCH (:Person {id: 1})-[k:KNOWS]->(q) WITH k, q RETURN type(k), k.since, q.id ORDER BY k.since
+----
+knows	2001	2
+knows	2003	3
+
+query II
+MATCH (:Person {id: 1})-[k:KNOWS]->(q) WITH k, count(q) AS n RETURN k.since, n ORDER BY k.since
+----
+2001	1
+2003	1
+
+query I
+MATCH (p:Person {id: 1}) WITH p MATCH (p)-[:KNOWS]->(q)-[:WROTE]->(w) RETURN w.title
+----
+z
+
+# A property compared with a passed value, on a node whose pattern has unnamed elements before it.
+query II
+MATCH (p:Person {id: 3}) WITH p.id AS k MATCH (:Person)-[:KNOWS]->(q:Person)-[:WROTE]->(w) WHERE q.id = k
+RETURN k, count(w)
+----
+3	2
+
+query I
+MATCH (p:Person {id: 3}) WITH p.id AS k MATCH (a)-[:KNOWS]->(:Person {id: k}) RETURN a.id ORDER BY a.id
+----
+1
+2
+
+# Seeds of unknown number, and more of them than a limit lets through.
+query I
+UNWIND [1, 3, 3, 9] AS k MATCH (p:Person {id: k})-[:WROTE]->(w) RETURN w.id ORDER BY w.id
+----
+10
+11
+12
+12
+
+query I
+MATCH (p:Person) WITH p ORDER BY p.id LIMIT 1 MATCH (p)-[:KNOWS]->(q) RETURN q.id ORDER BY q.id
+----
+2
+3
+
+# EXISTS sees only the variables it names; the others still pass through.
+query II
+MATCH (p:Person)-[k:KNOWS]->(q) WHERE q.city = 'none' OR EXISTS { MATCH (q)-[:KNOWS*1..3]->(:Person {id: 3}) }
+RETURN p.name, k.since
+----
+Ann	2001
+
+query II
+MATCH (p:Person) WHERE NOT (p)-[:WROTE]->() WITH p, count(p) AS n RETURN p.id, n
+----
+2	1
+
+query I
+MATCH (p:Person) RETURN count(p)
+----
+3
+
+query I
+MATCH (:Person)-[:KNOWS]->(q) RETURN count(DISTINCT q)
+----
+2
+
+statement ok
+SET query_dialect='gql'
+
+query II
+MATCH (p:Person)-[:KNOWS]->(q) RETURN q, COUNT(p) AS n GROUP BY q NEXT RETURN q.city, n ORDER BY n
+----
+Rome	1
+Rome	2
+
+# A node from a set operation keeps all it has.
+query II
+MATCH (p:Person) WHERE p.id = 1 RETURN p UNION MATCH (p:Person) WHERE p.id = 2 RETURN p NEXT
+MATCH (p)-[:KNOWS]->(q) RETURN p.name, q.id ORDER BY p.name, q.id
+----
+Ann	2
+Ann	3
+Bob	3
+
+endloop

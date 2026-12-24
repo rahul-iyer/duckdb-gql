@@ -23,6 +23,7 @@
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "gql_algorithms.hpp"
+#include "gql_analytics.hpp"
 #include "gql_catalog.hpp"
 #include "gql_batched_inout.hpp"
 #include "gql_csr.hpp"
@@ -208,13 +209,14 @@ static void RegisterAlgorithmFunctions(ExtensionLoader &loader) {
 	register_function(GqlSsspFunction());
 	register_function(GqlWeightedSsspFunction());
 	register_function(GqlPageRankFunction());
+	register_function(GqlPersonalizedPageRankFunction());
 	register_function(GqlWccFunction());
 	register_function(GqlSccFunction());
-	register_function(GqlTriangleCountFunction());
-	register_function(GqlLccFunction());
-	register_function(GqlLouvainFunction());
 	register_function(GqlDegreeFunction());
 	register_function(GqlClosenessFunction());
+	for (auto &function : GqlAnalyticsFunctions()) {
+		register_function(std::move(function));
+	}
 }
 
 static void SetGqlOptimizer(ClientContext &, SetScope, Value &parameter) {
@@ -235,6 +237,14 @@ static void SetGqlManagedStorage(ClientContext &, SetScope, Value &parameter) {
 	auto mode = StringUtil::Lower(parameter.GetValue<string>());
 	if (mode != "wide" && mode != "partitioned") {
 		throw InvalidInputException("gql_managed_storage must be 'wide' or 'partitioned'");
+	}
+	parameter = Value(mode);
+}
+
+static void SetGqlEarlyAggregation(ClientContext &, SetScope, Value &parameter) {
+	auto mode = parameter.IsNull() ? string() : StringUtil::Lower(parameter.GetValue<string>());
+	if (mode != "auto" && mode != "always" && mode != "never") {
+		throw InvalidInputException("gql_early_aggregation must be 'auto', 'always' or 'never'");
 	}
 	parameter = Value(mode);
 }
@@ -316,6 +326,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("gql_graph_layout",
 	                          "Test labels by vertex ID range and plan with per-label relationship counts",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("gql_early_aggregation",
+	                          "Aggregate parts of a pattern before matching the rest: 'auto' (default) where graph "
+	                          "statistics promise fewer rows, 'always' or 'never'",
+	                          LogicalType::VARCHAR, Value("auto"), SetGqlEarlyAggregation);
 	auto parser_override_option = DBConfig::GetOptionByName("allow_parser_override_extension");
 	if (parser_override_option && parser_override_option->setting_idx.IsValid() &&
 	    !config.user_settings.IsSet(parser_override_option->setting_idx.GetIndex())) {

@@ -1,0 +1,391 @@
+# name: test/sql/gql_analytics.test
+# description: Community, similarity, centrality and embedding algorithms over the shared simple projection
+# group: [gql]
+
+require duckgql
+
+statement ok
+COPY (
+    SELECT i AS ":ID", 'P' AS ":LABEL", 'v' || i AS "name:string" FROM range(1, 11) t(i)
+) TO '{TEST_DIR}/gql_analytics_vertices.csv' (FORMAT CSV, HEADER)
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES (1, 2, 'K'), (1, 3, 'K'), (1, 4, 'K'), (2, 3, 'K'), (2, 4, 'K'), (3, 4, 'K'), (5, 6, 'K'),
+        (5, 7, 'K'), (5, 8, 'K'), (6, 7, 'K'), (6, 8, 'K'), (7, 8, 'K'), (4, 5, 'bridge'), (8, 9, 'K'), (2, 1, 'K'),
+        (1, 2, 'K'), (9, 9, 'K')) e(":START_ID", ":END_ID", ":TYPE")
+) TO '{TEST_DIR}/gql_analytics_edges.csv' (FORMAT CSV, HEADER)
+
+query IT
+CREATE GRAPH analytics ANY
+----
+true	analytics
+
+query ITII
+COPY GRAPH analytics FROM (
+    VERTICES '{TEST_DIR}/gql_analytics_vertices.csv', EDGES '{TEST_DIR}/gql_analytics_edges.csv'
+) FORMAT GRAPH
+----
+true	analytics	10	17
+
+# Vertices 1-4 and 5-8 are cliques joined by 4->5, 9 hangs off 8, and 10 is alone. 1->2 exists twice, and
+# in reverse, and 9 has a self-loop. Expected values are those of networkx.
+
+query III
+SELECT vertex_id, core_number, degree FROM system.algo.k_core('analytics') ORDER BY vertex_id
+----
+1	3	3
+2	3	3
+3	3	3
+4	3	4
+5	3	4
+6	3	3
+7	3	3
+8	3	4
+9	1	1
+10	0	0
+
+query III
+SELECT vertex_id, triangle_count, global_triangle_count FROM system.algo.triangle_count('analytics') ORDER BY vertex_id
+----
+1	3	8
+2	3	8
+3	3	8
+4	3	8
+5	3	8
+6	3	8
+7	3	8
+8	3	8
+9	0	8
+10	0	8
+
+query IRI
+SELECT vertex_id, betweenness_centrality, source_count FROM system.algo.betweenness('analytics') ORDER BY vertex_id
+----
+1	0.000000	10
+2	0.000000	10
+3	0.000000	10
+4	15.000000	10
+5	16.000000	10
+6	0.000000	10
+7	0.000000	10
+8	7.000000	10
+9	0.000000	10
+10	0.000000	10
+
+query IRR
+SELECT a.vertex_id, a.betweenness_centrality, b.betweenness_centrality
+FROM system.algo.betweenness('analytics', direction := 'both') a
+JOIN system.algo.betweenness('analytics', direction := 'both', normalized := true) b USING (vertex_id)
+ORDER BY vertex_id
+----
+1	0.000000	0.000000
+2	0.000000	0.000000
+3	0.000000	0.000000
+4	15.000000	0.416667
+5	16.000000	0.444444
+6	0.000000	0.000000
+7	0.000000	0.000000
+8	7.000000	0.194444
+9	0.000000	0.000000
+10	0.000000	0.000000
+
+query IIRII
+FROM system.algo.node_similarity('analytics', top_k := 2) ORDER BY vertex_id, rank
+----
+1	2	0.500000	2	1
+1	3	0.333333	1	2
+2	1	0.500000	2	1
+2	3	0.333333	1	2
+3	1	0.333333	1	1
+3	2	0.333333	1	2
+5	6	0.666667	2	1
+5	7	0.333333	1	2
+6	5	0.666667	2	1
+6	7	0.500000	1	2
+7	6	0.500000	1	1
+7	5	0.333333	1	2
+
+query IIRII
+FROM system.algo.node_similarity('analytics', metric := 'cosine', cutoff := 0.8) ORDER BY vertex_id, rank
+----
+5	6	0.816497	2	1
+6	5	0.816497	2	1
+
+query IIRII
+FROM system.algo.node_similarity('analytics', metric := 'overlap', source_id := 2, direction := 'in') ORDER BY rank
+----
+2	3	1.000000	1	1
+2	4	1.000000	1	2
+
+query IIRII
+FROM system.algo.common_neighbors('analytics', source_id := 4) ORDER BY rank
+----
+4	1	2.000000	2	1
+4	2	2.000000	2	2
+4	3	2.000000	2	3
+4	6	1.000000	1	4
+4	7	1.000000	1	5
+4	8	1.000000	1	6
+
+query IIRII
+FROM system.algo.adamic_adar('analytics', only_unconnected := true, top_k := 3) ORDER BY vertex_id, rank
+----
+1	5	0.721348	1	1
+2	5	0.721348	1	1
+3	5	0.721348	1	1
+4	6	0.721348	1	1
+4	7	0.721348	1	2
+4	8	0.721348	1	3
+5	1	0.721348	1	1
+5	2	0.721348	1	2
+5	3	0.721348	1	3
+6	4	0.721348	1	1
+6	9	0.721348	1	2
+7	4	0.721348	1	1
+7	9	0.721348	1	2
+8	4	0.721348	1	1
+9	5	0.721348	1	1
+9	6	0.721348	1	2
+9	7	0.721348	1	3
+
+# Leiden's communities are connected, and leave out nothing.
+foreach algorithm louvain leiden
+
+query III
+SELECT community_id, community_size, count(*) FROM system.algo.{algorithm}('analytics') GROUP BY ALL ORDER BY ALL
+----
+1	4	4
+5	5	5
+10	1	1
+
+endloop
+
+# With all vertices as sources, personalized PageRank is PageRank.
+query I
+SELECT count(*)
+FROM system.algo.pagerank('analytics') a
+JOIN system.algo.personalized_pagerank('analytics', range(1, 11)) b USING (vertex_id)
+WHERE abs(a.rank - b.rank) < 1e-6
+----
+10
+
+# Rank only reaches what the source reaches.
+query IT
+SELECT vertex_id, rank > 0 FROM system.algo.personalized_pagerank('analytics', 5) ORDER BY vertex_id
+----
+1	false
+2	false
+3	false
+4	false
+5	true
+6	true
+7	true
+8	true
+9	true
+10	false
+
+query TRI
+SELECT typeof(any_value(embedding)), round(min(list_inner_product(embedding, embedding)), 6), min(len(embedding))
+FROM system.algo.fastrp('analytics', embedding_dimension := 16, iteration_weights := [1.0])
+WHERE vertex_id < 10
+----
+FLOAT[]	1.000000	16
+
+# The same seed gives the same embeddings and samples, and another seed others.
+query II
+SELECT count(*) FILTER (a.embedding = b.embedding), count(*) FILTER (a.embedding = c.embedding)
+FROM system.algo.fastrp('analytics', seed := 7) a
+JOIN system.algo.fastrp('analytics', seed := 7) b USING (vertex_id)
+JOIN system.algo.fastrp('analytics', seed := 8) c USING (vertex_id)
+WHERE vertex_id < 10
+----
+9	0
+
+query II
+SELECT count(*), min(source_count) FROM system.algo.betweenness('analytics', samples := 3, seed := 1)
+----
+10	3
+
+# Labels restrict the graph: without the bridge the cliques are apart.
+query II
+SELECT count(DISTINCT community_id), max(community_size) FROM system.algo.leiden('analytics', edge_label := 'k')
+----
+3	5
+
+query I
+SELECT count(*) FROM system.algo.k_core('analytics', vertex_label := 'missing')
+----
+0
+
+query IT
+SESSION SET GRAPH analytics
+----
+true	analytics
+
+query TI
+CALL algo.k_core('analytics') YIELD name, core_number RETURN name, core_number ORDER BY name LIMIT 2
+----
+v1	3
+v10	0
+
+query TII
+CALL algo.common_neighbors('analytics', source_id := 1, only_unconnected := true)
+YIELD name, other_vertex_id, score
+RETURN name, other_vertex_id, score
+----
+v1	5	1.0
+
+query II
+MATCH (n:P)
+FILTER n.name = 'v8'
+CALL algo.personalized_pagerank('analytics', element_id(n))
+YIELD vertex_id, rank
+RETURN vertex_id, rank
+ORDER BY rank DESC, vertex_id
+LIMIT 3
+----
+9	0.85
+8	0.15
+1	0.0
+
+query I
+MATCH (n:P)
+FILTER n.name = 'missing'
+CALL algo.personalized_pagerank('analytics', element_id(n))
+YIELD vertex_id
+RETURN vertex_id
+----
+
+query IT
+MATCH (n:P)
+FILTER n.name = 'v8'
+CALL algo.fastrp('analytics')
+YIELD vertex_id, embedding
+RETURN vertex_id, embedding
+ORDER BY vertex_id DESC
+LIMIT 1
+----
+10	<REGEX>:\[0.0, 0.0.*
+
+statement error
+SELECT * FROM system.algo.personalized_pagerank('analytics', 99)
+----
+source vertex 99 does not exist
+
+statement error
+SELECT * FROM system.algo.personalized_pagerank('analytics', [1, NULL])
+----
+sources must be vertex IDs
+
+statement error
+SELECT * FROM system.algo.personalized_pagerank('analytics', [])
+----
+requires at least one source vertex
+
+statement error
+SELECT * FROM system.algo.node_similarity('analytics', metric := 'dice')
+----
+metric must be 'jaccard', 'cosine', or 'overlap'
+
+statement error
+SELECT * FROM system.algo.node_similarity('analytics', source_id := 99)
+----
+source vertex 99 does not exist
+
+statement error
+SELECT * FROM system.algo.adamic_adar('analytics', direction := 'up')
+----
+direction must be 'out', 'in', or 'both'
+
+statement error
+SELECT * FROM system.algo.betweenness('analytics', samples := 0)
+----
+samples must be positive
+
+statement error
+SELECT * FROM system.algo.fastrp('analytics', iteration_weights := [])
+----
+iteration_weights must not be empty
+
+statement error
+SELECT * FROM system.algo.leiden('analytics', resolution := 0)
+----
+Leiden resolution must be positive and finite
+
+# Results do not depend on the number of threads, also where a graph is large enough for each kernel to split
+# its work. Every 500th vertex is a hub.
+statement ok
+COPY (
+    SELECT i AS ":ID", 'P' AS ":LABEL" FROM range(1, 40001) t(i)
+) TO '{TEST_DIR}/gql_analytics_many_vertices.csv' (FORMAT CSV, HEADER)
+
+statement ok
+COPY (
+    SELECT 1 + hash(i) % 40000 AS ":START_ID",
+           CASE WHEN i % 4 = 0 THEN 500 * (1 + hash(i, 1) % 80) ELSE 1 + hash(i, 2) % 40000 END AS ":END_ID",
+           'K' AS ":TYPE"
+    FROM range(300000) t(i)
+) TO '{TEST_DIR}/gql_analytics_many_edges.csv' (FORMAT CSV, HEADER)
+
+statement ok
+CREATE GRAPH many ANY
+
+statement ok
+COPY GRAPH many FROM (
+    VERTICES '{TEST_DIR}/gql_analytics_many_vertices.csv', EDGES '{TEST_DIR}/gql_analytics_many_edges.csv'
+) FORMAT GRAPH
+
+statement ok
+SET threads = 4
+
+foreach call bfs('many',1,direction:='both') wcc('many') triangle_count('many') lcc('many') louvain('many') leiden('many') k_core('many') personalized_pagerank('many',1) betweenness('many',samples:=40) node_similarity('many') adamic_adar('many') fastrp('many',embedding_dimension:=8) closeness('many',vertex_label:='none')
+
+statement ok
+SET threads = 4
+
+statement ok
+CREATE OR REPLACE TEMP TABLE parallel AS FROM system.algo.{call}
+
+statement ok
+SET threads = 1
+
+query I
+SELECT count(*) FROM (
+    (FROM parallel EXCEPT ALL FROM system.algo.{call})
+    UNION ALL
+    (FROM system.algo.{call} EXCEPT ALL FROM parallel)
+)
+----
+0
+
+endloop
+
+# A saved CSR and one built with several threads are the same as one built with one.
+statement ok
+SET threads = 4
+
+statement ok
+CALL gql_build_csr('many')
+
+query I
+SELECT count(*) FROM (
+    SELECT out_degree, count(*) FROM system.algo.degree('many') WHERE out_degree > 0 GROUP BY ALL
+    EXCEPT
+    SELECT degree, count(*) FROM (
+        SELECT count(*) AS degree FROM '{TEST_DIR}/gql_analytics_many_edges.csv' GROUP BY ":START_ID"
+    ) GROUP BY ALL
+)
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT in_degree, count(*) FROM system.algo.degree('many') WHERE in_degree > 0 GROUP BY ALL
+    EXCEPT
+    SELECT degree, count(*) FROM (
+        SELECT count(*) AS degree FROM '{TEST_DIR}/gql_analytics_many_edges.csv' GROUP BY ":END_ID"
+    ) GROUP BY ALL
+)
+----
+0

@@ -21,7 +21,7 @@ Every query—whether ISO GQL or openCypher—flows through the same 7-layer sta
 
 - **Dual Query Dialects:** Full ISO/IEC 39075:2024 GQL parser (571 grammar rules, default) and openCypher (`SET query_dialect = 'cypher'`), sharing the same optimizer, statistics, and execution engine.
 - **Partitioned Columnar Storage (Default):** Per-label vertex tables and per-edge-type tables with 16K-aligned internal ID slabs for zone-map pruning, compact hash joins, and fast ART point lookups. Legacy shared wide tables remain available via `SET gql_managed_storage = 'wide'`.
-- **Persistent Typed CSR & Algorithms:** L2-resident per-edge-type CSR snapshots persisted inside the `.duckdb` file (`CALL gql_build_csr('g')`), accelerating multi-hop traversals, `ANY SHORTEST`, `ALL SHORTEST`, and built-in algorithms (`bfs`, `dfs`, `sssp`, `weighted_sssp`, `pagerank`, `wcc`, `scc`, `louvain`, `degree`, `closeness`, `local_clustering`, `triangles`).
+- **Persistent Typed CSR & Algorithms:** L2-resident per-edge-type CSR snapshots persisted inside the `.duckdb` file (`CALL gql_build_csr('g')`), accelerating multi-hop traversals, `ANY SHORTEST`, `ALL SHORTEST`, and built-in algorithms listed under [Graph Algorithms](#graph-algorithms).
 - **Zero-Copy Relational & DuckLake Projections:** Define typed graphs directly over existing DuckDB or DuckLake tables (`CREATE GRAPH ... FROM TABLES (...)`) with `LIVE` or `PINNED` snapshot policies and `READ_ONLY` / `READ_WRITE` access.
 - **Full CRUD & ACID MVCC:** `INSERT` (directed, undirected, match-and-insert), `SET`, `REMOVE`, `[DETACH] DELETE`, and Cypher `MERGE` (`ON CREATE` / `ON MATCH`), all participating in DuckDB transactions.
 - **Bulk Graph Import:** High-throughput `COPY GRAPH` from `.csv`, `.csv.gz`, `.csv.zst`, and `.parquet` with automatic schema inference and `ANALYZE GRAPH` fanout statistics.
@@ -30,11 +30,15 @@ Every query—whether ISO GQL or openCypher—flows through the same 7-layer sta
 
 ## Benchmarks (SF1, 8 Threads, Same Machine)
 
-| Benchmark | DuckGQL (ISO GQL) | DuckGQL (openCypher) | DuckPGQ 2.0.1 | Ladybug 0.23.1 |
+| Benchmark | DuckGQL (ISO GQL) | DuckGQL (openCypher) | DuckPGQ 2.0.1 | Ladybug |
 |---|---:|---:|---:|---:|
-| **LDBC SNB IC1–IC14** *(total median, 14/14 verified)* | **207.8 ms** | 655.6 ms | 298.7 ms | 335.4 ms |
-| **LSQB SF1 Q1–Q8** *(total median, 8/8 verified)* | 726.8 ms | **721.9 ms** | 1,043.5 ms | 13,106.6 ms |
-| **LSQB SF1 Q9** *(2-hop anti-join)* | 10.1 s | 10.2 s | 386.5 ms | **58.5 ms** |
+| **LDBC SNB IC1–IC14** *(total median, 14/14 verified)* | **232.2 ms** | 249.4 ms | 298.7 ms | 335.4 ms |
+| **LSQB SF1 Q1–Q8** *(total median, 8/8 verified)* | 959.1 ms | **903 ms** | 1,006.5 ms | 13,152.4 ms |
+| **LSQB SF1 Q9** *(2-hop anti-join)* | 1,180.5 ms | 1,149 ms | 364.8 ms | **55.5 ms** |
+
+DuckGQL runs on managed graphs with a CSR built by `gql_build_csr`; a new process also takes about 0.3 s once to load it. The openCypher IC queries are the LDBC reference texts and the ISO GQL ones are written for DuckGQL, so that row does not compare the dialects on equal queries. DuckPGQ and Ladybug 0.23.1 were measured earlier for IC1–IC14; for LSQB, DuckPGQ and Ladybug 0.24.1 ran together with DuckGQL's GQL column. DuckLake graphs do not use the CSR and are slower, most of all on Q9.
+
+Counts, `min`, `max` and `DISTINCT` over a fixed-length pattern are grouped down between its edges where graph statistics promise fewer rows (`SET gql_early_aggregation = 'auto' | 'always' | 'never'`), in both dialects.
 
 ---
 
@@ -93,6 +97,18 @@ CALL gql_build_csr('network');
 CALL algo.pagerank('network');
 ```
 
+#### Graph Algorithms
+
+| Family | `CALL algo.*` |
+|---|---|
+| Traversal | `bfs`, `dfs`, `sssp`, `weighted_sssp` |
+| Centrality | `pagerank`, `personalized_pagerank`, `betweenness` (exact, or estimated with `samples := n`), `closeness`, `degree` |
+| Community | `louvain`, `leiden`, `wcc`, `scc`, `k_core`, `triangle_count`, `lcc` |
+| Similarity | `node_similarity` (`metric := 'jaccard'`, `'cosine'` or `'overlap'`), `common_neighbors`, `adamic_adar` |
+| Embedding | `fastrp`, which returns a `FLOAT[]` per vertex |
+
+Every algorithm accepts `vertex_label` and `edge_label`, and returns the same result for any number of threads. `triangle_count`, `louvain`, `leiden`, `k_core`, the similarity algorithms, `betweenness` and `fastrp` ignore parallel edges and self-loops; `lcc` follows the LDBC Graphalytics definition. As table functions they are available as `FROM system.algo.<name>('graph', ...)`.
+
 ### 4. Zero-Copy Graph over DuckDB / DuckLake Tables
 
 ```sql
@@ -119,6 +135,12 @@ Sort edge tables by source key, and also `SET dynamic_or_filter_threshold = 1000
 
 ---
 
+## Memory
+
+CSRs, topologies, algorithm projections and their scratch space count towards DuckDB's `memory_limit`. When memory is short, those that no query is reading are dropped first. A fixed-length pattern that would read more of the CSR than fits runs as ordinary joins instead, which spill to disk: slower, with the same answer. Path searches, `gql_build_csr` and graph algorithms cannot do that, and fail with an `Out of Memory Error` that leaves the database usable. As in DuckDB itself, plan for at least 125 MB per thread.
+
+---
+
 ## Configuration
 
 | Option | Default | Values | Description |
@@ -127,6 +149,7 @@ Sort edge tables by source key, and also `SET dynamic_or_filter_threshold = 1000
 | `gql_managed_storage` | `'partitioned'` | `'partitioned'`, `'wide'` | Per-label/edge-type tables vs. shared wide tables |
 | `gql_optimizer` | `'cost'` | `'cost'`, `'legacy'` | Cost-based DP access planner vs. legacy heuristics |
 | `gql_graph_layout` | `true` | `true`, `false` | ID-range label pruning and partition statistics |
+| `gql_early_aggregation` | `'auto'` | `'auto'`, `'always'`, `'never'` | Push aggregates between pattern edges where statistics promise fewer rows |
 
 ---
 

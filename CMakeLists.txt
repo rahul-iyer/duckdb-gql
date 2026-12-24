@@ -38,6 +38,7 @@ set(EXTENSION_SOURCES
     src/gql_extension.cpp
     src/gql_sql_utils.cpp
     src/gql_catalog.cpp
+    src/gql_projection.cpp
     src/gql_referenced.cpp
     src/gql_topology.cpp
     src/gql_join_estimates.cpp
@@ -50,16 +51,20 @@ set(EXTENSION_SOURCES
     src/gql_optimizer_legacy.cpp
     src/gql_cost_model.cpp
     src/gql_lowerer.cpp
+    src/gql_memory.cpp
     src/gql_mutation.cpp
     src/gql_relational.cpp
+    src/gql_stages.cpp
     src/gql_storage.cpp
     src/gql_import.cpp
+    src/gql_early_aggregate.cpp
     src/gql_csr.cpp
     src/gql_batched_inout.cpp
     src/gql_plan_reuse.cpp
     src/gql_statistics.cpp
     src/gql_layout.cpp
     src/gql_algorithms.cpp
+    src/gql_analytics.cpp
     src/parser/generated/GQLBaseVisitor.cpp
     src/parser/generated/GQLLexer.cpp
     src/parser/generated/GQLParser.cpp

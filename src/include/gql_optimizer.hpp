@@ -65,6 +65,8 @@ struct GqlAccessPathInput {
 	vector<bool> vertex_row_read;
 	//! Whether a vertex binding is seeded by a materialized incoming NEXT/WITH CTE.
 	vector<bool> external_seed_bindings;
+	//! How many distinct vertices seed it, or an invalid index when the source cannot be estimated.
+	vector<idx_t> external_seed_rows;
 };
 
 enum class GqlBindingAccessPathType : uint8_t {
@@ -146,6 +148,13 @@ struct GqlAccessPathPlan {
 // reports exactly this plan. Builds a CSR when a path search requires one.
 GqlAccessPathPlan GqlOptimizeAccessPaths(ClientContext &context, const string &graph_name,
                                          const GqlTableGraphBinding &graph, const GqlAccessPathInput &input);
+
+// Records how many distinct values each projection of a planned MATCH is expected to return, for the
+// statements that read its result.
+void GqlPublishColumnEstimates(ClientContext &context, uint64_t match_id, const GqlAccessPathInput &input,
+                               const GqlAccessPathPlan &plan);
+// The distinct values expected from a column of an earlier MATCH, or an invalid index when unknown.
+idx_t GqlEstimateColumnSource(ClientContext &context, const GqlColumnSource &source);
 
 // Row IDs of an indexed property value, or false when no usable index answers it.
 // These are candidates: the caller's fetch applies visibility and must recheck the value.

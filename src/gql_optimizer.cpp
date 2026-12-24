@@ -1055,6 +1055,13 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 
 		const auto &stage = input.match_stages[stage_index];
 		const bool stage_allows_element_fetch = stage.patterns.size() == 1;
+		// Fetching a vertex by row costs far more than scanning one, so a stage seeded by an earlier
+		// statement fetches only when the number of seeds is an estimate and not a guess.
+		bool unknown_seeds = false;
+		for (idx_t binding = 0; binding < input.external_seed_bindings.size(); binding++) {
+			unknown_seeds |=
+			    input.external_seed_bindings[binding] && input.external_seed_rows[binding] == DConstants::INVALID_INDEX;
+		}
 		auto &stage_plan = result.stages[stage_index];
 		stage_plan.introduced.resize(input.binding_types.size(), false);
 		stage_plan.bindings.resize(input.binding_types.size());
@@ -1124,8 +1131,9 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 			}
 			path.cardinality.from_statistics = path.cardinality.rows != DConstants::INVALID_INDEX;
 			if (is_vertex && binding < input.external_seed_bindings.size() && input.external_seed_bindings[binding]) {
-				path.cardinality.rows = MinValue<idx_t>(
-				    path.cardinality.rows == DConstants::INVALID_INDEX ? 32 : path.cardinality.rows, 32);
+				const auto seeds = input.external_seed_rows[binding];
+				path.cardinality.rows =
+				    MinValue<idx_t>(path.cardinality.rows, seeds == DConstants::INVALID_INDEX ? 32 : seeds);
 				path.cardinality.from_statistics = true;
 			}
 			if (is_vertex) {
@@ -1582,7 +1590,7 @@ static GqlAccessPathPlan GqlOptimizeAccessPathsCost(ClientContext &context, cons
 			auto &path = state.plan.bindings[binding];
 			auto fetch = cost_model.Fetch(fetch_rows, path.cardinality.row_width);
 			auto scan = vertex_access_cost(path, binding);
-			if ((can_fetch_vertices || can_fetch_referenced) &&
+			if ((can_fetch_vertices || can_fetch_referenced) && !unknown_seeds &&
 			    (path.type == GqlBindingAccessPathType::TABLE_SCAN ||
 			     path.type == GqlBindingAccessPathType::LABEL_POSTING_FETCH) &&
 			    binding < input.vertex_fetch_columns.size() && !input.vertex_fetch_columns[binding].empty() &&
@@ -2520,6 +2528,8 @@ static shared_ptr<const GqlGraphLayout> UnanchoredScanLayout(ClientContext &cont
                                                              const GqlAccessPathInput &match) {
 	//! Rows a scan may read per edge that can match before per-vertex expansion is considered.
 	static constexpr double MAX_SCAN_ROWS_PER_MATCH = 16;
+	//! Seeds whose number is unknown come from lists and aggregates, which rarely hold many rows.
+	static constexpr double UNKNOWN_SEED_ROWS = 1000;
 	for (const auto &program : match.predicates) {
 		if (program.IsEmpty() || NarrowsOneBinding(program, 0)) {
 			return nullptr;
@@ -2554,9 +2564,16 @@ static shared_ptr<const GqlGraphLayout> UnanchoredScanLayout(ClientContext &cont
 		return nullptr;
 	}
 	auto layout = GqlTryGetGraphLayout(context, graph);
+	auto snapshot = GqlTryGetCsrSnapshot(context, graph_name);
 	// Without a CSR every plan scans, and only the sizes are in question.
-	if (!layout || !GqlTryGetCsrSnapshot(context, graph_name)) {
+	if (!layout || !snapshot) {
 		return layout;
+	}
+	// How many vertices each binding could be, given its labels and the relationships it must have.
+	vector<double> populations(labels.size());
+	for (idx_t binding = 0; binding < labels.size(); binding++) {
+		populations[binding] = labels[binding].empty() ? static_cast<double>(layout->vertex_count)
+		                                               : layout->LabelPopulation(labels[binding]);
 	}
 	double scan_rows = 0, matching_edges = 0;
 	for (const auto &stage : match.match_stages) {
@@ -2569,8 +2586,27 @@ static shared_ptr<const GqlGraphLayout> UnanchoredScanLayout(ClientContext &cont
 				    layout->EdgeEstimate(edge.label, edge.reverse ? right : left, edge.reverse ? left : right);
 				scan_rows += estimate.scan_rows;
 				matching_edges += estimate.edges;
+				auto label = snapshot->label_ids.find(StringUtil::Lower(edge.label));
+				if (label == snapshot->label_ids.end() || label->second >= snapshot->edge_label_stats.size()) {
+					continue;
+				}
+				const auto &stats = snapshot->edge_label_stats[label->second];
+				auto &source = populations[pattern.elements[edge.reverse ? index + 1 : index - 1].binding_index];
+				auto &target = populations[pattern.elements[edge.reverse ? index - 1 : index + 1].binding_index];
+				source = MinValue<double>(source, static_cast<double>(stats.outgoing_vertex_count));
+				target = MinValue<double>(target, static_cast<double>(stats.incoming_vertex_count));
 			}
 		}
+	}
+	// Rows of an earlier statement anchor the pattern as a predicate would: only the edges of the
+	// vertices they name can match.
+	for (idx_t binding = 0; binding < match.external_seed_bindings.size(); binding++) {
+		if (!match.external_seed_bindings[binding] || populations[binding] <= 0) {
+			continue;
+		}
+		const auto rows = match.external_seed_rows[binding];
+		const auto seeds = rows == DConstants::INVALID_INDEX ? UNKNOWN_SEED_ROWS : static_cast<double>(rows);
+		matching_edges *= MinValue<double>(1, seeds / populations[binding]);
 	}
 	// One row group is the least any scan reads.
 	if (scan_rows > MaxValue<double>(DEFAULT_ROW_GROUP_SIZE, MAX_SCAN_ROWS_PER_MATCH * matching_edges)) {
@@ -2620,17 +2656,118 @@ static void FinalizeAccessPlan(ClientContext &context, const string &graph_name,
 	}
 }
 
+// Whether the expansions of this plan read more of the CSR than fits in memory. Pages stay pinned while a query
+// runs, so such a plan fails where hash joins, which spill, succeed.
+static bool CsrReadExceedsMemory(ClientContext &context, const string &graph_name, const GqlAccessPathInput &input,
+                                 const GqlAccessPathPlan &plan) {
+	for (const auto &stage : input.match_stages) {
+		for (const auto &pattern : stage.patterns) {
+			for (const auto &element : pattern.elements) {
+				if (element.shortest || element.quantified) {
+					return false;
+				}
+			}
+		}
+	}
+	auto snapshot = GqlTryGetCsrSnapshot(context, graph_name);
+	if (!snapshot || GqlCsrFitsMemory(context, *snapshot)) {
+		return false;
+	}
+	// Vertices follow no order the expansion could use, so each row may be on another page.
+	auto &buffer_manager = BufferManager::GetBufferManager(context);
+	const auto rows_in_room = buffer_manager.GetMaxMemory() / 2 / buffer_manager.GetBlockSize();
+	idx_t rows = 0;
+	for (const auto &stage : plan.stages) {
+		for (idx_t binding = 0; binding < stage.bindings.size(); binding++) {
+			const auto &path = stage.bindings[binding];
+			if (binding < stage.introduced.size() && stage.introduced[binding] &&
+			    (path.type == GqlBindingAccessPathType::CSR_EXPANSION ||
+			     path.type == GqlBindingAccessPathType::CSR_EDGE_PROPERTY_EXPANSION ||
+			     path.type == GqlBindingAccessPathType::LABEL_POSTING_FETCH)) {
+				if (path.cardinality.rows > rows_in_room - rows) {
+					return true;
+				}
+				rows += path.cardinality.rows;
+			}
+		}
+	}
+	return false;
+}
+
 GqlAccessPathPlan GqlOptimizeAccessPaths(ClientContext &context, const string &graph_name,
                                          const GqlTableGraphBinding &graph, const GqlAccessPathInput &input) {
+	GqlHideCsrFromPlanner(context, false);
 	BuildCsrForPathSearches(context, graph_name, graph, input);
 	string mode = "cost";
 	context.TryGetCurrentSetting("gql_optimizer", mode);
-	auto result = mode == "cost" ? GqlOptimizeAccessPathsCost(context, graph_name, graph, input)
-	                             : GqlOptimizeAccessPathsLegacy(context, graph_name, graph, input);
+	auto optimize = [&]() {
+		return mode == "cost" ? GqlOptimizeAccessPathsCost(context, graph_name, graph, input)
+		                      : GqlOptimizeAccessPathsLegacy(context, graph_name, graph, input);
+	};
+	auto result = optimize();
+	if (CsrReadExceedsMemory(context, graph_name, input, result)) {
+		GqlHideCsrFromPlanner(context, true);
+		result = optimize();
+	}
 	result.optimizer_mode = mode;
 	FinalizeAccessPlan(context, graph_name, graph, input, result);
 	PublishAccessPlan(context, graph_name, result);
 	return result;
+}
+
+struct GqlColumnEstimateState : ClientContextState {
+	//! Expected distinct values of each projection, by the MATCH that returns it.
+	unordered_map<uint64_t, vector<idx_t>> columns;
+
+	void QueryEnd() override {
+		columns.clear();
+	}
+};
+
+void GqlPublishColumnEstimates(ClientContext &context, uint64_t match_id, const GqlAccessPathInput &input,
+                               const GqlAccessPathPlan &plan) {
+	vector<idx_t> distinct(input.binding_types.size(), DConstants::INVALID_INDEX);
+	for (const auto &stage : plan.stages) {
+		for (idx_t binding = 0; binding < stage.introduced.size(); binding++) {
+			if (stage.introduced[binding]) {
+				const auto &cardinality = stage.bindings[binding].cardinality;
+				distinct[binding] = MinValue<idx_t>(cardinality.distinct_ids, cardinality.rows);
+			}
+		}
+	}
+	vector<idx_t> columns;
+	for (const auto &program : input.projections) {
+		idx_t binding = DConstants::INVALID_INDEX;
+		bool single = true;
+		for (idx_t node = 0; node < program.node_types.size(); node++) {
+			const auto read = program.binding_indices[node];
+			single &= !program.aggregate[node];
+			if (read >= distinct.size()) {
+				continue;
+			}
+			single &= binding == DConstants::INVALID_INDEX || binding == read;
+			binding = read;
+		}
+		columns.push_back(single && binding != DConstants::INVALID_INDEX ? distinct[binding]
+		                                                                 : DConstants::INVALID_INDEX);
+	}
+	context.registered_state->GetOrCreate<GqlColumnEstimateState>("gql_column_estimates")->columns[match_id] =
+	    std::move(columns);
+}
+
+idx_t GqlEstimateColumnSource(ClientContext &context, const GqlColumnSource &source) {
+	auto state = context.registered_state->GetOrCreate<GqlColumnEstimateState>("gql_column_estimates");
+	idx_t total = source.terms.empty() ? DConstants::INVALID_INDEX : 0;
+	for (const auto &term : source.terms) {
+		auto entry = state->columns.find(term.match_id);
+		if (entry == state->columns.end() || term.projection >= entry->second.size() ||
+		    entry->second[term.projection] == DConstants::INVALID_INDEX) {
+			total = DConstants::INVALID_INDEX;
+			break;
+		}
+		total += entry->second[term.projection];
+	}
+	return MinValue<idx_t>(total, source.limit);
 }
 
 struct GqlOptimizerClientState : ClientContextState {

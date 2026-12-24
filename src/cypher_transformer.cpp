@@ -1,5 +1,7 @@
 #include "cypher_transformer.hpp"
 
+#include "gql_stages.hpp"
+
 #include "CypherLexer.h"
 #include "CypherParser.h"
 #include "antlr4-runtime.h"
@@ -246,100 +248,6 @@ static shared_ptr<GqlExpression> MakeFuncExpr(string name, vector<shared_ptr<Gql
 	expr->distinct = distinct;
 	expr->source = source;
 	return expr;
-}
-
-static shared_ptr<GqlMatchStatement> CopyClauses(const GqlMatchStatement &source, idx_t begin, idx_t end) {
-	auto result = make_shared_ptr<GqlMatchStatement>(source.source);
-	for (idx_t index = begin; index < end; index++) {
-		auto clause = source.clauses[index];
-		switch (clause.type) {
-		case GqlQueryClauseType::MATCH: {
-			auto pattern_begin = result->patterns.size();
-			for (idx_t pattern = 0; pattern < clause.pattern_count; pattern++) {
-				result->patterns.push_back(source.patterns[clause.pattern_begin + pattern]);
-			}
-			clause.pattern_begin = pattern_begin;
-			for (auto &predicate : clause.predicate_indices) {
-				result->predicates.push_back(source.predicates[predicate]);
-				predicate = result->predicates.size() - 1;
-			}
-			break;
-		}
-		case GqlQueryClauseType::FILTER:
-			result->predicates.push_back(source.predicates[clause.predicate_index]);
-			clause.predicate_index = result->predicates.size() - 1;
-			break;
-		case GqlQueryClauseType::LET: {
-			auto let_begin = result->let_bindings.size();
-			for (idx_t let = 0; let < clause.let_count; let++) {
-				result->let_bindings.push_back(source.let_bindings[clause.let_begin + let]);
-			}
-			clause.let_begin = let_begin;
-			break;
-		}
-		case GqlQueryClauseType::FOR:
-			result->for_items.push_back(source.for_items[clause.for_index]);
-			clause.for_index = result->for_items.size() - 1;
-			break;
-		case GqlQueryClauseType::CALL:
-			result->procedure_calls.push_back(source.procedure_calls[clause.procedure_call_index]);
-			clause.procedure_call_index = result->procedure_calls.size() - 1;
-			break;
-		case GqlQueryClauseType::INLINE_CALL:
-			result->inline_calls.push_back(source.inline_calls[clause.inline_call_index]);
-			clause.inline_call_index = result->inline_calls.size() - 1;
-			break;
-		case GqlQueryClauseType::RETURN:
-			continue;
-		}
-		result->clauses.push_back(std::move(clause));
-	}
-	return result;
-}
-
-static shared_ptr<GqlStatement> SplitInlineCalls(shared_ptr<GqlMatchStatement> query) {
-	idx_t call = 0;
-	while (call < query->clauses.size() && query->clauses[call].type != GqlQueryClauseType::INLINE_CALL) {
-		call++;
-	}
-	if (call == query->clauses.size()) {
-		return std::move(query);
-	}
-	shared_ptr<GqlMatchStatement> prefix;
-	if (call > 0 || query->previous || query->input_call) {
-		prefix = CopyClauses(*query, 0, call);
-		prefix->previous = query->previous;
-		prefix->previous_yield = query->previous_yield;
-		prefix->input_call = query->input_call;
-		prefix->return_all = true;
-		prefix->return_hidden = true;
-		GqlQueryClause return_clause;
-		return_clause.type = GqlQueryClauseType::RETURN;
-		return_clause.source = query->clauses[call].source;
-		prefix->clauses.push_back(std::move(return_clause));
-	}
-	auto suffix = CopyClauses(*query, call + 1, query->clauses.size());
-	for (const auto &clause : query->clauses) {
-		if (clause.type == GqlQueryClauseType::RETURN) {
-			suffix->clauses.push_back(clause);
-		}
-	}
-	suffix->projections = query->projections;
-	suffix->order_by = query->order_by;
-	suffix->group_by_variables = query->group_by_variables;
-	suffix->return_all = query->return_all;
-	suffix->return_hidden = query->return_hidden;
-	suffix->distinct = query->distinct;
-	suffix->has_offset = query->has_offset;
-	suffix->has_limit = query->has_limit;
-	suffix->offset = query->offset;
-	suffix->limit = query->limit;
-	suffix->has_mutation = query->has_mutation;
-	suffix->mutations = query->mutations;
-	suffix->insertion = query->insertion;
-	suffix->previous = std::move(prefix);
-	suffix->input_call = make_shared_ptr<GqlInlineCall>(query->inline_calls[query->clauses[call].inline_call_index]);
-	return SplitInlineCalls(std::move(suffix));
 }
 
 static void AppendInsert(GqlInsertStatement &target, const GqlInsertStatement &addition) {
@@ -591,11 +499,13 @@ private:
 			for (auto *item : action->oC_Set()->oC_SetItem()) {
 				auto *prop_expr = item->oC_PropertyExpression();
 				if (!prop_expr || prop_expr->oC_PropertyLookup().size() != 1 || !item->oC_Expression()) {
-					throw NotImplementedException("Cypher MERGE ON CREATE/ON MATCH SET requires variable.property = literal");
+					throw NotImplementedException(
+					    "Cypher MERGE ON CREATE/ON MATCH SET requires variable.property = literal");
 				}
 				auto *atom = prop_expr->oC_Atom();
 				if (!atom || !atom->oC_Variable()) {
-					throw NotImplementedException("Cypher MERGE ON CREATE/ON MATCH SET requires variable.property = literal");
+					throw NotImplementedException(
+					    "Cypher MERGE ON CREATE/ON MATCH SET requires variable.property = literal");
 				}
 				auto var_name = TransformIdentifier(*atom->oC_Variable()).value;
 				if (!merge->vertex.variable.IsEmpty() && var_name != merge->vertex.variable.value) {
@@ -605,7 +515,8 @@ private:
 				assign.source = SourceRange(*item);
 				assign.name = TransformIdentifier(*prop_expr->oC_PropertyLookup(0)->oC_PropertyKeyName());
 				if (!TryExtractLiteral(*item->oC_Expression(), assign.value)) {
-					throw NotImplementedException("Cypher MERGE ON CREATE/ON MATCH SET currently requires literal values");
+					throw NotImplementedException(
+					    "Cypher MERGE ON CREATE/ON MATCH SET currently requires literal values");
 				}
 				target.push_back(std::move(assign));
 			}
@@ -613,9 +524,10 @@ private:
 		return merge;
 	}
 
-	shared_ptr<GqlStatement> TransformStandaloneCreates(CypherParser::OC_SinglePartQueryContext &ctx,
-	                                                    const std::vector<CypherParser::OC_UpdatingClauseContext *> &updates,
-	                                                    CypherParser::OC_ReturnContext *ret) {
+	shared_ptr<GqlStatement>
+	TransformStandaloneCreates(CypherParser::OC_SinglePartQueryContext &ctx,
+	                           const std::vector<CypherParser::OC_UpdatingClauseContext *> &updates,
+	                           CypherParser::OC_ReturnContext *ret) {
 		auto insert = make_shared_ptr<GqlInsertStatement>(SourceRange(ctx));
 		unordered_map<string, idx_t> vertex_map;
 		unordered_map<string, idx_t> edge_map;
@@ -634,18 +546,21 @@ private:
 			for (auto *item : items->oC_ProjectionItem()) {
 				auto expr = TransformExpression(*item->oC_Expression());
 				if (expr->type != GqlExpressionType::VARIABLE_REFERENCE) {
-					throw NotImplementedException("Cypher CREATE ... RETURN currently supports returning created variables");
+					throw NotImplementedException(
+					    "Cypher CREATE ... RETURN currently supports returning created variables");
 				}
 				const auto &var_name = expr->variable.value;
 				string out_name = item->oC_Variable() ? TransformIdentifier(*item->oC_Variable()).value : var_name;
 				auto vit = vertex_map.find(var_name);
 				if (vit != vertex_map.end()) {
-					insert->return_projections.push_back({GqlPatternElementType::VERTEX, vit->second, std::move(out_name)});
+					insert->return_projections.push_back(
+					    {GqlPatternElementType::VERTEX, vit->second, std::move(out_name)});
 					continue;
 				}
 				auto eit = edge_map.find(var_name);
 				if (eit != edge_map.end()) {
-					insert->return_projections.push_back({GqlPatternElementType::EDGE, eit->second, std::move(out_name)});
+					insert->return_projections.push_back(
+					    {GqlPatternElementType::EDGE, eit->second, std::move(out_name)});
 					continue;
 				}
 				throw BinderException("Cypher CREATE RETURN variable '%s' is not defined", var_name);
@@ -860,7 +775,8 @@ private:
 		// Handle updating clauses (CREATE / SET / REMOVE / DELETE).
 		if (!updates.empty()) {
 			if (proj_body) {
-				throw NotImplementedException("Cypher RETURN after data modification is currently supported only for standalone CREATE");
+				throw NotImplementedException(
+				    "Cypher RETURN after data modification is currently supported only for standalone CREATE");
 			}
 			int mod_kind = -1; // 0 = CREATE, 1 = SET/REMOVE, 2 = DELETE
 			for (auto *u : updates) {
@@ -891,12 +807,12 @@ private:
 				}
 			}
 			match->has_mutation = true;
-			return SplitInlineCalls(std::move(match));
+			return GqlSplitInlineCalls(std::move(match));
 		}
 
 		if (!proj_body) {
 			if (allow_missing_projection) {
-				return SplitInlineCalls(std::move(match));
+				return GqlSplitInlineCalls(std::move(match));
 			}
 			if (is_final_stage) {
 				throw ParserException("Cypher read query must end with RETURN");
@@ -905,7 +821,7 @@ private:
 		}
 
 		ApplyProjectionBody(*proj_body, *match);
-		return SplitInlineCalls(std::move(match));
+		return GqlSplitInlineCalls(std::move(match));
 	}
 
 	void CollectIncomingAnchorNodes(CypherParser::OC_PatternContext &pattern,
@@ -916,9 +832,9 @@ private:
 			if (!anon) {
 				continue;
 			}
-			CypherParser::OC_PatternElementContext *elem =
-			    anon->oC_ShortestPathPattern() ? anon->oC_ShortestPathPattern()->oC_PatternElement()
-			                                   : anon->oC_PatternElement();
+			CypherParser::OC_PatternElementContext *elem = anon->oC_ShortestPathPattern()
+			                                                   ? anon->oC_ShortestPathPattern()->oC_PatternElement()
+			                                                   : anon->oC_PatternElement();
 			while (elem && !elem->oC_NodePattern() && elem->oC_PatternElement()) {
 				elem = elem->oC_PatternElement();
 			}
@@ -1066,16 +982,14 @@ private:
 	}
 
 	void TransformMatchPattern(CypherParser::OC_PatternContext &ctx, bool optional, idx_t optional_stage,
-	                           vector<GqlPattern> &out_patterns,
-	                           vector<shared_ptr<GqlExpression>> &inline_predicates) {
+	                           vector<GqlPattern> &out_patterns, vector<shared_ptr<GqlExpression>> &inline_predicates) {
 		for (auto *part : ctx.oC_PatternPart()) {
 			TransformPatternPart(*part, optional, optional_stage, out_patterns, inline_predicates);
 		}
 	}
 
 	void TransformPatternPart(CypherParser::OC_PatternPartContext &part, bool optional, idx_t optional_stage,
-	                          vector<GqlPattern> &out_patterns,
-	                          vector<shared_ptr<GqlExpression>> &inline_predicates) {
+	                          vector<GqlPattern> &out_patterns, vector<shared_ptr<GqlExpression>> &inline_predicates) {
 		GqlPattern ast_pattern;
 		ast_pattern.optional = optional;
 		ast_pattern.optional_stage = optional_stage;
@@ -1103,7 +1017,8 @@ private:
 		}
 		auto chains = elem->oC_PatternElementChain();
 		if (path_search != 0 && chains.size() != 1) {
-			throw NotImplementedException("Cypher shortestPath/allShortestPaths requires a single relationship pattern");
+			throw NotImplementedException(
+			    "Cypher shortestPath/allShortestPaths requires a single relationship pattern");
 		}
 
 		ast_pattern.elements.push_back(TransformNodePattern(*elem->oC_NodePattern(), inline_predicates));
@@ -1162,7 +1077,8 @@ private:
 		return elem;
 	}
 
-	GqlPatternElement TransformRelationshipPattern(CypherParser::OC_RelationshipPatternContext &rel, uint8_t path_search,
+	GqlPatternElement TransformRelationshipPattern(CypherParser::OC_RelationshipPatternContext &rel,
+	                                               uint8_t path_search,
 	                                               vector<shared_ptr<GqlExpression>> &inline_predicates) {
 		GqlPatternElement elem;
 		elem.type = GqlPatternElementType::EDGE;
@@ -1329,8 +1245,9 @@ private:
 					auto it = vertex_map.find(v.variable.value);
 					if (it != vertex_map.end()) {
 						if (!v.labels.empty() || !v.properties.empty()) {
-							throw BinderException("Cypher CREATE cannot redeclare labels or properties on variable '%s'",
-							                      v.variable.value);
+							throw BinderException(
+							    "Cypher CREATE cannot redeclare labels or properties on variable '%s'",
+							    v.variable.value);
 						}
 						return it->second;
 					}
@@ -1676,8 +1593,9 @@ private:
 			auto op = PartialComparisonOp(*part);
 			auto rhs = TransformStringListNull(*part->oC_StringListNullPredicateExpression());
 			auto cmp = MakeBinaryExpr(op, prev, rhs, SourceRange(*part));
-			result = result ? MakeBinaryExpr(GqlBinaryOperator::AND, std::move(result), std::move(cmp), SourceRange(ctx))
-			                : std::move(cmp);
+			result = result
+			             ? MakeBinaryExpr(GqlBinaryOperator::AND, std::move(result), std::move(cmp), SourceRange(ctx))
+			             : std::move(cmp);
 			prev = std::move(rhs);
 		}
 		return result;
@@ -1719,8 +1637,8 @@ private:
 				}
 			} else if (auto *mul = dynamic_cast<CypherParser::OC_MultiplyDivideModuloExpressionContext *>(child)) {
 				auto rhs = TransformMulDivMod(*mul);
-				acc = acc ? MakeBinaryExpr(pending_op, std::move(acc), std::move(rhs), SourceRange(ctx))
-				          : std::move(rhs);
+				acc =
+				    acc ? MakeBinaryExpr(pending_op, std::move(acc), std::move(rhs), SourceRange(ctx)) : std::move(rhs);
 			}
 		}
 		return acc;
@@ -1811,7 +1729,8 @@ private:
 						auto raw_s = TransformExpression(*start_ctx);
 						auto is_neg = MakeBinaryExpr(GqlBinaryOperator::LESS_THAN, raw_s, zero, op_source);
 						auto plus_one = MakeBinaryExpr(GqlBinaryOperator::ADD, raw_s, one, op_source);
-						begin_expr = MakeFuncExpr("__gql_case", {std::move(is_neg), raw_s, std::move(plus_one)}, op_source);
+						begin_expr =
+						    MakeFuncExpr("__gql_case", {std::move(is_neg), raw_s, std::move(plus_one)}, op_source);
 					} else {
 						begin_expr = one;
 					}
@@ -1821,11 +1740,13 @@ private:
 						auto is_neg = MakeBinaryExpr(GqlBinaryOperator::LESS_THAN, raw_e, zero, op_source);
 						auto len_e = MakeFuncExpr("len", {acc}, op_source);
 						auto from_end = MakeBinaryExpr(GqlBinaryOperator::ADD, std::move(len_e), raw_e, op_source);
-						end_expr = MakeFuncExpr("__gql_case", {std::move(is_neg), std::move(from_end), raw_e}, op_source);
+						end_expr =
+						    MakeFuncExpr("__gql_case", {std::move(is_neg), std::move(from_end), raw_e}, op_source);
 					} else {
 						end_expr = MakeFuncExpr("len", {acc}, op_source);
 					}
-					acc = MakeFuncExpr("list_slice", {std::move(acc), std::move(begin_expr), std::move(end_expr)}, op_source);
+					acc = MakeFuncExpr("list_slice", {std::move(acc), std::move(begin_expr), std::move(end_expr)},
+					                   op_source);
 				} else {
 					auto raw_idx = TransformExpression(*list_op->oC_Expression(0));
 					// Cypher list subscript is 0-based (with negative indices from the end);
@@ -1834,7 +1755,8 @@ private:
 					auto one = MakeLiteralExpr(GqlLiteralType::INTEGER, "1", op_source);
 					auto is_neg = MakeBinaryExpr(GqlBinaryOperator::LESS_THAN, raw_idx, zero, op_source);
 					auto plus_one = MakeBinaryExpr(GqlBinaryOperator::ADD, raw_idx, one, op_source);
-					auto adjusted = MakeFuncExpr("__gql_case", {std::move(is_neg), raw_idx, std::move(plus_one)}, op_source);
+					auto adjusted =
+					    MakeFuncExpr("__gql_case", {std::move(is_neg), raw_idx, std::move(plus_one)}, op_source);
 					acc = MakeFuncExpr("list_extract", {std::move(acc), std::move(adjusted)}, op_source);
 				}
 			} else if (auto *labels = dynamic_cast<CypherParser::OC_NodeLabelsContext *>(child)) {
@@ -1971,7 +1893,8 @@ private:
 		for (auto *alt : ctx.oC_CaseAlternative()) {
 			auto when_expr = TransformExpression(*alt->oC_Expression(0));
 			if (test_expr) {
-				when_expr = MakeBinaryExpr(GqlBinaryOperator::EQUAL, test_expr, std::move(when_expr), SourceRange(*alt));
+				when_expr =
+				    MakeBinaryExpr(GqlBinaryOperator::EQUAL, test_expr, std::move(when_expr), SourceRange(*alt));
 			}
 			auto then_expr = TransformExpression(*alt->oC_Expression(1));
 			args.push_back(std::move(when_expr));
@@ -2004,8 +1927,8 @@ private:
 					    map_expr->type == GqlExpressionType::PROPERTY_REFERENCE && map_expr->left &&
 					    map_expr->left->type == GqlExpressionType::VARIABLE_REFERENCE &&
 					    map_expr->left->variable.value == loop_var.value) {
-						auto prop_lit =
-						    MakeLiteralExpr(GqlLiteralType::STRING, map_expr->property.value, map_expr->property.source);
+						auto prop_lit = MakeLiteralExpr(GqlLiteralType::STRING, map_expr->property.value,
+						                                map_expr->property.source);
 						return MakeFuncExpr("__gql_path_values", {std::move(path_expr), std::move(prop_lit)}, src);
 					}
 				}
@@ -2048,15 +1971,18 @@ private:
 		if (ctx.ALL()) {
 			auto mapped = MakeFuncExpr("__gql_list_transform", {list_expr, var_lit, std::move(pred)}, src);
 			auto agg = MakeFuncExpr("list_bool_and", {std::move(mapped)}, src);
-			result_expr = MakeFuncExpr("coalesce", {std::move(agg), MakeLiteralExpr(GqlLiteralType::BOOLEAN, "true", src)}, src);
+			result_expr =
+			    MakeFuncExpr("coalesce", {std::move(agg), MakeLiteralExpr(GqlLiteralType::BOOLEAN, "true", src)}, src);
 		} else if (ctx.ANY()) {
 			auto mapped = MakeFuncExpr("__gql_list_transform", {list_expr, var_lit, std::move(pred)}, src);
 			auto agg = MakeFuncExpr("list_bool_or", {std::move(mapped)}, src);
-			result_expr = MakeFuncExpr("coalesce", {std::move(agg), MakeLiteralExpr(GqlLiteralType::BOOLEAN, "false", src)}, src);
+			result_expr =
+			    MakeFuncExpr("coalesce", {std::move(agg), MakeLiteralExpr(GqlLiteralType::BOOLEAN, "false", src)}, src);
 		} else if (ctx.NONE()) {
 			auto mapped = MakeFuncExpr("__gql_list_transform", {list_expr, var_lit, std::move(pred)}, src);
 			auto agg = MakeFuncExpr("list_bool_or", {std::move(mapped)}, src);
-			auto any_val = MakeFuncExpr("coalesce", {std::move(agg), MakeLiteralExpr(GqlLiteralType::BOOLEAN, "false", src)}, src);
+			auto any_val =
+			    MakeFuncExpr("coalesce", {std::move(agg), MakeLiteralExpr(GqlLiteralType::BOOLEAN, "false", src)}, src);
 			result_expr = MakeUnaryExpr(GqlUnaryOperator::NOT, std::move(any_val), src);
 		} else {
 			// SINGLE
@@ -2302,7 +2228,8 @@ private:
 			if (args.size() != 1) {
 				throw BinderException("Cypher last() requires one list argument");
 			}
-			auto neg_one = MakeUnaryExpr(GqlUnaryOperator::MINUS, MakeLiteralExpr(GqlLiteralType::INTEGER, "1", src), src);
+			auto neg_one =
+			    MakeUnaryExpr(GqlUnaryOperator::MINUS, MakeLiteralExpr(GqlLiteralType::INTEGER, "1", src), src);
 			return MakeFuncExpr("list_extract", {std::move(args[0]), std::move(neg_one)}, src);
 		}
 		if (name == "tail") {
@@ -2352,7 +2279,7 @@ private:
 		ret.source = body->clauses.empty() ? src : body->clauses.back().source;
 		body->clauses.push_back(std::move(ret));
 
-		pending_exists.push_back(SplitInlineCalls(std::move(body)));
+		pending_exists.push_back(GqlSplitInlineCalls(std::move(body)));
 
 		GqlIdentifier count_id;
 		count_id.value = count_name;
@@ -2370,7 +2297,8 @@ private:
 		vector<shared_ptr<GqlExpression>> inline_predicates;
 		pat.elements.push_back(TransformNodePattern(*rel_pat->oC_NodePattern(), inline_predicates));
 		for (auto *chain : rel_pat->oC_PatternElementChain()) {
-			pat.elements.push_back(TransformRelationshipPattern(*chain->oC_RelationshipPattern(), 0, inline_predicates));
+			pat.elements.push_back(
+			    TransformRelationshipPattern(*chain->oC_RelationshipPattern(), 0, inline_predicates));
 			pat.elements.push_back(TransformNodePattern(*chain->oC_NodePattern(), inline_predicates));
 		}
 

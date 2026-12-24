@@ -651,6 +651,8 @@ public:
 	//! call's rows for it. Transforming splits a pipeline at its inline calls into such stages.
 	shared_ptr<GqlInlineCall> input_call;
 	bool has_mutation = false;
+	//! A stage that GqlAggregateEarly made, which it leaves alone.
+	bool early_aggregated = false;
 	bool return_all = false;
 	//! RETURN * also returns hidden __gql_ variables, as the query before an inline call does.
 	bool return_hidden = false;

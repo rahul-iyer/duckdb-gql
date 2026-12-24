@@ -1,5 +1,7 @@
 #include "gql_transformer.hpp"
 
+#include "gql_stages.hpp"
+
 #include "GQLLexer.h"
 
 #include "duckdb/common/exception/binder_exception.hpp"
@@ -157,102 +159,6 @@ static bool CompatibleModifications(const vector<GQLParser::PrimitiveDataModifyi
 		}
 	}
 	return true;
-}
-
-static shared_ptr<GqlMatchStatement> CopyClauses(const GqlMatchStatement &source, idx_t begin, idx_t end) {
-	auto result = make_shared_ptr<GqlMatchStatement>(source.source);
-	for (idx_t index = begin; index < end; index++) {
-		auto clause = source.clauses[index];
-		switch (clause.type) {
-		case GqlQueryClauseType::MATCH: {
-			auto pattern_begin = result->patterns.size();
-			for (idx_t pattern = 0; pattern < clause.pattern_count; pattern++) {
-				result->patterns.push_back(source.patterns[clause.pattern_begin + pattern]);
-			}
-			clause.pattern_begin = pattern_begin;
-			for (auto &predicate : clause.predicate_indices) {
-				result->predicates.push_back(source.predicates[predicate]);
-				predicate = result->predicates.size() - 1;
-			}
-			break;
-		}
-		case GqlQueryClauseType::FILTER:
-			result->predicates.push_back(source.predicates[clause.predicate_index]);
-			clause.predicate_index = result->predicates.size() - 1;
-			break;
-		case GqlQueryClauseType::LET: {
-			auto let_begin = result->let_bindings.size();
-			for (idx_t let = 0; let < clause.let_count; let++) {
-				result->let_bindings.push_back(source.let_bindings[clause.let_begin + let]);
-			}
-			clause.let_begin = let_begin;
-			break;
-		}
-		case GqlQueryClauseType::FOR:
-			result->for_items.push_back(source.for_items[clause.for_index]);
-			clause.for_index = result->for_items.size() - 1;
-			break;
-		case GqlQueryClauseType::CALL:
-			result->procedure_calls.push_back(source.procedure_calls[clause.procedure_call_index]);
-			clause.procedure_call_index = result->procedure_calls.size() - 1;
-			break;
-		case GqlQueryClauseType::INLINE_CALL:
-			result->inline_calls.push_back(source.inline_calls[clause.inline_call_index]);
-			clause.inline_call_index = result->inline_calls.size() - 1;
-			break;
-		case GqlQueryClauseType::RETURN:
-			continue;
-		}
-		result->clauses.push_back(std::move(clause));
-	}
-	return result;
-}
-
-//! Splits a linear query at its first inline call: the clauses before it return every visible
-//! variable, and the rest of the query reads those rows joined with the call's rows.
-static shared_ptr<GqlStatement> SplitInlineCalls(shared_ptr<GqlMatchStatement> query) {
-	idx_t call = 0;
-	while (call < query->clauses.size() && query->clauses[call].type != GqlQueryClauseType::INLINE_CALL) {
-		call++;
-	}
-	if (call == query->clauses.size()) {
-		return std::move(query);
-	}
-	shared_ptr<GqlMatchStatement> prefix;
-	if (call > 0 || query->previous || query->input_call) {
-		prefix = CopyClauses(*query, 0, call);
-		prefix->previous = query->previous;
-		prefix->previous_yield = query->previous_yield;
-		prefix->input_call = query->input_call;
-		prefix->return_all = true;
-		prefix->return_hidden = true;
-		GqlQueryClause return_clause;
-		return_clause.type = GqlQueryClauseType::RETURN;
-		return_clause.source = query->clauses[call].source;
-		prefix->clauses.push_back(std::move(return_clause));
-	}
-	auto suffix = CopyClauses(*query, call + 1, query->clauses.size());
-	for (const auto &clause : query->clauses) {
-		if (clause.type == GqlQueryClauseType::RETURN) {
-			suffix->clauses.push_back(clause);
-		}
-	}
-	suffix->projections = query->projections;
-	suffix->order_by = query->order_by;
-	suffix->group_by_variables = query->group_by_variables;
-	suffix->return_all = query->return_all;
-	suffix->return_hidden = query->return_hidden;
-	suffix->distinct = query->distinct;
-	suffix->has_offset = query->has_offset;
-	suffix->has_limit = query->has_limit;
-	suffix->offset = query->offset;
-	suffix->limit = query->limit;
-	suffix->has_mutation = query->has_mutation;
-	suffix->mutations = query->mutations;
-	suffix->insertion = query->insertion;
-	suffix->previous = std::move(prefix);
-	suffix->input_call = make_shared_ptr<GqlInlineCall>(query->inline_calls[query->clauses[call].inline_call_index]);
-	return SplitInlineCalls(std::move(suffix));
 }
 
 shared_ptr<GqlStatement> GqlTransformer::Transform(GQLParser::GqlProgramContext &root) {
@@ -2226,7 +2132,7 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 				changed.Add(match->mutations[index]);
 			}
 		}
-		statement = SplitInlineCalls(std::move(match));
+		statement = GqlSplitInlineCalls(std::move(match));
 		return true;
 	}
 	if (!procedure_calls.empty() && !saw_call_clause) {
@@ -2252,7 +2158,7 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 				}
 			}
 		}
-		statement = SplitInlineCalls(std::move(match));
+		statement = GqlSplitInlineCalls(std::move(match));
 		return true;
 	}
 	auto body = return_statements[0]->returnStatementBody();
@@ -2380,7 +2286,7 @@ bool GqlTransformer::TransformMatch(antlr4::ParserRuleContext &root) {
 			}
 		}
 	}
-	statement = SplitInlineCalls(std::move(match));
+	statement = GqlSplitInlineCalls(std::move(match));
 	return true;
 }
 

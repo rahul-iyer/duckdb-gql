@@ -1,4 +1,5 @@
 #include "gql_topology.hpp"
+#include "gql_memory.hpp"
 
 #include "gql_sql_utils.hpp"
 
@@ -260,6 +261,14 @@ struct TopologyBuilder {
 		return result;
 	}
 
+	//! Counts rows about to be appended to vectors, a batch at a time.
+	void ReserveRow(GqlMemoryReservation &memory, idx_t row, idx_t bytes) const {
+		static constexpr idx_t ROWS = 131072;
+		if (row % ROWS == 0) {
+			memory.Grow(context, ROWS * bytes, "Reading the edges of a path search");
+		}
+	}
+
 	//! Lays out edges given as ordinals. The arguments are freed as soon as they are placed.
 	void Fill(GqlCsrSnapshot &result, vector<uint32_t> &from, vector<uint32_t> &to, vector<uint64_t> &ids) const {
 		auto &buffers = BufferManager::GetBufferManager(context);
@@ -269,6 +278,9 @@ struct TopologyBuilder {
 		auto &labels = request.outgoing ? result.outgoing_label_ids : result.incoming_label_ids;
 		const auto count = from.size();
 		result.edge_count = count;
+		GqlMemoryReservation memory;
+		memory.Grow(context, (result.vertex_ids.size() + 1) * 2 * sizeof(uint64_t),
+		            "Reading the edges of a path search");
 		vector<uint64_t> cursor(result.vertex_ids.size() + 1, 0);
 		for (const auto vertex : from) {
 			cursor[vertex + 1]++;
@@ -411,6 +423,8 @@ struct TopologyBuilder {
 		Connection connection(*context.db);
 		connection.BeginTransaction();
 		vector<uint64_t> ids;
+		// Vertex IDs are held twice while they are copied to the snapshot.
+		GqlMemoryReservation id_memory;
 		ids.reserve(vertex_rows);
 		ForEachRow(
 		    context, connection, "SELECT __gql_id FROM (" + vertices + ") ORDER BY __gql_id", [&](const uint64_t *row) {
@@ -418,12 +432,14 @@ struct TopologyBuilder {
 				    throw InvalidInputException("Referenced graph keys must be unique and non-NULL at snapshot %llu",
 				                                static_cast<unsigned long long>(graph.source_snapshot_id));
 			    }
+			    ReserveRow(id_memory, ids.size(), 2 * sizeof(uint64_t));
 			    ids.push_back(row[0]);
 		    });
 		if (ids.size() > NumericLimits<uint32_t>::Maximum()) {
 			throw NotImplementedException("Path searches over an edge type with more than 2^32 vertices");
 		}
 		auto result = Create(std::move(ids));
+		GqlMemoryReservation edge_memory;
 		vector<uint32_t> from, to;
 		vector<uint64_t> edge_ids;
 		if (edge_rows != DConstants::INVALID_INDEX) {
@@ -441,6 +457,7 @@ struct TopologyBuilder {
 		        ") AS gql_edge JOIN gql_vertices AS gql_f ON gql_edge.gql_from = gql_f.__gql_id JOIN gql_vertices AS "
 		        "gql_t ON gql_edge.gql_to = gql_t.__gql_id",
 		    [&](const uint64_t *row) {
+			    ReserveRow(edge_memory, from.size(), 2 * sizeof(uint32_t) + (request.edge_ids ? sizeof(uint64_t) : 0));
 			    from.push_back(static_cast<uint32_t>(row[0]));
 			    to.push_back(static_cast<uint32_t>(row[1]));
 			    if (request.edge_ids) {

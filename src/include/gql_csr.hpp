@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gql_memory.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/mutex.hpp"
@@ -744,6 +745,8 @@ struct GqlCsrSnapshot {
 	//! Per-edge-partition L2/L3-cache-friendly typed CSR slices.
 	vector<GqlTypedCsrSlice> typed_csr_slices;
 	unordered_map<uint32_t, vector<idx_t>> typed_csr_by_edge_label;
+	//! What the slices and the weights take of the memory limit. Everything else large is on pages.
+	GqlMemoryReservation heap_memory;
 	//! Physical row IDs by CSR ordinal, independent of parallel import order.
 	//! Empty when canonical IDs already encode physical row IDs.
 	GqlCsrOrdinals vertex_row_ids;
@@ -912,6 +915,8 @@ struct GqlBatchedInOutBindData : TableFunctionData {
 	vector<column_t> passthrough_input;
 };
 
+//! Forgets the CSRs that no query is reading. Those saved in the database are read again when needed.
+void GqlDropIdleCsrs(ClientContext &context);
 bool GqlTryGetCsrOrdinal(const GqlCsrSnapshot &snapshot, uint64_t vertex_id, idx_t &ordinal);
 //! The ordinal of a physical row, which is how property indexes name vertices.
 bool GqlTryGetCsrOrdinalByRowId(const GqlCsrSnapshot &snapshot, uint64_t row_id, idx_t &ordinal);
@@ -932,6 +937,13 @@ shared_ptr<const GqlCsrSnapshot> GqlGetOrBuildCsrSnapshot(ClientContext &context
 //! statistics may precede a delta. Unlike GqlGetCsrSnapshot, this is a non-throwing
 //! optimizer probe.
 shared_ptr<const GqlCsrSnapshot> GqlTryGetCsrSnapshot(ClientContext &context, const string &graph_name);
+
+//! Whether a query can read all of this snapshot, whose pages stay pinned until it ends, and have room to run.
+bool GqlCsrFitsMemory(ClientContext &context, const GqlCsrSnapshot &snapshot);
+
+//! Makes GqlTryGetCsrSnapshot find no CSR until the query ends or this is undone, for a MATCH that has no
+//! memory to read one. Functions that were already planned over the CSR still read it.
+void GqlHideCsrFromPlanner(ClientContext &context, bool hidden);
 
 //! Register a lightweight observer that invalidates snapshots when a prepared
 //! write executes.
