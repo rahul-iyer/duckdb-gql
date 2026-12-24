@@ -40,6 +40,7 @@ set(EXTENSION_SOURCES
     src/gql_catalog.cpp
     src/gql_referenced.cpp
     src/gql_topology.cpp
+    src/gql_join_estimates.cpp
     src/gql_parser.cpp
     src/gql_transformer.cpp
     src/cypher_transformer.cpp

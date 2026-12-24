@@ -61,6 +61,16 @@ shared_ptr<const GqlTableGraphBinding> GqlGetTopologySource(ClientContext &conte
 	return graph;
 }
 
+vector<shared_ptr<const GqlTableGraphBinding>> GqlGetTopologySources(ClientContext &context) {
+	vector<shared_ptr<const GqlTableGraphBinding>> result;
+	auto sources = context.registered_state->GetOrCreate<GqlTopologySources>("gql_topology_sources");
+	lock_guard<mutex> guard(sources->lock);
+	for (auto &entry : sources->graphs) {
+		result.push_back(entry.second);
+	}
+	return result;
+}
+
 struct TopologyEntry {
 	uint64_t graph_id;
 	uint64_t graph_version;
@@ -471,6 +481,52 @@ shared_ptr<const GqlCsrSnapshot> GqlLoadTopology(ClientContext &context, const G
 	auto topology = builder.LoadEdgeType();
 	KeepTopology(context, *cache, graph, request, topology);
 	return std::move(topology);
+}
+
+LogicalType GqlVertexPropertyType(ClientContext &context, const GqlTableGraphBinding &graph, const string &column) {
+	string sql;
+	for (const auto &source : graph.vertex.referenced_sources) {
+		sql += (sql.empty() ? "" : " UNION ALL ") + string("SELECT ") + GqlQuoteIdentifier(column) + " FROM (" +
+		       source.scan_sql + ")";
+	}
+	Connection connection(*context.db);
+	auto prepared = connection.Prepare(sql);
+	if (prepared->HasError()) {
+		throw BinderException("Cannot read GQL path node property '%s': %s", column, prepared->GetError());
+	}
+	return prepared->GetTypes()[0];
+}
+
+unordered_map<uint64_t, Value> GqlLoadVertexProperty(ClientContext &context, const GqlTableGraphBinding &graph,
+                                                     const string &column, const LogicalType &type,
+                                                     const vector<uint64_t> &ids) {
+	string sql;
+	for (const auto &source : graph.vertex.referenced_sources) {
+		vector<string> keys;
+		for (const auto id : ids) {
+			if (id >= source.id_base && id - source.id_base <= graph.vertex_key_limit) {
+				keys.push_back(to_string(id - source.id_base));
+			}
+		}
+		if (!keys.empty()) {
+			sql += (sql.empty() ? "" : " UNION ALL ") + string("SELECT __gql_id, ") + GqlQuoteIdentifier(column) +
+			       " FROM (" + source.scan_sql + ") WHERE " + GQL_RAW_KEY + " IN (" + StringUtil::Join(keys, ", ") +
+			       ")";
+		}
+	}
+	unordered_map<uint64_t, Value> result;
+	if (sql.empty()) {
+		return result;
+	}
+	Connection connection(*context.db);
+	QueryResultStream<> rows(connection.Submit(sql));
+	while (auto chunk = FetchRows(rows)) {
+		context.InterruptCheck();
+		for (idx_t row = 0; row < chunk->size(); row++) {
+			result[chunk->GetValue(0, row).GetValue<uint64_t>()] = chunk->GetValue(1, row).DefaultCastAs(type);
+		}
+	}
+	return result;
 }
 
 struct TopologyStatsData : TableFunctionData {

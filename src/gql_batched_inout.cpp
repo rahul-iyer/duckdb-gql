@@ -2,6 +2,7 @@
 
 #include "gql_catalog.hpp"
 #include "gql_csr.hpp"
+#include "gql_join_estimates.hpp"
 #include "gql_plan_reuse.hpp"
 #include "gql_storage.hpp"
 
@@ -304,13 +305,11 @@ static double CsrAverageDegree(const GqlCsrSnapshot &snapshot, const string &dir
 				return 0.0;
 			}
 			const double denom =
-			    direction == "in"
-			        ? static_cast<double>(stats.incoming_vertex_count > 0 ? stats.incoming_vertex_count
-			                                                              : snapshot.vertex_ids.size())
-			        : direction == "out"
-			              ? static_cast<double>(stats.outgoing_vertex_count > 0 ? stats.outgoing_vertex_count
-			                                                                    : snapshot.vertex_ids.size())
-			              : total_vertices;
+			    direction == "in"    ? static_cast<double>(stats.incoming_vertex_count > 0 ? stats.incoming_vertex_count
+			                                                                               : snapshot.vertex_ids.size())
+			    : direction == "out" ? static_cast<double>(stats.outgoing_vertex_count > 0 ? stats.outgoing_vertex_count
+			                                                                               : snapshot.vertex_ids.size())
+			                         : total_vertices;
 			const double scale = direction == "any" ? 2.0 : 1.0;
 			return (scale * static_cast<double>(stats.edge_count)) / MaxValue<double>(1.0, denom);
 		}
@@ -399,11 +398,13 @@ void GqlPreOptimizeMatchPlan(OptimizerExtensionInput &input, unique_ptr<LogicalO
 	if (!plan || !GqlPlanReuseStatementBindsMatch(input.context)) {
 		return;
 	}
+	GqlAddEndpointEstimates(input.context, *plan);
 	PropagateGraphOperatorCardinalities(input.context, *plan);
 }
 
 void GqlOptimizeMatchPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	if (GqlPlanReuseStatementBindsMatch(input.context)) {
+		GqlRemoveEndpointEstimates(input.context, *plan);
 		RemoveOptimizerFences(plan);
 		if (HasJoinMissingRightStats(*plan)) {
 			column_binding_map_t<unique_ptr<BaseStatistics>> stats_map;

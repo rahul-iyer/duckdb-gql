@@ -619,7 +619,9 @@ static string TypedElementCondition(const GraphSchemaElement &element) {
 	return GqlQuoteIdentifier("__gql_type") + " = " + GqlQuoteLiteral(TypedEdgeLabel(element));
 }
 
-static void ValidateTypedMaterialization(const vector<GraphSchemaElement> &elements) {
+//! A graph over existing tables keeps each edge type in its own table, so its edge types may share a
+//! label. Managed storage tells edge types apart by their label alone.
+static void ValidateTypedMaterialization(const vector<GraphSchemaElement> &elements, bool referenced = false) {
 	unordered_set<string> node_discriminators;
 	unordered_set<string> edge_discriminators;
 	for (const auto &element : elements) {
@@ -643,7 +645,7 @@ static void ValidateTypedMaterialization(const vector<GraphSchemaElement> &eleme
 				    "Typed graph edge '%s' has multiple labels, but native edge storage supports one type",
 				    element.type_name);
 			}
-			if (!edge_discriminators.insert(TypedEdgeLabel(element)).second) {
+			if (!edge_discriminators.insert(TypedEdgeLabel(element)).second && !referenced) {
 				throw BinderException("Typed graph edge types must have distinct labels");
 			}
 		}
@@ -1131,12 +1133,12 @@ static unique_ptr<FunctionData> CreateGraphBind(ClientContext &, TableFunctionBi
 		throw BinderException("Invalid typed graph element schema");
 	}
 	ValidateSchemaElements(elements);
+	auto referenced = input.inputs[16].GetValue<bool>();
 	if (typed && declared) {
-		ValidateTypedMaterialization(elements);
+		ValidateTypedMaterialization(elements, referenced);
 	}
 
 	GqlReferencedTableMapping referenced_mapping;
-	auto referenced = input.inputs[16].GetValue<bool>();
 	if (referenced) {
 		if (!typed) {
 			throw BinderException("Referenced graphs require an inline typed schema");
@@ -1819,7 +1821,7 @@ static void CreateGraph(ClientContext &context, TableFunctionInput &input, DataC
 	}
 	if (data.schema_source != "DECLARED" && typed) {
 		ValidateSchemaElements(elements);
-		ValidateTypedMaterialization(elements);
+		ValidateTypedMaterialization(elements, data.referenced);
 	}
 	GqlTableGraphBinding copy_binding;
 	bool copy_data = false;
@@ -2322,9 +2324,9 @@ static vector<PropertyIndexTarget> ResolvePropertyIndexTargets(Connection &conne
 	results.reserve(target->RowCount());
 	for (idx_t row = 0; row < target->RowCount(); row++) {
 		results.push_back({target->GetValue(0, row).GetValue<uint64_t>(), target->GetValue(1, row).GetValue<uint64_t>(),
-		                   target->GetValue(2, row).GetValue<string>(),   target->GetValue(3, row).GetValue<string>(),
-		                   target->GetValue(4, row).GetValue<string>(),   target->GetValue(5, row).GetValue<string>(),
-		                   target->GetValue(6, row).GetValue<string>(),   target->GetValue(7, row).GetValue<string>()});
+		                   target->GetValue(2, row).GetValue<string>(), target->GetValue(3, row).GetValue<string>(),
+		                   target->GetValue(4, row).GetValue<string>(), target->GetValue(5, row).GetValue<string>(),
+		                   target->GetValue(6, row).GetValue<string>(), target->GetValue(7, row).GetValue<string>()});
 	}
 	return results;
 }
@@ -2387,13 +2389,13 @@ static void CreatePropertyIndex(ClientContext &context, TableFunctionInput &inpu
 				                         to_string(target.element_table_id) +
 				                         " AND property_name = " + GqlQuoteLiteral(target.property_name));
 			}
-			auto property_index_id = GqlQuery(connection, "SELECT nextval('gql_internal.property_index_id_seq')::UBIGINT")
-			                             ->GetValue(0, 0)
-			                             .GetValue<uint64_t>();
+			auto property_index_id =
+			    GqlQuery(connection, "SELECT nextval('gql_internal.property_index_id_seq')::UBIGINT")
+			        ->GetValue(0, 0)
+			        .GetValue<uint64_t>();
 			auto index_name = "gql_property_index_" + to_string(property_index_id);
 			auto qualified_table = GqlQuoteIdentifier(target.catalog_name) + "." +
-			                       GqlQuoteIdentifier(target.schema_name) + "." +
-			                       GqlQuoteIdentifier(target.table_name);
+			                       GqlQuoteIdentifier(target.schema_name) + "." + GqlQuoteIdentifier(target.table_name);
 			GqlQuery(connection, "CREATE INDEX " + GqlQuoteIdentifier(index_name) + " ON " + qualified_table + " (" +
 			                         GqlQuoteIdentifier(target.column_name) + ")");
 			GqlQuery(connection,
@@ -3060,18 +3062,24 @@ static void CompactGraphExecute(ClientContext &context, TableFunctionInput &data
 	for (const auto &vp : binding.vertex.managed_partitions) {
 		auto qual = GqlQuoteIdentifier(vp.schema_name) + "." + GqlQuoteIdentifier(vp.table_name);
 		auto key = GqlQuoteIdentifier(vp.key_column);
-		auto r = GqlQuery(connection, "SELECT count(*)::UBIGINT, coalesce(min(" + key + "), 0)::UBIGINT, "
-		                              "coalesce(max(" + key + "), 0)::UBIGINT, "
-		                              "coalesce(bool_and(" + key + "::UBIGINT = min_id + rowid::UBIGINT), true) "
-		                              "FROM (SELECT " + key + ", rowid, min(" + key +
-		                              "::UBIGINT) OVER () AS min_id FROM " + qual + ")");
+		auto r =
+		    GqlQuery(connection, "SELECT count(*)::UBIGINT, coalesce(min(" + key +
+		                             "), 0)::UBIGINT, "
+		                             "coalesce(max(" +
+		                             key +
+		                             "), 0)::UBIGINT, "
+		                             "coalesce(bool_and(" +
+		                             key +
+		                             "::UBIGINT = min_id + rowid::UBIGINT), true) "
+		                             "FROM (SELECT " +
+		                             key + ", rowid, min(" + key + "::UBIGINT) OVER () AS min_id FROM " + qual + ")");
 		VInfo info;
 		info.part = &vp;
 		info.count = r->GetValue(0, 0).GetValue<uint64_t>();
 		info.min_id = r->GetValue(1, 0).GetValue<uint64_t>();
 		info.max_id = r->GetValue(2, 0).GetValue<uint64_t>();
-		info.contiguous = info.count == 0 || (r->GetValue(3, 0).GetValue<bool>() &&
-		                                      info.max_id - info.min_id + 1 == info.count);
+		info.contiguous =
+		    info.count == 0 || (r->GetValue(3, 0).GetValue<bool>() && info.max_id - info.min_id + 1 == info.count);
 		total_vertices += info.count;
 		if (!info.contiguous) {
 			need_vertex_remap = true;
@@ -3094,10 +3102,11 @@ static void CompactGraphExecute(ClientContext &context, TableFunctionInput &data
 	}
 
 	// Collect existing property indexes on this graph so we can recreate them after rewriting tables.
-	auto idx_rows = GqlQuery(connection,
-	                         "SELECT DISTINCT gpi.property_name FROM gql_internal.graph_property_indexes gpi "
-	                         "JOIN gql_internal.graph_element_tables get ON gpi.element_table_id = get.element_table_id "
-	                         "WHERE get.graph_id = " + to_string(binding.graph_id));
+	auto idx_rows = GqlQuery(
+	    connection, "SELECT DISTINCT gpi.property_name FROM gql_internal.graph_property_indexes gpi "
+	                "JOIN gql_internal.graph_element_tables get ON gpi.element_table_id = get.element_table_id "
+	                "WHERE get.graph_id = " +
+	                    to_string(binding.graph_id));
 	vector<string> indexed_props;
 	for (idx_t row = 0; row < idx_rows->RowCount(); row++) {
 		indexed_props.push_back(idx_rows->GetValue(0, row).GetValue<string>());
@@ -3173,15 +3182,17 @@ static void CompactGraphExecute(ClientContext &context, TableFunctionInput &data
 		string sub_sql;
 		if (need_vertex_remap) {
 			sub_sql = "SELECT ms.__new_id AS " + src + ", mt.__new_id AS " + dst + raw_prop_cols + " FROM " + qual +
-			          " e JOIN gql_compact_vmap ms ON e." + src + " = ms.__old_id "
-			          "JOIN gql_compact_vmap mt ON e." + dst + " = mt.__old_id";
+			          " e JOIN gql_compact_vmap ms ON e." + src +
+			          " = ms.__old_id "
+			          "JOIN gql_compact_vmap mt ON e." +
+			          dst + " = mt.__old_id";
 		} else {
 			sub_sql = "SELECT e." + src + ", e." + dst + raw_prop_cols + " FROM " + qual + " e";
 		}
 		GqlQuery(connection, "CREATE TABLE " + tmp + " AS SELECT (" + to_string(slab_start - 1) +
 		                         "::UBIGINT + row_number() OVER (ORDER BY " + sort_expr + ")::UBIGINT) AS " + key +
-		                         ", sub." + src + ", sub." + dst + prop_cols + " FROM (" + sub_sql +
-		                         ") sub ORDER BY " + key);
+		                         ", sub." + src + ", sub." + dst + prop_cols + " FROM (" + sub_sql + ") sub ORDER BY " +
+		                         key);
 		GqlQuery(connection, "DROP TABLE " + qual);
 		GqlQuery(connection, "ALTER TABLE " + tmp + " RENAME TO " + GqlQuoteIdentifier(ep.table_name));
 		GqlCreatePartitionSequence(connection, ep.table_name, slab_start + cnt, slab_end);
@@ -3193,7 +3204,8 @@ static void CompactGraphExecute(ClientContext &context, TableFunctionInput &data
 			                     "SELECT dl.graph_id, m.__new_id AS vertex_id, dl.label, dl.op "
 			                     "FROM gql_internal.graph_dynamic_labels dl "
 			                     "JOIN gql_compact_vmap m ON dl.vertex_id = m.__old_id "
-			                     "WHERE dl.graph_id = " + gid);
+			                     "WHERE dl.graph_id = " +
+			                         gid);
 			GqlQuery(connection, "DELETE FROM gql_internal.graph_dynamic_labels WHERE graph_id = " + gid);
 			GqlQuery(connection, "INSERT INTO gql_internal.graph_dynamic_labels SELECT * FROM gql_compact_dynlabels");
 			GqlQuery(connection, "DROP TABLE gql_compact_dynlabels");
@@ -3210,10 +3222,11 @@ static void CompactGraphExecute(ClientContext &context, TableFunctionInput &data
 				static_list += GqlQuoteLiteral(vp.static_labels[l]);
 			}
 			static_list += "]::VARCHAR[]";
-			GqlQuery(connection,
-			         "DELETE FROM gql_internal.graph_dynamic_labels WHERE graph_id = " + gid + " AND vertex_id IN ("
-			         "SELECT " + key + " FROM " + qual + ") AND ((op = 1 AND list_contains(" + static_list +
-			         ", label)) OR (op = 0 AND NOT list_contains(" + static_list + ", label)))");
+			GqlQuery(connection, "DELETE FROM gql_internal.graph_dynamic_labels WHERE graph_id = " + gid +
+			                         " AND vertex_id IN ("
+			                         "SELECT " +
+			                         key + " FROM " + qual + ") AND ((op = 1 AND list_contains(" + static_list +
+			                         ", label)) OR (op = 0 AND NOT list_contains(" + static_list + ", label)))");
 		}
 	}
 	if (need_vertex_remap) {
@@ -3242,9 +3255,8 @@ static void CompactGraphExecute(ClientContext &context, TableFunctionInput &data
 
 	// Rebuild persisted CSR snapshot if one existed for this graph.
 	bool csr_rebuilt = false;
-	auto has_csr = GqlQuery(connection,
-	                        "SELECT count(*) FROM gql_internal.csr_snapshots WHERE graph_id = " +
-	                            to_string(binding.graph_id));
+	auto has_csr = GqlQuery(connection, "SELECT count(*) FROM gql_internal.csr_snapshots WHERE graph_id = " +
+	                                        to_string(binding.graph_id));
 	if (has_csr->RowCount() == 1 && has_csr->GetValue(0, 0).GetValue<int64_t>() > 0) {
 		GqlQuery(connection, "CALL gql_build_csr(" + GqlQuoteLiteral(graph_name) + ")");
 		csr_rebuilt = true;
@@ -3338,8 +3350,10 @@ static void PublishCatalogExecute(ClientContext &context, TableFunctionInput &in
 	                                       "LEFT JOIN gql_internal.graph_storage gs USING (graph_id) "
 	                                       "LEFT JOIN gql_internal.graph_schemas sc USING (graph_id) "
 	                                       "LEFT JOIN gql_internal.graph_sources src USING (graph_id) "
-	                                       "WHERE g.graph_id = " + to_string(binding.graph_id));
-	const string storage_mode = schema_row->RowCount() > 0 ? schema_row->GetValue(0, 0).GetValue<string>() : "TABLE_BACKED";
+	                                       "WHERE g.graph_id = " +
+	                                           to_string(binding.graph_id));
+	const string storage_mode =
+	    schema_row->RowCount() > 0 ? schema_row->GetValue(0, 0).GetValue<string>() : "TABLE_BACKED";
 	const string schema_kind = schema_row->RowCount() > 0 ? schema_row->GetValue(1, 0).GetValue<string>() : "ANY";
 	const bool is_typed = schema_row->RowCount() > 0 ? schema_row->GetValue(2, 0).GetValue<bool>() : false;
 	const string schema_fingerprint = schema_row->RowCount() > 0 ? schema_row->GetValue(3, 0).GetValue<string>() : "";
@@ -3358,12 +3372,12 @@ static void PublishCatalogExecute(ClientContext &context, TableFunctionInput &in
 
 	GqlQuery(connection, "DELETE FROM " + qcat + ".__duckgql.graph_element_mappings WHERE graph_name = " + qname);
 	GqlQuery(connection, "DELETE FROM " + qcat + ".__duckgql.graph_definitions WHERE graph_name = " + qname);
-	GqlQuery(connection, "INSERT INTO " + qcat +
-	                         ".__duckgql.graph_definitions VALUES (" + qname + ", " + GqlQuoteLiteral(storage_mode) +
-	                         ", " + GqlQuoteLiteral(schema_kind) + ", " + (is_typed ? "true" : "false") + ", " +
-	                         GqlQuoteLiteral(binding.source_kind) + ", " + GqlQuoteLiteral(binding.source_catalog) +
-	                         ", " + GqlQuoteLiteral(binding.snapshot_policy) + ", " +
-	                         GqlQuoteLiteral(binding.access_mode) + ", " + GqlQuoteLiteral(schema_fingerprint) + ")");
+	GqlQuery(connection, "INSERT INTO " + qcat + ".__duckgql.graph_definitions VALUES (" + qname + ", " +
+	                         GqlQuoteLiteral(storage_mode) + ", " + GqlQuoteLiteral(schema_kind) + ", " +
+	                         (is_typed ? "true" : "false") + ", " + GqlQuoteLiteral(binding.source_kind) + ", " +
+	                         GqlQuoteLiteral(binding.source_catalog) + ", " + GqlQuoteLiteral(binding.snapshot_policy) +
+	                         ", " + GqlQuoteLiteral(binding.access_mode) + ", " + GqlQuoteLiteral(schema_fingerprint) +
+	                         ")");
 
 	uint64_t published_tables = 0;
 	auto insert_mapping = [&](const char *kind, const string &cat, const string &sch, const string &tbl,
@@ -3376,14 +3390,14 @@ static void PublishCatalogExecute(ClientContext &context, TableFunctionInput &in
 			pnames.push_back(entry.first);
 			pcols.push_back(entry.second);
 		}
-		GqlQuery(connection,
-		         "INSERT INTO " + qcat + ".__duckgql.graph_element_mappings VALUES (" + qname + ", " +
-		             GqlQuoteLiteral(kind) + ", " + GqlQuoteLiteral(cat) + ", " + GqlQuoteLiteral(sch) + ", " +
-		             GqlQuoteLiteral(tbl) + ", " + GqlQuoteLiteral(key_col) + ", " + GqlQuoteLiteral(ownership) + ", " +
-		             GqlQuoteLiteral(access) + ", " + format_str_list(static_labels) + ", " +
-		             GqlQuoteLiteral(label_col) + ", " + (label_is_list ? "true" : "false") + ", " +
-		             GqlQuoteLiteral(src_col) + ", " + GqlQuoteLiteral(dst_col) + ", " + format_str_list(pnames) +
-		             ", " + format_str_list(pcols) + ")");
+		GqlQuery(connection, "INSERT INTO " + qcat + ".__duckgql.graph_element_mappings VALUES (" + qname + ", " +
+		                         GqlQuoteLiteral(kind) + ", " + GqlQuoteLiteral(cat) + ", " + GqlQuoteLiteral(sch) +
+		                         ", " + GqlQuoteLiteral(tbl) + ", " + GqlQuoteLiteral(key_col) + ", " +
+		                         GqlQuoteLiteral(ownership) + ", " + GqlQuoteLiteral(access) + ", " +
+		                         format_str_list(static_labels) + ", " + GqlQuoteLiteral(label_col) + ", " +
+		                         (label_is_list ? "true" : "false") + ", " + GqlQuoteLiteral(src_col) + ", " +
+		                         GqlQuoteLiteral(dst_col) + ", " + format_str_list(pnames) + ", " +
+		                         format_str_list(pcols) + ")");
 		published_tables++;
 	};
 
@@ -3467,11 +3481,11 @@ static unique_ptr<GlobalTableFunctionState> SyncCatalogInit(ClientContext &conte
 		const auto snap_policy = defs->GetValue(6, r).IsNull() ? string() : defs->GetValue(6, r).GetValue<string>();
 		const auto access_mode = defs->GetValue(7, r).IsNull() ? string() : defs->GetValue(7, r).GetValue<string>();
 
-		auto maps = GqlQuery(connection,
-		                     "SELECT element_kind, catalog_name, schema_name, table_name, key_column, ownership, "
-		                     "access_mode, static_labels, label_column, label_is_list, source_column, target_column, "
-		                     "property_names, property_columns FROM " +
-		                         qcat + ".__duckgql.graph_element_mappings WHERE graph_name = " + GqlQuoteLiteral(gname));
+		auto maps = GqlQuery(
+		    connection, "SELECT element_kind, catalog_name, schema_name, table_name, key_column, ownership, "
+		                "access_mode, static_labels, label_column, label_is_list, source_column, target_column, "
+		                "property_names, property_columns FROM " +
+		                    qcat + ".__duckgql.graph_element_mappings WHERE graph_name = " + GqlQuoteLiteral(gname));
 		connection.BeginTransaction();
 		try {
 			auto gid = GqlQuery(connection, "INSERT INTO gql_internal.graphs (graph_name) VALUES (" +
@@ -3501,24 +3515,27 @@ static unique_ptr<GlobalTableFunctionState> SyncCatalogInit(ClientContext &conte
 				const auto ownership = maps->GetValue(5, m).GetValue<string>();
 				const auto acc = maps->GetValue(6, m).GetValue<string>();
 				const auto static_labels_val = maps->GetValue(7, m);
-				const auto label_col = maps->GetValue(8, m).IsNull() ? string() : maps->GetValue(8, m).GetValue<string>();
+				const auto label_col =
+				    maps->GetValue(8, m).IsNull() ? string() : maps->GetValue(8, m).GetValue<string>();
 				const bool label_is_list = !maps->GetValue(9, m).IsNull() && maps->GetValue(9, m).GetValue<bool>();
-				const auto src_col = maps->GetValue(10, m).IsNull() ? string() : maps->GetValue(10, m).GetValue<string>();
-				const auto dst_col = maps->GetValue(11, m).IsNull() ? string() : maps->GetValue(11, m).GetValue<string>();
+				const auto src_col =
+				    maps->GetValue(10, m).IsNull() ? string() : maps->GetValue(10, m).GetValue<string>();
+				const auto dst_col =
+				    maps->GetValue(11, m).IsNull() ? string() : maps->GetValue(11, m).GetValue<string>();
 				const auto pnames_val = maps->GetValue(12, m);
 				const auto pcols_val = maps->GetValue(13, m);
 
 				auto key_arr = key_col.empty() ? "[]" : "[" + GqlQuoteLiteral(key_col) + "]";
-				auto etid = GqlQuery(connection,
-				                     "INSERT INTO gql_internal.graph_element_tables (graph_id, element_kind, "
-				                     "catalog_name, schema_name, table_name, key_columns, ownership, access_mode) "
-				                     "VALUES (" +
-				                         to_string(gid) + ", " + GqlQuoteLiteral(kind) + ", " + GqlQuoteLiteral(cat) +
-				                         ", " + GqlQuoteLiteral(sch) + ", " + GqlQuoteLiteral(tbl) + ", " + key_arr +
-				                         ", " + GqlQuoteLiteral(ownership) + ", " + GqlQuoteLiteral(acc) +
-				                         ") RETURNING element_table_id")
-				                ->GetValue(0, 0)
-				                .GetValue<uint64_t>();
+				auto etid =
+				    GqlQuery(connection, "INSERT INTO gql_internal.graph_element_tables (graph_id, element_kind, "
+				                         "catalog_name, schema_name, table_name, key_columns, ownership, access_mode) "
+				                         "VALUES (" +
+				                             to_string(gid) + ", " + GqlQuoteLiteral(kind) + ", " +
+				                             GqlQuoteLiteral(cat) + ", " + GqlQuoteLiteral(sch) + ", " +
+				                             GqlQuoteLiteral(tbl) + ", " + key_arr + ", " + GqlQuoteLiteral(ownership) +
+				                             ", " + GqlQuoteLiteral(acc) + ") RETURNING element_table_id")
+				        ->GetValue(0, 0)
+				        .GetValue<uint64_t>();
 				if (!label_col.empty()) {
 					GqlQuery(connection, "INSERT INTO gql_internal.graph_label_mappings (element_table_id, "
 					                     "mapping_kind, column_name) VALUES (" +
@@ -3570,13 +3587,13 @@ static unique_ptr<GlobalTableFunctionState> SyncCatalogInit(ClientContext &conte
 			}
 			if (!source_kind.empty()) {
 				const auto fp = GqlBuildReferencedSchemaFingerprint(connection, gid, source_kind);
-				GqlQuery(connection,
-				         "INSERT INTO gql_internal.graph_sources (graph_id, source_kind, source_catalog, "
-				         "snapshot_policy, access_mode, schema_fingerprint) VALUES (" +
-				             to_string(gid) + ", " + GqlQuoteLiteral(source_kind) + ", " + GqlQuoteLiteral(src_cat) +
-				             ", " + GqlQuoteLiteral(snap_policy.empty() ? "LIVE" : snap_policy) + ", " +
-				             GqlQuoteLiteral(access_mode.empty() ? "READ_ONLY" : access_mode) + ", " +
-				             GqlQuoteLiteral(fp) + ")");
+				GqlQuery(connection, "INSERT INTO gql_internal.graph_sources (graph_id, source_kind, source_catalog, "
+				                     "snapshot_policy, access_mode, schema_fingerprint) VALUES (" +
+				                         to_string(gid) + ", " + GqlQuoteLiteral(source_kind) + ", " +
+				                         GqlQuoteLiteral(src_cat) + ", " +
+				                         GqlQuoteLiteral(snap_policy.empty() ? "LIVE" : snap_policy) + ", " +
+				                         GqlQuoteLiteral(access_mode.empty() ? "READ_ONLY" : access_mode) + ", " +
+				                         GqlQuoteLiteral(fp) + ")");
 			}
 			connection.Commit();
 			state->rows.emplace_back(gname, "synced");

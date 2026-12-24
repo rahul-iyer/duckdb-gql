@@ -5962,6 +5962,7 @@ struct CsrAllShortestBindData : TableFunctionData {
 		result->partitioned = partitioned;
 		result->partition_tables = partition_tables;
 		result->partition_value_columns = partition_value_columns;
+		result->keyed_value_column = keyed_value_column;
 		return std::move(result);
 	}
 
@@ -5969,7 +5970,8 @@ struct CsrAllShortestBindData : TableFunctionData {
 		auto &other = other_p.Cast<CsrAllShortestBindData>();
 		return table == other.table && has_value == other.has_value && value_column == other.value_column &&
 		       partitioned == other.partitioned && partition_tables == other.partition_tables &&
-		       partition_value_columns == other.partition_value_columns;
+		       partition_value_columns == other.partition_value_columns &&
+		       keyed_value_column == other.keyed_value_column;
 	}
 
 	TableCatalogEntry *table;
@@ -5979,6 +5981,8 @@ struct CsrAllShortestBindData : TableFunctionData {
 	bool partitioned = false;
 	vector<TableCatalogEntry *> partition_tables;
 	vector<optional_idx> partition_value_columns;
+	//! Graphs with keyed IDs only: values are read by key from the vertex tables.
+	string keyed_value_column;
 };
 
 struct CsrAllShortestStep {
@@ -6021,12 +6025,21 @@ static unique_ptr<FunctionData> CsrAllShortestBind(ClientContext &context, Table
 	if (fields.size() == 9) {
 		return make_uniq<CsrAllShortestBindData>(nullptr);
 	}
+	const auto column_name = StructType::GetChildTypes(fields[9].second)[0].first;
+	if (const auto keyed = GqlGetTopologySource(context, GqlGetSelectedGraph(context))) {
+		auto result = make_uniq<CsrAllShortestBindData>(nullptr);
+		result->has_value = true;
+		result->keyed_value_column = Identifier(column_name).GetIdentifierName();
+		result->value_type = GqlVertexPropertyType(context, *keyed, result->keyed_value_column);
+		names.emplace_back("__gql_node_values");
+		return_types.push_back(LogicalType::LIST(result->value_type));
+		return std::move(result);
+	}
 	GqlTableGraphBinding binding;
 	if (!GqlTryLoadTableGraph(context, GqlGetSelectedGraph(context), binding) ||
 	    !StringUtil::CIEquals(binding.vertex.ownership, "MANAGED")) {
-		throw NotImplementedException("GQL path node values require a managed graph");
+		throw NotImplementedException("GQL path node values require a managed or DuckLake graph");
 	}
-	const auto column_name = StructType::GetChildTypes(fields[9].second)[0].first;
 	if (binding.vertex.IsPartitionedManaged()) {
 		auto result = make_uniq<CsrAllShortestBindData>(nullptr);
 		result->partitioned = true;
@@ -6290,7 +6303,29 @@ static void SearchCsrAllShortest(ExecutionContext &context, DataChunk &input, co
 	}
 	// Each vertex's value is fetched once, however many paths it lies on.
 	unordered_map<idx_t, Value> value_by_vertex;
-	if (bind.partitioned) {
+	if (!bind.keyed_value_column.empty()) {
+		const auto graph = GqlGetTopologySource(context.client, fields[0].GetValue<string>());
+		if (!graph) {
+			throw InvalidInputException("Graph '%s' changed while a path search was reading it",
+			                            fields[0].GetValue<string>());
+		}
+		vector<uint64_t> ids;
+		for (const auto &nodes : node_paths) {
+			for (const auto node : nodes) {
+				if (value_by_vertex.emplace(node, Value(bind.value_type)).second) {
+					ids.push_back(CsrVertexId(snapshot, delta, node));
+				}
+			}
+		}
+		const auto loaded =
+		    GqlLoadVertexProperty(context.client, *graph, bind.keyed_value_column, bind.value_type, ids);
+		for (auto &entry : value_by_vertex) {
+			auto value = loaded.find(CsrVertexId(snapshot, delta, entry.first));
+			if (value != loaded.end()) {
+				entry.second = value->second;
+			}
+		}
+	} else if (bind.partitioned) {
 		struct PartNodeRequest {
 			idx_t part_idx;
 			row_t row_id;

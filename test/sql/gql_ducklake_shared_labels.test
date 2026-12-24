@@ -1,0 +1,117 @@
+# name: test/sql/gql_ducklake_shared_labels.test
+# description: DuckLake edge tables sharing a label, join estimates for their endpoints, and path node values
+# group: [gql]
+# Set DUCKGQL_DUCKLAKE_EXTENSION to the absolute path of a compatible signed extension.
+
+require duckgql
+
+require parquet
+
+require-env DUCKGQL_DUCKLAKE_EXTENSION
+
+load {TEST_DIR}/gql_ducklake_shared_labels.db
+
+statement ok
+LOAD '{DUCKGQL_DUCKLAKE_EXTENSION}'
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/shared_labels.catalog' AS lake (DATA_PATH '{TEST_DIR}/shared-labels-data')
+
+# Ten persons far apart in key space wrote 20,000 posts and 100 comments.
+statement ok
+CREATE TABLE lake.main.person AS SELECT (i * 1000)::BIGINT AS id, 'p' || i AS name FROM range(10) t(i)
+
+statement ok
+CREATE TABLE lake.main.post AS SELECT i::BIGINT AS id, (i % 10 * 1000)::BIGINT AS author FROM range(20000) t(i)
+
+statement ok
+CREATE TABLE lake.main.comment AS SELECT i::BIGINT AS id, (i % 5 * 1000)::BIGINT AS author FROM range(100) t(i)
+
+statement ok
+CREATE TABLE lake.main.post_author AS SELECT id AS s, author AS d FROM lake.main.post
+
+statement ok
+CREATE TABLE lake.main.comment_author AS SELECT id AS s, author AS d FROM lake.main.comment
+
+# 0 -> 1 -> 3 and 0 -> 2 -> 3 are both shortest; 0 -> 4 -> 5 -> 3 is longer.
+statement ok
+CREATE TABLE lake.main.knows AS SELECT s::BIGINT * 1000 AS s, d::BIGINT * 1000 AS d
+FROM (VALUES (0,1),(0,2),(1,3),(2,3),(0,4),(4,5),(5,3)) t(s, d)
+
+statement ok
+CREATE GRAPH social TYPED {
+ (Person :Person {id INT64, name STRING}), (Post :Post {id INT64}), (Comment :Comment {id INT64}),
+ (Person)-[:KNOWS]->(Person),
+ DIRECTED EDGE TYPE PostAuthor (Post)-[:HAS_CREATOR]->(Person),
+ DIRECTED EDGE TYPE CommentAuthor (Comment)-[:HAS_CREATOR]->(Person)
+} FROM TABLES (
+ VERTEX TABLE lake.main.person MAP TO NODE TYPE Person KEY(id) PROPERTIES(id AS id, name AS name),
+ VERTEX TABLE lake.main.post MAP TO NODE TYPE Post KEY(id) PROPERTIES(id AS id),
+ VERTEX TABLE lake.main.comment MAP TO NODE TYPE Comment KEY(id) PROPERTIES(id AS id),
+ EDGE TABLE lake.main.knows MAP TO EDGE TYPE KNOWS
+  SOURCE(s) REFERENCES NODE TYPE Person DESTINATION(d) REFERENCES NODE TYPE Person,
+ EDGE TABLE lake.main.post_author MAP TO EDGE TYPE PostAuthor
+  SOURCE(s) REFERENCES NODE TYPE Post DESTINATION(d) REFERENCES NODE TYPE Person,
+ EDGE TABLE lake.main.comment_author MAP TO EDGE TYPE CommentAuthor
+  SOURCE(s) REFERENCES NODE TYPE Comment DESTINATION(d) REFERENCES NODE TYPE Person
+) OPTIONS (SNAPSHOT_POLICY 'LIVE', ACCESS_MODE 'READ_ONLY', VALIDATE FALSE)
+
+statement ok
+SESSION SET GRAPH social
+
+# The label alone reads both tables; an endpoint label picks one.
+query I
+MATCH (m)-[:HAS_CREATOR]->(p:Person) RETURN count(*)
+----
+20100
+
+query I
+MATCH (m:Comment)-[:HAS_CREATOR]->(p:Person) WHERE p.id = 1000 RETURN count(*)
+----
+20
+
+# DuckLake has no distinct counts. The estimate must still know that ten persons share all posts:
+# otherwise it is 20,000 rows, and DuckDB joins such pairs before anything selective.
+query I
+MATCH (m:Post)-[:HAS_CREATOR]->(p:Person)<-[:HAS_CREATOR]-(n:Post) RETURN count(*)
+----
+39980000
+
+query II
+EXPLAIN MATCH (m:Post)-[:HAS_CREATOR]->(p:Person)<-[:HAS_CREATOR]-(n:Post) RETURN count(*)
+----
+physical_plan	<REGEX>:.*~40,000,000 rows.*
+
+foreach prepare none csr
+
+onlyif prepare=csr
+statement ok
+CALL gql_build_csr('social')
+
+query II rowsort
+MATCH (s:Person) WHERE s.id = 0
+MATCH (t:Person) WHERE t.id = 3000
+MATCH p = ALL SHORTEST (s)-[:KNOWS]->{1,6}(t)
+RETURN [n IN NODES(p) | n.id], PATH_LENGTH(p)
+----
+[0, 1000, 3000]	2
+[0, 2000, 3000]	2
+
+query I rowsort
+MATCH (s:Person) WHERE s.id = 0
+MATCH (t:Person) WHERE t.id = 3000
+MATCH p = ALL SHORTEST (t)<-[:KNOWS]-{1,6}(s)
+RETURN [n IN NODES(p) | n.name]
+----
+[p3, p1, p0]
+[p3, p2, p0]
+
+endloop
+
+statement error
+MATCH (s:Person) WHERE s.id = 0
+MATCH (t:Person) WHERE t.id = 3000
+MATCH p = ALL SHORTEST (s)-[:KNOWS]->{1,6}(t)
+RETURN [n IN NODES(p) | n.missing]
+----
+missing
